@@ -1,22 +1,24 @@
-# Build and publish a GitHub Release for a hand-pushed version tag.
-# Tags created by the Version workflow are published by that workflow instead,
-# because a tag pushed with GITHUB_TOKEN does not start this one.
+# Manual workflow_dispatch only: Intel fork releases are built and uploaded locally
+# because hosted macos-15-intel runners time out during prepare/build.
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to build and publish (e.g. v1.20.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   publish:
-    name: Release ${{ github.ref_name }}
+    name: Release ${{ inputs.tag }}
     uses: ./.github/workflows/build.yml
     with:
-      tag: ${{ github.ref_name }}
+      tag: ${{ inputs.tag }}
     # A hand-pushed tag may have no CHANGELOG.md section; Build then asks the
     # release-notes model, which needs RELEASE_NOTES_API_KEY.
     secrets: inherit
@@ -28,5 +30,5 @@ jobs:
       actions: read
     # Same group as Version's publish job: one tag is only ever built once at a time.
     concurrency:
-      group: publish-${{ github.ref_name }}
+      group: publish-${{ inputs.tag }}
       cancel-in-progress: false
