@@ -56,6 +56,7 @@ final class WallpaperPreviewRequestTests: XCTestCase {
     func testEveryScalingModeReachesTheRendererAsItsOwnNumber() throws {
         let expected: [(BridgeScalingMode, Int32)] = [
             (.none, 0), (.stretch, 1), (.match, 2), (.fill, 3), (.matchBlurred, 4),
+            (.fillBlurred, 5),
         ]
         for (mode, number) in expected {
             XCTAssertEqual(mode.rendererValue, number, "\(mode)")
@@ -104,6 +105,60 @@ final class WallpaperPreviewRequestTests: XCTestCase {
         try writeProject(type: "video", entry: "clip.webm")
         try Data("fixture metadata only".utf8).write(to: project.appendingPathComponent("clip.webm"))
         _ = try await loader.validate(WallpaperPreviewRequest(descriptor(kind: .video, entry: "clip.webm")))
+    }
+
+    /// The shared scene resources, so that a scene's own content is all a preview can still lack.
+    private func installSharedResources() throws {
+        for marker in ["shaders/genericimage2.vert", "shaders/genericimage2.frag", "materials/util/effectpassthrough.json"] {
+            let file = root.appendingPathComponent("Assets").appendingPathComponent(marker)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([1]).write(to: file)
+        }
+    }
+
+    func testASceneWhoseEntryIsAProgramIsRejectedByPreview() async throws {
+        try installSharedResources()
+        try writeProject(type: "scene", entry: "app_wallpaper.exe")
+        try Data("MZ".utf8).write(to: project.appendingPathComponent("app_wallpaper.exe"))
+        let request = try WallpaperPreviewRequest(descriptor(kind: .projectScene, entry: "app_wallpaper.exe"))
+        let loader = WallpaperPreviewLoader(libraryURL: library)
+        do { _ = try await loader.validate(request); XCTFail("a program was accepted as a scene entry") } catch {}
+        // The package the renderer resolves from that entry is what was missing, nothing else.
+        try Data("PKGV".utf8).write(to: project.appendingPathComponent("app_wallpaper.pkg"))
+        let validated = try await loader.validate(request)
+        XCTAssertEqual(validated, request)
+    }
+
+    /// An entry called `project` resolves to `project.json`, and the file of that name in the folder
+    /// is the manifest itself, which holds no scene.
+    func testASceneIsNotPreviewedFromItsOwnManifest() async throws {
+        try installSharedResources()
+        try writeProject(type: "scene", entry: "project.exe")
+        try Data("MZ".utf8).write(to: project.appendingPathComponent("project.exe"))
+        let request = try WallpaperPreviewRequest(descriptor(kind: .projectScene, entry: "project.exe"))
+        let loader = WallpaperPreviewLoader(libraryURL: library)
+        do { _ = try await loader.validate(request); XCTFail("the manifest was accepted as the scene") } catch {}
+        // A package named after the entry is still its content.
+        try Data("PKGV".utf8).write(to: project.appendingPathComponent("project.pkg"))
+        let packed = try await loader.validate(request)
+        XCTAssertEqual(packed, request)
+        // So is a project.json in a folder below, which is no manifest.
+        try writeProject(type: "scene", entry: "sub/project.exe")
+        try FileManager.default.createDirectory(at: project.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: project.appendingPathComponent("sub/project.json"))
+        let below = try WallpaperPreviewRequest(descriptor(kind: .projectScene, entry: "sub/project.exe"))
+        let nested = try await loader.validate(below)
+        XCTAssertEqual(nested, below)
+    }
+
+    func testASceneEntryWithoutAnExtensionIsNotTakenForAMissingEntry() async throws {
+        try installSharedResources()
+        try writeProject(type: "scene", entry: "main")
+        try Data("{}".utf8).write(to: project.appendingPathComponent("main.json"))
+        let request = try WallpaperPreviewRequest(descriptor(kind: .projectScene, entry: "main"))
+        // The renderer resolves `main` to main.json, so the entry is present and nothing stops the preview.
+        let validated = try await WallpaperPreviewLoader(libraryURL: library).validate(request)
+        XCTAssertEqual(validated, request)
     }
 
     func testPreviewCopiesUnappliedTextAndScaleWithoutMutatingDesktopOrDrafts() async throws {

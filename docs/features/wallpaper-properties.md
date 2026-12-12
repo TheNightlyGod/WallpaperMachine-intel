@@ -7,14 +7,23 @@ layout, are in [control panel](control-panel.md#selection-versus-apply).
 
 ## Live preview
 
-An installed scene, video or Web wallpaper has **Preview wallpaper** in its
-details. It opens one ordinary, resizable **Wallpaper Preview** window; choosing
-another preview replaces that window's content. A preview never applies to a
-display, changes the panel's selection, consumes a playback-history entry or saves
-options. It reads the current property draft, including text still being edited,
-and the target display's scaling options when it opens, and then follows the
-draft ([the preview follows your edits](#the-preview-follows-your-edits));
-**Reload preview** reads everything again.
+An installed scene, video or Web wallpaper has a **Preview** button overlaid on
+its artwork in the inspector header (as well as **Preview wallpaper** in the
+more menu and tile context menu). It opens one ordinary, resizable **Wallpaper
+Preview** window; choosing another preview replaces that window's content. A
+preview never applies to a display on its own, changes the panel's selection,
+consumes a playback-history entry or saves options. It reads the current
+property draft, including text still being edited, and the target display's
+scaling options when it opens, and then follows the draft ([the preview follows
+your edits](#the-preview-follows-your-edits)); **Reload** reads everything
+again.
+
+The window also offers an **Apply** button to commit any pending property edits
+and apply the previewed wallpaper to its target display without leaving the
+preview window. Keyboard shortcuts in the preview window cover `⌘R` to reload,
+`Esc` to close, `Space` to play/pause and `M` to toggle mute; `Space` and `M`
+are ignored while focus is inside a `WKWebView` or text field, and `Space` is
+ignored while an AppKit button has keyboard focus.
 
 The wallpaper is shown on a stage with the proportions of the target display, so a
 portrait, ultrawide or 4:3 display previews with the layout and crop it will get
@@ -92,14 +101,14 @@ let go. The panel sends the value under the thumb (`previewProperty`, through
 `DragStepPump`) at most every 100 ms and one at a time, as a Position slider does, and the window reads the draft with
 that value on top (the `pending` list of the bridge's `wallpaper_preview`) as soon as it
 has taken the step before, without the 150 ms wait an edit gets, which a drag would
-never get to the end of. A step is not an edit: nothing becomes **Modified**, dirty or
+never get to the end of. A step is not an edit: nothing becomes **Not applied**, dirty or
 saved, and letting go of the control makes the edit that keeps the value. A step that
 fails is ignored, and a key press or a VoiceOver adjustment, which changes the value at
 once, shows no step before it is saved. The colour well opens the system colour panel,
 whose dragging the inspector cannot see: each colour it reports is a step, its first one
 waiting a turn, and the colour is saved once it has stayed the same for 350 ms or the
 panel closes. How smoothly the desktop follows is checked on a desktop
-([manual smoke](../testing/manual-smoke.md)).
+(manual smoke).
 
 A scene takes the whole property state through the renderer's
 [live property edits](scene-rendering.md#live-property-edits), a Web page through
@@ -113,12 +122,13 @@ each step of a drag.
 What a preview reads only while it loads does not follow. A picture or file a
 property picks (a texture, a file, a folder) keeps the value the preview started with,
 and while the draft picks another the window's status line says **Reload preview to
-show the picture or files you chose.**; picking the original again clears it.
-**Reload preview** starts over from the draft, which is also how the scale factor,
+show the picture or files you chose.** and highlights the **Reload** button in the
+accent colour; picking the original again clears both.
+**Reload** starts over from the draft, which is also how the scale factor,
 which the preview reads once, is shown. Two scene readers decide while the scene
 loads as well, an effect that a switch or choice builds or leaves out and a texture
 a property picks for a material: they stay as the scene loaded them and the window
-gives no note for them (the renderer logs the held names once), so **Reload preview**
+gives no note for them (the renderer logs the held names once), so **Reload**
 shows those. Apply changes is unchanged: it reloads the wallpaper from the saved options.
 
 ## Properties
@@ -132,6 +142,38 @@ status** expands to show their explanations and delivery status. The presets and
 original order. **Displays** comes next with per-display playback configuration,
 open when the wallpaper is on a display and collapsed otherwise, then **Collections**
 and, for a scene or a video, [**Wallpaper Engine options**](#wallpaper-engine-options).
+The mute and volume here are the wallpaper's defaults. **Settings → Displays**
+can save either field separately for each independent display using that wallpaper;
+only fields without such a choice inherit later changes to the defaults.
+**Mute all wallpapers** still silences every display. Audio response and media
+integration remain per-wallpaper choices. See [sound output](performance.md#video-playback).
+Each display has its own card. The only display's card starts open. Beside another display,
+each card starts collapsed under a one-line summary: its scaling mode, with the scale factor
+when it is not 1; its frame rate, or the limit that holds it below that rate (none for a clip
+the native video player plays at its own rate); **Disabled** for a display that does not play
+the wallpaper. While its scale factor or **Enabled** switch waits for **Apply changes**, the
+card shows the **Not applied** mark under the summary, apart from it, so a summary cut short
+never hides it. Such a card starts open when the wallpaper is selected, and a card opens by
+itself when one of its values is staged later, from the **Black bars** card for one.
+A display's **Scale factor** says what it does in its help, on its name and on the number
+itself, as the same row in **Settings › Displays** does in its note: it zooms the wallpaper
+after the scaling mode, 1 keeping its size, more than 1 enlarging it and cropping the edges,
+less than 1 shrinking it.
+Under the field, the **Scale percentage** slider sets the same factor as a whole percentage
+from 10% to 100%, to shrink the wallpaper below the size its scaling mode gives it (80% is a
+factor of 0.8); the [position sliders](#display-position) then place it. The factor is sent
+when the thumb is released, or at each keyboard step, and waits for **Apply changes** like a
+typed one, and the field shows it at once. The row stays usable while a factor is on its way,
+and the value chosen last is the one that stays. A factor above 1 holds the thumb at 100% and
+the field keeps the exact number; letting the thumb go where it already was changes nothing.
+A web page always fills its window, so a web wallpaper's card has the field but no slider.
+**Settings › Displays** has the same slider under its **Scale factor** row, for every display
+whose playback can be adjusted. Like that page's other playback rows it does not wait: the
+factor is applied when the thumb is released or at each keyboard step, together with anything
+else of that wallpaper still waiting for **Apply changes**. An arrow key moves either slider
+one percent. The [menu bar panel](control-panel.md#menu-bar-panel) offers the slider and the
+**Scaling mode** menu for the display it shows, for a scene or a video, and applies them the
+same way; with no field beside it, its readout gives a factor above 1 as its own percentage.
 General, display and property disclosures keep their state while the same
 wallpaper stays selected; another wallpaper starts at the top with its sections at their
 defaults.
@@ -140,6 +182,13 @@ Property rows place the label on the left and the checkbox, slider/value, combo
 menu or color swatch on the right; text and file editors use the full width below
 the label. A reset icon appears on hover, keyboard focus, or a modified row and
 restores that property's default. Checkboxes use the author's name directly.
+
+A slider with `"fraction": false` in `project.json` defaults to steps of 1 and
+zero decimal places, so a slider used as an image index advances by whole numbers.
+When `fraction` is omitted or `true`, the defaults remain 0.01 and two decimal
+places. An authored `step` or `precision` overrides its own default. A previously
+saved value stays as it was until the slider is edited or reset.
+
 Recognized Wallpaper Engine label tokens (brightness, position, default, and
 similar built-in vocabulary) are localized rather than displayed as `ui_editor_…`
 identifiers. A built-in token without such a phrase is shown as sentence-cased
@@ -179,10 +228,19 @@ Plain labels remain available for accessibility and native file pickers. An empt
 readable name uses **Unnamed option**, never the editor's markup-derived id.
 
 A `group` record is a section heading for the controls after it, so it is shown
-as a bold heading with a rule above it (marked as a heading for VoiceOver) rather
-than as muted description text. It takes the same sanitised label as any
-other, is omitted when it has no words, and is not collapsible: Wallpaper Engine
-groups only label what follows and own no rows of their own.
+as a heading with a rule above it (marked as a heading for VoiceOver) rather
+than as muted description text, at the size of the inspector's card titles and a Settings
+group's title. It takes the same sanitised label as any other and is omitted when
+it has no words. A textual heading with rows beneath it folds its subgroup away
+on click; rows before the first heading remain always visible, decorative
+headings (rules or image-only dividers) and empty headings stay static, and
+scrolling to a newly edited row automatically expands a collapsed subgroup.
+
+When a wallpaper defines more than 10 editable author properties, the top of
+**Wallpaper properties** also shows a search field (**Filter properties**) and a
+**Modified (N)** filter chip (matching properties changed from their default or
+holding pending unapplied edits); matching subgroups expand while a filter is
+active.
 
 Author artwork is loaded only for the image addresses the label registered, as a
 `PanelImageSource.propertyImage` the panel's image pipeline checks again before it
@@ -226,18 +284,41 @@ without a `condition`, until a property document supplies that name.
 Audio, scaling mode, position and frame rate take effect immediately. Everything
 else is pending until committed:
 
-- **Apply changes** saves pending properties and scaling factors.
+- **Apply changes** (`⌘S`) saves pending properties, Wallpaper Engine options, and a
+  display's scaling factor and **Enabled** switch.
 - **Revert** discards pending changes.
 
-Unsubmitted text stays with its wallpaper when navigating between pages. A dirty
-or unsubmitted control shows a localized **Modified** flag outside its
-author-provided label; Reset clears the flag once the property is clean.
+Both sit in a footer under the inspector that is drawn only while something is pending,
+with a line saying so and repeating which settings take effect immediately; while it is
+drawn, **Apply changes** is the inspector's accent button in place of **Apply wallpaper**
+([control panel](control-panel.md#selection-versus-apply)). The footer comes in over the
+bottom of the inspector: the row whose edit brings it in is scrolled clear of it, and it takes
+clicks only once a double click's interval has passed, so the second click of a double click
+never lands on **Revert** or **Apply changes**. Once either has done its work and the footer
+goes, VoiceOver says **Changes applied.** or **Changes reverted.**, and the keyboard or
+VoiceOver focus the button held moves to **Apply wallpaper**.
+
+Unsubmitted text stays with its wallpaper when navigating between pages. Two localized
+flags sit outside a control's author-provided label, in one slot:
+
+- **Not applied** (an outline with a dot; its help says Apply changes saves it and Revert
+  undoes it) while the value differs from the saved one: a pending edit, text not yet
+  sent or a value on its way, including an edit back to the default. It goes once Apply
+  changes or Revert has run.
+- **Modified** (a filled pill) otherwise, while the value differs from the author's
+  default, saved or not; Reset clears it once the property is back at its default.
+
+The slot keeps the wider of the two flags' widths, so a control never moves from beside
+its label to under it as a flag comes, goes or changes. The bridge reports both readings
+per row (`dirty` for the default, `staged` for the saved value). A display card says
+**Not applied** under its name while its scaling factor or **Enabled** switch is pending;
+the bridge reports that per display, not per setting.
 
 **Restore all defaults**, a link at the top of the **Wallpaper properties** card, under
 the presets, stages
 the authored default of every property at once instead of one reset icon at a
-time. It is pending like any other edit: **Apply changes** keeps it and **Revert**
-brings back every value and **Modified** flag. It also drops text not yet sent and
+time. It is pending like any other edit, so the restored rows say **Not applied**: **Apply
+changes** keeps it and **Revert** brings back every value and **Modified** flag. It also drops text not yet sent and
 values behind a rule that currently hides their property, but not display
 settings, audio or presets. A chosen file or folder is left alone, because it is
 saved the moment it is picked; each keeps its own **Clear**. The link is disabled
@@ -255,6 +336,53 @@ the sandboxed lock-screen extension, which keeps the authored texture there. A
 picture chosen for a solid placeholder layer, the user's own or one a preset ships,
 is shown as it is: the layer's colour, often the scheme colour, only paints the
 placeholder while no picture fills it.
+
+### User shortcuts
+
+Scene wallpapers can declare `usershortcut` properties and invoke them from SceneScript
+with `engine.openUserShortcut("<property>")`. In the inspector (`UserShortcutRowView`),
+each `usershortcut` row lets the user pick:
+
+- **No action** (`""`)
+- **Play / Pause** (`media:playpause`), **Next Track** (`media:next`), or **Previous Track**
+  (`media:previous`) — dispatched to the active system media player through
+  `DesktopMediaSession`.
+- **Open Application…** (`app:<bundleID>`) — opens an application picker for `.app`
+  bundles, reads its `CFBundleIdentifier` and display name (rendered via `Text(verbatim:)`),
+  and activates or launches that app when triggered.
+- **Run Shortcut…** (`shortcut:<name>`) — prompts inline for an Apple Shortcut name with
+  an explicit **Save** confirmation, and runs it directly via `/usr/bin/shortcuts run <name>`
+  using a non-blocking `Process` with a direct `arguments` array (never shell interpolation)
+  and a 15-second timeout so a slow Shortcut never blocks media controls or other displays.
+  User-approved `app:` and `shortcut:` actions do not require Media Integration to be on;
+  only `media:*` transport commands stay gated on Media Integration consent.
+
+Custom `app:` and `shortcut:` targets enforce strict security boundaries
+(`App/Services/Automation/UserShortcutStore.swift`, `UserShortcutExecutor.swift`,
+`Renderer/Bridge/src/project/manifest.rs`, `Renderer/Engine/src/Scripting/ScriptEngine.cpp`):
+
+- **Never execute author defaults or cross-wallpaper/non-shortcut triggers:** any `app:` or
+  `shortcut:` value authored in `project.json` is stripped to empty at manifest parse time
+  (and overwritten in the scene engine), SceneScript only allows `engine.openUserShortcut`
+  to read properties declared with `type: "usershortcut"`, the bridge resolves the exact
+  owning `wallpaper_id` for each `scene_handle` atomically, and `UserShortcutExecutor` fails
+  closed unless `UserShortcutStore` holds an explicit applied approval for that exact
+  `(wallpaperID, propertyID, target)` tuple. Staged inspector edits commit to
+  `UserShortcutStore` only on **Apply changes** (never on close or **Revert**),
+  `UserShortcutStore` stays local-only (excluded from backups), and exported/imported
+  property presets strip custom `app:` and `shortcut:` bindings.
+- **Argument-safe dispatch:** bundle identifiers accept only bounded ASCII identifier
+  characters (`[A-Za-z0-9._-]`, no path traversal); Shortcut names reject Unicode control
+  characters, line/paragraph separators, and leading hyphens (`-`) so
+  `/usr/bin/shortcuts run <name>` cannot treat a name as an option flag.
+- **Anti-spam rate limiting:** `UserShortcutExecutor` enforces a 1.5-second minimum
+  cooldown per `(wallpaperID, propertyID)` plus a global burst cap of 3 app/Shortcut
+  launches per 10-second sliding window (recorded synchronously before launching) so a
+  script calling `engine.openUserShortcut` every frame cannot spam-launch apps or Shortcuts.
+  Verified in `Tests/Unit/Automation/UserShortcutExecutorTests.swift`,
+  `Renderer/Engine/tests/scenescript_media_event_smoke.cpp`,
+  `Renderer/Bridge/src/tests/settings_intents.rs`, and
+  `Renderer/Bridge/src/project/contract_tests.rs`.
 
 ### Wallpaper Engine options
 
@@ -285,11 +413,12 @@ translated. A saved filter that is no longer installed shows no selection, and t
 scene draws no filter for it.
 
 The rows work like property rows (`PropertyRowView` with the `.engineOption` scope):
-a reset icon, a **Modified** flag, and values staged until **Apply changes** keeps them
-or **Revert** undoes them. The card has its own **Restore all defaults** link, which
+a reset icon, the **Not applied** or **Modified** flag, and values staged until **Apply
+changes** keeps them or **Revert** undoes them. The card has its own **Restore all defaults** link, which
 stages every option's default, a value behind an off switch included, and touches
 neither the authored properties, display settings, audio nor presets; **Revert** undoes
-it. The section opens by itself when an option differs from its default. The bridge
+it. The section opens by itself when an option differs from its default or waits for
+**Apply changes**, an option restored to its default included. The bridge
 refuses an option the wallpaper does not offer, a switch given anything but on or off,
 a slider value outside its range, and a filter the assets do not hold
 (`edit_engine_option`, `restore_engine_option_default`,
@@ -307,7 +436,10 @@ authored properties.
 ### Showing edits on the desktop
 
 **Settings → Desktop & Lock Screen → Desktop → Show property edits on the desktop as I
-make them** lets the displays that draw a scene wallpaper follow its pending
+make them** (also available as a quick **Show edits on desktop** toggle in the
+inspector's **Wallpaper properties** card for supported scenes, which notes that
+it is a global desktop setting applying to the active scene wallpaper on screen)
+lets the displays that draw a scene wallpaper follow its pending
 properties before **Apply changes**. It is off until the user turns it on, a choice
 kept on this Mac only (`WallpaperMachine.livePropertyEdits`, `LivePropertyEditing`)
 and left out of backups: the update runs inside the scene that is already playing
@@ -349,7 +481,7 @@ the saved value.
   so. An edit that reveals a layer the scene left out of its render graph makes the
   scene build the graph again once, as a script revealing the layer does, so that edit
   can hitch briefly.
-- Nothing is saved. The edit stays pending and **Modified**, and the lock screen and the
+- Nothing is saved. The edit stays pending and **Not applied**, and the lock screen and the
   screen saver keep the saved look ([lock screen](lock-screen.md#use-wallpaper-as-screen-saver)).
   So does the Mission Control picture: it is not taken from a display while it shows an
   edit, whatever asks for it, and it is taken again when Revert, turning the switch off or
@@ -379,9 +511,12 @@ the saved value.
 ### Property presets
 
 **Wallpaper properties → Save current…** stores a named preset of the currently
-applied authored properties; pending edits must first be applied or reverted.
-Choose a preset and **Apply**, rename or delete it, or export/import its versioned
-JSON document. Import saves a new preset and never applies it automatically; a pick that
+applied authored properties; when pending edits exist, **Apply & Save…** applies
+those edits first and then saves the clean applied state as a new preset.
+Choose a preset in the picker (picking alone does not apply it) and **Apply**,
+**Update preset** (overwrites the selected preset when edits are clean while
+keeping its name, id and order), rename or delete it, or export/import its
+versioned JSON document. Import saves a new preset and never applies it automatically; a pick that
 is not a regular file (an alias, a folder) or is larger than 48 MB is refused with a
 message saying what a preset file has to be. These
 are wallpaper-specific property presets, not the Performance quality tiers.
@@ -418,7 +553,10 @@ presets.
 ### Image placement
 
 App-generated imported pictures and saved pixiv pages show **Position on screen**.
-Drag the preview or use its keyboard/position controls and 100–300% zoom; each
+Drag the preview (with subtle 50% horizontal and vertical center snap guides
+while dragging), double-click to recenter to `(50%, 50%)`, pinch with two fingers
+or hold `⌥` while scrolling to zoom (bare scroll wheel always scrolls the
+inspector), or use its keyboard/position controls and 100–300% zoom; each
 target display keeps its own placement. **Reset to Image fit** restores the
 Fit/Fill/top-aligned behavior. Original image bytes are unchanged, and changes
 reach the running page through properties without resetting its document. An
@@ -429,27 +567,34 @@ HTML is never rewritten.
 ### Fit with blurred backdrop
 
 A display's **Scaling mode** in the inspector, and **Scaling** in **Settings › Displays**
-(where it reads **Match with blurred backdrop**), offers **Fit with blurred backdrop** for
-scene and video wallpapers. It shows the whole wallpaper as Fit does, and where the
-display's shape differs from the wallpaper's (a 16:9 scene on a 3440 x 1440 ultrawide or
-a 2056 x 1329 MacBook panel) it fills the room around it with a blurred, darker copy of
-the same moving picture instead of black. The picture itself is Fit's, pixel for pixel;
-the copy covers the screen the way Fill would, centred. Fill, Wallpaper Engine's
-**Cover**, stays the default; Wallpaper Engine itself has no blurred fill.
+(where it reads **Match with blurred backdrop**), offers **Fit with blurred backdrop** and
+**Fill with blurred backdrop** for scene and video wallpapers.
 
-Like every scaling mode it is saved at once, for that wallpaper on that display, and the
-running wallpaper changes without restarting. The scale factor and the position sliders
-move and size the picture as under Fit; the copy behind it stays centred. Nothing is
-blurred, and nothing extra is drawn, when the wallpaper already fits the display's
-shape. The lock screen, the screen saver and the Mission Control picture show the same
-copy. A video the native video player draws keeps Fit's black bars, on the desktop and in
-its Mission Control picture (the lock screen and the screen saver still blur them): the
-player has no blurred fill, and a note under the menu says so, with **Open Performance** to choose
-Compatibility for **Video playback**, which draws the copy. A web page always fills its
-window, so the menu offers the mode only for scenes and videos (a display already set to
-it keeps it listed). It costs GPU time on every frame drawn
-([scene rendering](scene-rendering.md#fit-with-blurred-backdrop)). An older build reads the
-saved choice as Fill.
+- **Fit with blurred backdrop** shows the whole wallpaper as Fit does, and where the
+  display's shape differs from the wallpaper's (a 16:9 scene on a 3440 x 1440 ultrawide or
+  a 2056 x 1329 MacBook panel), or when scaled down, it fills the room around it with a
+  blurred, darker copy of the same moving picture instead of black.
+- **Fill with blurred backdrop** lays the picture out as Fill does: at 100% (Scale factor
+  1) or above it covers the display with no extra blur pass, and when scaled down below
+  100% it fills the room around the shrunk picture with the same blurred, darker copy of
+  the live picture instead of black.
+
+In both modes the picture itself is Fit's or Fill's, pixel for pixel; the copy covers the
+screen the way Fill at Scale factor 1 would, centred. Fill, Wallpaper Engine's **Cover**,
+stays the default; Wallpaper Engine itself has no blurred fill.
+
+Like every scaling mode each choice is saved at once, for that wallpaper on that display,
+and the running wallpaper changes without restarting. The scale factor and the position
+sliders move and size the picture as under Fit or Fill; the copy behind it stays centred.
+Nothing is blurred, and nothing extra is drawn, when the picture already covers the
+display. The lock screen, the screen saver and the Mission Control picture show the same
+copy for scenes. A plain video played by the native video player keeps Fit's or Fill's
+black bars (the player has no blurred fill, and a note under the menu says so). A web page
+always fills its window, so the menu offers the blurred modes only for scenes and videos
+(a display already set to one keeps it listed). When a composition leaves room to fill,
+the copy costs GPU time on every frame drawn
+([scene rendering](scene-rendering.md#fit-with-blurred-backdrop)). An older build reads
+either saved choice as Fill.
 
 ### Display position
 
@@ -457,8 +602,9 @@ A scene or video wallpaper's card for each display, in the inspector's **Display
 section, has **Horizontal position** and **Vertical position** sliders (0 to 100%, 50% is
 the middle) and a **Center** link, below the frame rate. They decide where the wallpaper
 sits when the display leaves room around it (Fit, Fit with blurred backdrop, Original
-size, or a Scale factor below 1) and which part stays in view when it is larger than the
-display (Fill, or a factor above 1). Nothing moves when it already fits the display exactly, and an axis
+size, or a Scale factor below 1, which is a Scale percentage below 100%, including under
+Fill with blurred backdrop) and which part stays in view when it is larger than the
+display (Fill, Fill with blurred backdrop at or above 100%, or a factor above 1). Nothing moves when it already fits the display exactly, and an axis
 with no room to spare does not move; the note under the sliders says so. The block is
 not offered for a web wallpaper (an image page keeps **Position on screen**, above),
 and a mirror display has no card, because it is always centred.
@@ -502,7 +648,13 @@ taken again after the move.
 An installed wallpaper's **Compatibility check** reads entry/shared resources and,
 for video, asynchronously checks native admission for the selected display: whether
 macOS can open the file, since a clip plays at its own frame rate. Checks are explicit
-and version/configuration-bound.
+and version/configuration-bound. A scene's entry is the scene package or the scene file
+the renderer resolves from the manifest's `file` (`scene.pkg` or `scene.json` for
+`scene.json`, `main.pkg` or `main.json` for `main` or `main.exe`), whether or not that is
+the file the manifest names. A scene that holds neither reads as missing its entry, even
+when the file its manifest names is there, as with an item that ships only a Windows
+program, and the renderer is not asked to read it. The project's own `project.json` is
+never that scene file, so `project.exe` resolves to `project.pkg` alone.
 
 For a scene, **Check compatibility** also reads the whole scene through the renderer, the
 way loading it does (its saved options, the shared resources, the parser and the Metal
@@ -526,10 +678,48 @@ scene row shows it before any check: drawn, nothing found by a check, or refused
 reason. A new app version, a Workshop update or a reinstall makes it unknown again; a
 failure a retry can clear (a frame, the surface) is never kept. Unknown Web runtime
 behavior remains **unknown**; readable files and video metadata are not proof of a
-displayed frame. The same card shows the actual running backend when the runtime reports
-it, and, for a scene Native Metal cannot draw, why it is held.
+displayed frame. The same card says what draws the wallpaper on the display once the runtime
+reports it, in words (Native Metal, the native video player, or only that it plays there for
+a renderer this version has no words for), with a selectable `Renderer:` line beneath that
+keeps the renderer's own id as a problem report quotes it. A report that carries a problem
+(today only a video whose file cannot be found, which nothing plays) leads with it instead:
+not playing on this display, and the reason. Until the runtime reports, and while the engine
+names no renderer, a scene's or a video's card says only that this is shown once the
+wallpaper plays on the display; a web page's card has no such line, since nothing reports how
+a web page is drawn. For a scene Native Metal cannot draw, it says why it is held.
 When the installed project or its entry file is unavailable and the wallpaper is
 a Workshop item, the card also offers [Reinstall from Workshop…](workshop-downloads.md#reinstall-from-workshop).
+
+#### Post-download and post-import compatibility cache
+
+Because Steam Workshop public metadata does not declare video codecs or internal scene
+dependencies, the app never guesses compatibility before downloading. Once a Workshop
+download or local import lands in the library, a low-priority background check runs
+asynchronously and caches the summarized verdict in `Cache/CompatibilityCache.json`
+(excluded from backups).
+
+- Each cached entry is keyed by wallpaper ID and automatically invalidated whenever the app
+  version/build, shared scene assets folder/markers, project directory fingerprint, or
+  video entry file stamp changes.
+- Before you run a display-specific **Check compatibility**, the **Compatibility check**
+  card displays the cached pre-check badge purely from in-memory state (never reading disk
+  from SwiftUI view bodies).
+
+### Per-wallpaper quality
+
+For supported scene and web wallpapers, the **Quality** card in the Inspector lets you
+override global [Performance](performance.md#per-wallpaper-quality-overrides) settings for
+just that wallpaper:
+
+- **Internal render scale** (scenes and web wallpapers): defaults to **Use global setting**
+  and takes effect live without reparsing the project.
+- **Override scene quality** (scenes only): enables per-wallpaper **Antialiasing (MSAA)**,
+  **Shadows**, **Volumetrics**, **Reflections** and **Post-processing**, reloading only the
+  displays showing that wallpaper when changed.
+- **Reset to global settings** clears both overrides back to the global defaults.
+- When a wallpaper has a **High** energy rating, the Inspector header also surfaces a
+  one-click **Lower quality** action. Battery and thermal throttling always apply via
+  `.min(...)` on top of any per-wallpaper override.
 
 ### Black bars
 
@@ -599,3 +789,22 @@ them, and the thresholds are this app's own, exercised on generated H.264 clips
 and not on a corpus of real wallpapers. Anamorphic (non-square pixel) clips can be
 a percent or two off, which the overscan covers. Mirror displays hold their own
 scale factor and are not covered.
+
+### Video loop trim
+
+An installed video wallpaper's **Loop trim** card (`VideoTrimCard`) lets you loop a
+selected sub-range of the clip without re-encoding or using extra GPU memory:
+
+- **Start** and **End** sliders with `MM:SS.t` readouts enforce a minimum loop duration
+  of `0.5` seconds; **Reset to full clip** removes the saved trim and loops the whole
+  video again.
+- **AVFoundation playback (`NativeVideoPlayer`)** applies the clamped `CMTimeRange`
+  directly to `AVPlayerLooper(player:templateItem:timeRange:)`, rebuilding the looper
+  live when adjusted without spending the pipeline recovery budget.
+- **WebM / Matroska playback (`WebMPlayer` / `WebMFeeder`)** seeks to the nearest
+  keyframe at or before the trim start, marks preroll frames before `start` with
+  `DoNotDisplay`, drops frames beyond `end`, and wraps seamlessly back to `start` on
+  each pass.
+- Ranges are persisted per wallpaper under the allowlisted `WallpaperMachine.videoTrimRanges`
+  preference (`VideoTrimStore`), clamped cleanly against the actual asset duration at
+  playback time, included in backups, and removed when the wallpaper is moved to Trash.

@@ -287,6 +287,90 @@ final class WebWallpaperAuthorAPITests: XCTestCase {
     XCTAssertEqual(media.last, WebWallpaperPage.MediaDemand())
   }
 
+  // MARK: - demand
+
+  /// What a page asks its host for as one thing about it changes at a time: audio and media
+  /// demand through their callbacks, each only when it changes and audio before media, and the
+  /// silence fed to an audio listener nothing else reaches, heard once each time it starts. The
+  /// wait never ends, so the first-frame grace never lets a user pause suspend the page, and the
+  /// silence never beats a second time.
+  func testDemandFollowsEachChangeAndIsReportedOnlyWhenItChanges() async throws {
+    let page = WebWallpaperPage(
+      projectURL: project, entryFile: "index.html", wait: { _ in try await Task.sleep(for: .seconds(3600)) })
+    defer { page.stop() }
+    var events: [DemandEvent] = []
+    page.onAudioDemandChanged = { events.append(.audio($0)) }
+    page.onMediaDemandChanged = { events.append(.media(listening: $0.listening, consuming: $0.consuming)) }
+    let silences = { (state: [String: Any]) in (state["audio"] as? [Any])?.count ?? 0 }
+    var started = 0
+    for step in Self.demandSteps {
+      events.removeAll()
+      try await step.act(self, page)
+      if step.startsSilence { started += 1 }
+      let heard = try await pollState(page) { events == step.events && silences($0) == started }
+      XCTAssertEqual(events, step.events, step.name)
+      XCTAssertEqual(silences(heard), started, "\(step.name): times the silence started")
+    }
+  }
+
+  private enum DemandEvent: Equatable {
+    case audio(Bool)
+    case media(listening: Bool, consuming: Bool)
+  }
+
+  private typealias DemandStep = (
+    name: String, act: @MainActor (WebWallpaperAuthorAPITests, WebWallpaperPage) async throws -> Void,
+    events: [DemandEvent], startsSilence: Bool
+  )
+
+  private static let audioListener =
+    "window.wallpaperRegisterAudioListener(b => window.__received.audio.push(b.length));"
+  private static let noAudioListener = "window.wallpaperRegisterAudioListener(null);"
+  private static let mediaListener =
+    "window.wallpaperRegisterMediaStatusListener(e => window.__received.status.push(e));"
+  private static let noMediaListener = "window.wallpaperRegisterMediaStatusListener(null);"
+
+  /// One change per step, in this order, starting from a page that has not loaded.
+  private static let demandSteps: [DemandStep] = [
+    ("audio response on before the page loads", { $1.setAudioResponseEnabled(true) }, [], false),
+    ("media integration on before the page loads", { $1.setMediaIntegrationEnabled(true) }, [], false),
+    (
+      "the page loads without listeners", { test, page in page.load(); try await test.waitUntilLoaded(page) },
+      [], false
+    ),
+    ("an audio listener", { try await $0.eval($1, audioListener) }, [.audio(true)], false),
+    (
+      "a media listener", { try await $0.eval($1, mediaListener) },
+      [.media(listening: true, consuming: true)], false
+    ),
+    ("audio response off", { $1.setAudioResponseEnabled(false) }, [.audio(false)], true),
+    ("the user pauses", { $1.setPaused(true) }, [], false),
+    (
+      "media integration off", { $1.setMediaIntegrationEnabled(false) },
+      [.media(listening: true, consuming: false)], false
+    ),
+    ("the user resumes", { $1.setPaused(false) }, [], true),
+    (
+      "the host suspends the page", { $1.setPresentationSuspended(true) },
+      [.media(listening: false, consuming: false)], false
+    ),
+    ("audio response on while suspended", { $1.setAudioResponseEnabled(true) }, [], false),
+    (
+      "the host resumes the page", { $1.setPresentationSuspended(false) },
+      [.audio(true), .media(listening: true, consuming: false)], false
+    ),
+    ("the user pauses with audio response on", { $1.setPaused(true) }, [.audio(false)], false),
+    ("the user resumes with audio response on", { $1.setPaused(false) }, [.audio(true)], false),
+    ("the audio listener goes", { try await $0.eval($1, noAudioListener) }, [.audio(false)], false),
+    ("audio response off without an audio listener", { $1.setAudioResponseEnabled(false) }, [], false),
+    ("an audio listener again, audio response off", { try await $0.eval($1, audioListener) }, [], true),
+    (
+      "the media listener goes", { try await $0.eval($1, noMediaListener) },
+      [.media(listening: false, consuming: false)], false
+    ),
+    ("media integration on without a media listener", { $1.setMediaIntegrationEnabled(true) }, [], false),
+  ]
+
   // MARK: - random file
 
   func testARandomFileAnswerForAnOldDocumentIsDropped() async throws {
@@ -639,11 +723,61 @@ final class WebWallpaperAuthorAPITests: XCTestCase {
 
   func testGeneralPropertiesAreDeduplicatedToo() async throws {
     let page = try await listenerPage()
-    page.applyGeneralProperties(fps: 30)
-    page.applyGeneralProperties(fps: 30)
+    page.applyGeneralProperties(fps: 30, language: "en")
+    page.applyGeneralProperties(fps: 30, language: "en")
     page.applyGeneralProperties(fps: 24)
-    let received = try await pollState(page) { ($0["general"] as? [[String: Any]])?.count == 2 }
-    XCTAssertEqual((received["general"] as? [[String: Int]]), [["fps": 30], ["fps": 24]])
+    page.applyLanguage("zh-Hans")
+    page.applyLanguage("zh-Hans")
+    let received = try await pollState(page) { ($0["general"] as? [[String: Any]])?.count == 3 }
+    let calls = try XCTUnwrap(received["general"] as? [[String: Any]])
+    XCTAssertEqual(calls.count, 3)
+    XCTAssertEqual(calls[0]["fps"] as? Int, 30)
+    XCTAssertEqual(calls[0]["language"] as? String, "en-us")
+    XCTAssertEqual(calls[1].keys.sorted(), ["fps"])
+    XCTAssertEqual(calls[1]["fps"] as? Int, 24)
+    XCTAssertEqual(calls[2].keys.sorted(), ["language"])
+    XCTAssertEqual(calls[2]["language"] as? String, "zh-cn")
+  }
+
+  func testGeneralLanguageFormattingMatchesWallpaperEngineBCP47Convention() {
+    let cases: [(String, String)] = [
+      ("en", "en-us"),
+      ("en-US", "en-us"),
+      ("en_GB", "en-gb"),
+      ("zh-Hans", "zh-cn"),
+      ("zh-Hans-CN", "zh-cn"),
+      ("zh-Hans-US", "zh-cn"),
+      ("ZH_cn", "zh-cn"),
+      ("zh-chs", "zh-cn"),
+      ("zh-Hant", "zh-tw"),
+      ("zh-Hant-TW", "zh-tw"),
+      ("zh-Hant-US", "zh-tw"),
+      ("zh-cht", "zh-tw"),
+      ("ja", "ja-jp"),
+      ("ja-JP", "ja-jp"),
+      ("ja-US", "ja-jp"),
+      ("ko", "ko-kr"),
+      ("ko-KR", "ko-kr"),
+      ("ko-US", "ko-kr"),
+      ("pt-BR", "pt-br"),
+      ("pt_BR", "pt-br"),
+      ("pt-PT", "pt-pt"),
+      ("de_DE", "de-de"),
+      ("en_US@calendar=gregorian", "en-us"),
+      ("", "en-us"),
+      ("   ", "en-us"),
+      ("123", "en-us"),
+    ]
+    for (input, expected) in cases {
+      XCTAssertEqual(WebWallpaperProtocol.generalLanguage(forTag: input), expected, input)
+    }
+    let expectedShipped = [
+      "en": "en-us", "zh-Hans": "zh-cn", "zh-Hant": "zh-tw", "ja": "ja-jp", "ko": "ko-kr",
+      "pt-BR": "pt-br",
+    ]
+    XCTAssertEqual(
+      Dictionary(uniqueKeysWithValues: AppLanguage.supported.map { ($0.tag, $0.generalPropertyLanguage) }),
+      expectedShipped)
   }
 
   // MARK: - helpers

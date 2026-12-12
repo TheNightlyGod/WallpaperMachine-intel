@@ -78,6 +78,7 @@ struct Route {
     std::string camera;
     // The destination came from a submesh's output override, not from the layer's routing.
     bool overridden { false };
+    bool closes_into_composition { false };
 };
 
 // What the load-action rules remember about one render target.
@@ -672,7 +673,7 @@ private:
 
     // ---- draws -------------------------------------------------------------------
 
-    void drawNode(const DrawSource& source) {
+    void drawNode(const DrawSource& source, const Route* fixed_route = nullptr) {
         SceneNode* node = source.node;
         if (node == nullptr || node->Mesh() == nullptr) return;
         SceneMesh* mesh = node->Mesh();
@@ -681,16 +682,29 @@ private:
             return;
         }
         const auto& submeshes = mesh->Submeshes();
+        if (fixed_route == nullptr && source.role == PictureRole::ChainFinal &&
+            source.destination == SpecTex_Default && mesh->MaterialSlots().size() > 1 && referenced(source.image_id)) {
+            Route local { LayerCompositeTargetKey(source.image_id), LayerCompositeCameraKey(source.image_id) };
+            Route plain = redirect(source);
+            if (m_reflection_pass && plain.dest == SpecTex_Default) plain.dest = std::string(kReflectionTarget);
+            if (!m_scene.cameras.contains(local.camera)) local.camera = plain.camera;
+            ensureCompositeRecord(local.dest);
+            clearTarget(local.dest);
+            drawNode(source, &local);
+            if (!source.visibility_node->CompositeOnly() && !hiddenForGood(source.visibility_node))
+                drawNode(source, &plain);
+            return;
+        }
         if (submeshes.size() > 1) {
             for (std::size_t index = 0; index < submeshes.size(); ++index) {
                 const uint32_t slot = submeshes[index].material_slot;
                 if (mesh->MaterialForSlot(slot) == nullptr) continue;
                 if (submeshes[index].clear_output && ! submeshes[index].output_override.empty())
                     clearTarget(resolve(submeshes[index].output_override));
-                emitDraw(source, index, slot, submeshes[index].output_override);
+                emitDraw(source, index, slot, submeshes[index].output_override, fixed_route);
             }
         } else if (mesh->MaterialForSlot(0) != nullptr) {
-            emitDraw(source, 0, 0, {});
+            emitDraw(source, 0, 0, {}, fixed_route);
         }
     }
 
@@ -703,6 +717,7 @@ private:
             if (! isCompose(node)) continue;
             SceneCamera* camera = cameraOf(node);
             route.dest          = resolve(camera->GetImgEffect()->FirstTarget());
+            route.closes_into_composition = source.role == PictureRole::ChainFinal;
             if (! camera->ChildrenUseSceneCamera()) route.camera = node->Camera();
             return route;
         }
@@ -726,10 +741,17 @@ private:
     }
 
     void emitDraw(const DrawSource& source, std::size_t submesh, uint32_t slot,
-                  const std::string& output_override) {
+                  const std::string& output_override, const Route* fixed_route) {
         SelectSceneShadowMaterial(m_scene, source.node, slot);
         SceneMaterial* material = source.node->Mesh()->MaterialForSlot(slot);
         if (material == nullptr) return;
+        if (fixed_route != nullptr) {
+            const Route route = output_override.empty() ? *fixed_route
+                : Route { resolve(output_override), fixed_route->camera, true };
+            emitPass(source, submesh, slot, *material, route,
+                     std::string_view(route.dest).starts_with(WE_IMAGE_LAYER_COMPOSITE_PREFIX));
+            return;
+        }
 
         std::vector<Route> routes;
         Route plain = redirect(source);
@@ -768,8 +790,8 @@ private:
 
     // Wallpaper Engine's colour write mask is RGB unless a pass asks for alpha
     // (sub_140099F60): `alphawriting: enabled` (sub_140155FC0) or alpha MAX, which
-    // forces RGBA. Its layer and chain buffers are written with alpha, the scene
-    // output is not.
+    // forces RGBA. A chain's closing draw keeps the scene output's write mask
+    // even when a composition receives it; the intermediate buffers store alpha.
     static bool ResolveWriteAlpha(bool scene_output, AlphaWriting writing, bool alpha_max) {
         if (writing == AlphaWriting::Enabled || alpha_max) return true;
         if (writing == AlphaWriting::Disabled) return false;
@@ -809,9 +831,10 @@ private:
         // Native rgb888 has no stored alpha. Metal's RGBA8 backing keeps the
         // clear's opaque alpha even when a material explicitly writes alpha.
         desc.write_alpha = route.dest != kReflectionTarget &&
-            ResolveWriteAlpha(route.dest == SpecTex_Default, material.alpha_writing, alpha_max);
+            ResolveWriteAlpha(route.dest == SpecTex_Default || route.closes_into_composition,
+                              material.alpha_writing, alpha_max);
         // What a chain leaves in its layer's composite is its last pass as written.
-        desc.replace_target = source.role == PictureRole::ChainFinal &&
+        desc.replace_target = source.role == PictureRole::ChainFinal && source.node->Mesh()->MaterialSlots().size() == 1 &&
                               std::string_view(route.dest).starts_with(WE_IMAGE_LAYER_COMPOSITE_PREFIX);
         desc.textures.assign(material.textures.size(), std::string {});
 
@@ -852,7 +875,7 @@ private:
         // A target is never read while it is drawn into: the draw reads a copy of it.
         if (samples_own_output) {
             const std::string snapshot = snapshotKey(route.dest);
-            addCopy(route.dest, snapshot);
+            addCopy(route.dest, snapshot, nullptr, nullptr, true);
             for (auto& key : desc.textures) {
                 if (key == route.dest) key = snapshot;
             }
@@ -896,7 +919,7 @@ private:
 
     // A copy of `source` (its latest version, or the given one) into `destination`.
     PassNode* addCopy(const std::string& source, const std::string& destination,
-                      TexNode* source_version = nullptr, TexNode** written = nullptr) {
+                      TexNode* source_version = nullptr, TexNode** written = nullptr, bool draw_snapshot = false) {
         PassNode* node = m_graph->addPass<CopyPass>(
             "copy", PassNode::Type::Copy, [&](rg::RenderGraphBuilder& b, CopyPass::Desc& desc) {
                 TexNode* in = source_version != nullptr
@@ -907,6 +930,7 @@ private:
                 b.write(out);
                 desc.sort_owner = m_sort_owner;
                 desc.reflection_pass=m_reflection_pass;
+                desc.draw_snapshot = draw_snapshot;
                 desc.src = source;
                 desc.dst = destination;
                 if (written != nullptr) *written = out;

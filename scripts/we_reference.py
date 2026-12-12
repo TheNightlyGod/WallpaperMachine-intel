@@ -31,6 +31,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -64,7 +65,11 @@ POSTER_TESTS = "*LocalProjectsDrawAPosterPicture*:*DrawTheSamePictureOnBothRende
 SHEET_WIDTH, METRIC_WIDTH = 640, 256
 WALLPAPER_ENGINE_APP = "431960"
 # SteamCMD output that means the saved sign-in is no longer accepted; fetch never answers it.
-SIGN_IN_NEEDED = ("password:", "steam guard", "two-factor", "login failure", "invalid password", "expired")
+SIGN_IN_NEEDED = (
+    "password:", "steam guard", "two-factor", "login failure", "invalid password", "expired",
+    "invalid cached credentials", "cached credentials not found", "cached credentials revoked",
+)
+LOGIN_ACCESS_DENIED = re.compile(r"^logging in user .*?error!?\s*\(access denied\)")
 
 WORKER = r"""
 & {
@@ -89,6 +94,51 @@ public static class WeReferenceScreen {
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
 }'
 }
+if (-not ('WeReferenceCrashCheck' -as [type])) {
+    Add-Type 'using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
+public static class WeReferenceCrashCheck {
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessageTimeout(
+        IntPtr hWnd, uint msg, IntPtr wParam, StringBuilder lParam, uint flags, uint timeout, out IntPtr result);
+    private const uint WM_GETTEXT = 0x000D;
+    private const uint SMTO_ABORTIFHUNG = 0x0002;
+    private static string ReadText(IntPtr hWnd) {
+        var sb = new StringBuilder(512);
+        IntPtr ignored;
+        SendMessageTimeout(hWnd, WM_GETTEXT, (IntPtr)sb.Capacity, sb, SMTO_ABORTIFHUNG, 200, out ignored);
+        return sb.ToString();
+    }
+    public static uint[] CrashedPids(uint[] candidatePids) {
+        var allowed = new HashSet<uint>(candidatePids);
+        var found = new HashSet<uint>();
+        EnumWindows((hWnd, _) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (!allowed.Contains(pid)) return true;
+            bool crashed = ReadText(hWnd).IndexOf("Wallpaper Engine has crashed", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!crashed) {
+                EnumChildWindows(hWnd, (child, __) => {
+                    if (ReadText(child).IndexOf("Wallpaper Engine has crashed", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        crashed = true;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            if (crashed) found.Add(pid);
+            return true;
+        }, IntPtr.Zero);
+        var result = new uint[found.Count];
+        found.CopyTo(result);
+        return result;
+    }
+}'
+}
 [WeReferenceScreen]::SetProcessDPIAware() | Out-Null
 $we = $null
 $candidates = @((Join-Path ${env:ProgramFiles(x86)} 'Steam\steamapps\common\wallpaper_engine\wallpaper64.exe'),
@@ -99,6 +149,19 @@ if ($steam -and $steam.SteamPath) {
 }
 foreach ($c in $candidates) { if ($c -and (Test-Path $c)) { $we = $c; break } }
 if (-not $we) { Log 'wallpaper64.exe not found'; Invoke-RestMethod -Method Post -Uri "$srv/abort" -Body 'wallpaper64.exe not found' | Out-Null; return }
+$weDir = Split-Path $we
+$wePids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and $_.Path.StartsWith($weDir, [StringComparison]::OrdinalIgnoreCase) } catch { $false }
+} | ForEach-Object { [uint32]$_.Id })
+if ($wePids.Count -gt 0) {
+    $crashed = [WeReferenceCrashCheck]::CrashedPids([uint32[]]$wePids)
+    if ($crashed.Count -gt 0) {
+        Log ("closing crashed Wallpaper Engine (pids: {0})" -f ($crashed -join ','))
+        foreach ($p in $crashed) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }
+        Get-Process wallpaper64,wallpaper32 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    }
+}
 if (-not (Get-Process wallpaper64 -ErrorAction SilentlyContinue)) {
     # Mute as soon as it answers commands (it resumes its last wallpaper), then let it settle.
     Log 'starting Wallpaper Engine'; Start-Process $we; Start-Sleep -Seconds 5
@@ -369,6 +432,30 @@ def handler(run: CaptureRun, server: str, log: Path):
     return Handler
 
 
+def fetch_needs_sign_in(output: str) -> bool:
+    cached_login = False
+    for raw in output.lower().splitlines():
+        line = raw.strip()
+        if line.startswith(("logged in ok", "waiting for user info...ok", "downloading item ")):
+            return False
+        if "logging in using cached credentials" in line:
+            cached_login = True
+        if cached_login and LOGIN_ACCESS_DENIED.match(line):
+            return True
+        if any(sign in line for sign in SIGN_IN_NEEDED):
+            return True
+    return False
+
+
+def check_fetch_result(result: subprocess.CompletedProcess, content: Path) -> None:
+    if result.returncode == 0 and (content / "project.json").is_file():
+        return
+    if fetch_needs_sign_in(result.stdout):
+        raise RuntimeError("the saved Steam sign-in is no longer accepted; the user signs in again in "
+                           "the app (fetch never signs in)")
+    raise RuntimeError(f"SteamCMD did not complete the Workshop download (exit status {result.returncode})")
+
+
 def fetch_item(item: str, into: Path, app_home: Path = APP_HOME, timeout: float = 900) -> Path:
     """Download one Workshop item to `into/<item>` with the app's SteamCMD and saved sign-in.
 
@@ -386,7 +473,7 @@ def fetch_item(item: str, into: Path, app_home: Path = APP_HOME, timeout: float 
         raise SystemExit(f"{MARK.missing} no SteamCMD or saved Steam sign-in in {app_home}: sign in once in the "
                          "app (Settings > Library & Steam); fetch never signs in")
     into.mkdir(parents=True, exist_ok=True)
-    scratch = Path(tempfile.mkdtemp(prefix=".steamcmd-", dir=into))
+    scratch = Path(tempfile.mkdtemp(prefix=".steamcmd-", dir=into)).absolute()
     try:
         shutil.copytree(runtime, scratch, symlinks=True, dirs_exist_ok=True)
         shutil.copytree(session, scratch / "Library", symlinks=True)
@@ -400,18 +487,13 @@ def fetch_item(item: str, into: Path, app_home: Path = APP_HOME, timeout: float 
                    "+force_install_dir", str(scratch / "out"), "+login", account.read_text().strip(),
                    "+workshop_download_item", WALLPAPER_ENGINE_APP, item, "+quit"]
         try:
-            result = subprocess.run(command, cwd=scratch, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            result = subprocess.run(command, cwd=scratch, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"SteamCMD did not finish within {timeout:.0f} s") from None
-        output = (result.stdout + result.stderr).replace("\r", "\n")
         content = scratch / "out/steamapps/workshop/content" / WALLPAPER_ENGINE_APP / item
-        if result.returncode != 0 or not (content / "project.json").is_file():
-            if any(sign in output.lower() for sign in SIGN_IN_NEEDED):
-                raise RuntimeError("the saved Steam sign-in is no longer accepted; the user signs in again in "
-                                   "the app (fetch never signs in)")
-            lines = [line.strip() for line in output.splitlines() if line.strip() and "password" not in line.lower()]
-            raise RuntimeError("; ".join(lines[-3:]) or f"SteamCMD exited with {result.returncode}")
+        check_fetch_result(result, content)
         shutil.rmtree(dest, ignore_errors=True)
         shutil.move(str(content), dest)
         return dest

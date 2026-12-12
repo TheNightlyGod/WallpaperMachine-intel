@@ -408,4 +408,4 @@ made themselves; they never kill a real import picker helper while the app write
 Single instance needs a desktop run as well: launching a second copy of the same bundle and
 seeing the first activate and show its panel, the alert for a copy from another path, and
 the relaunch after an in-app update. These are in the
-[manual smoke checklist](../testing/manual-smoke.md#launch-and-window).
+manual smoke checklist.

@@ -61,6 +61,7 @@ public:
     /// Runs the script's `destroy()` if it started. Called while the runtime the
     /// script reaches is alive; the destructor does not, since by then it is not.
     void Destroy();
+    void Retire() override;
 
 private:
     SceneRuntimeContext*                         m_runtime = nullptr;

@@ -67,6 +67,18 @@ pub fn lut_file(assets_root: &Path, name: &str) -> Option<PathBuf> {
 /// The regular `.tex` files directly in `directory` whose stem is a plain name,
 /// sorted without regard to case, at most [`MAX_IMAGE_FILTERS`]. A folder that
 /// cannot be read holds none.
+fn is_supported_lut_file(path: &Path) -> bool {
+    let Some(extension) = path.extension() else {
+        return false;
+    };
+    if !extension.eq_ignore_ascii_case("tex") {
+        return false;
+    }
+    // The renderer appends lowercase `.tex`. A differently cased
+    // extension can only be offered when that spelling still resolves.
+    extension == "tex" || path.with_extension("tex").is_file()
+}
+
 fn list(directory: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Vec::new();
@@ -76,7 +88,7 @@ fn list(directory: &Path) -> Vec<String> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .filter_map(|entry| {
             let path = entry.path();
-            if !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("tex")) {
+            if !is_supported_lut_file(&path) {
                 return None;
             }
             let stem = path.file_stem()?.to_str()?.to_owned();
@@ -113,7 +125,11 @@ mod tests {
 
         let catalog = LutCatalog::refreshed(None, root.path());
 
-        assert_eq!(catalog.names(), ["Amber", "k23_b", "lutx32_daisy"]);
+        let mut expected = vec!["k23_b", "lutx32_daisy"];
+        if lut.join("Amber.tex").is_file() {
+            expected.insert(0, "Amber");
+        }
+        assert_eq!(catalog.names(), expected);
         assert!(catalog.contains("k23_b"));
         assert!(!catalog.contains("bad name"));
     }

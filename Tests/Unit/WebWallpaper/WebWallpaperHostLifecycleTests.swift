@@ -34,9 +34,15 @@ final class WebWallpaperHostLifecycleTests: XCTestCase {
     /// Whether the held picture was on the content layer at the moment the window was ordered
     /// in; nil until it is. A window that reaches the screen without it shows black.
     private(set) var veiledWhenPresented: Bool?
+    private(set) var presentCalls = 0
+    private(set) var hiddenCalls: [Bool] = []
     var hasVeil: Bool { posterLayer?.sublayers?.contains { $0.name == SwitchHoldVeil.layerName } == true }
     func setScreenFrame(_ frame: NSRect) { self.frame = frame }
-    func present() { veiledWhenPresented = hasVeil }
+    func present() {
+      presentCalls += 1
+      veiledWhenPresented = hasVeil
+    }
+    func setHidden(_ hidden: Bool) { hiddenCalls.append(hidden) }
     func retire() { retired = true }
   }
 
@@ -974,5 +980,36 @@ final class WebWallpaperHostLifecycleTests: XCTestCase {
     XCTAssertEqual(fixture.model.surfaces.count, 2)
     XCTAssertEqual(second.veiledWhenPresented, false)
     XCTAssertNil(second.posterLayer?.sublayers)
+  }
+
+  func testPresentationHiddenHidesActiveAndKeptSurfacesAndSuppressesPresentWhileHidden() async throws {
+    let fixture = try Fixture()
+    defer { fixture.close() }
+    fixture.host.setKeptWallpapers([7: ["wallpaper", "replacement"]])
+    await fixture.host.apply([fixture.descriptor])
+    try await wait { fixture.model.states.last?.phase == .ready }
+    let kept = try XCTUnwrap(fixture.model.surfaces.last)
+
+    await fixture.host.apply([fixture.replacement()])
+    try await wait { fixture.model.states.last?.phase == .ready }
+    let active = try XCTUnwrap(fixture.model.surfaces.last)
+
+    // Hide withdraws both active and kept windows.
+    fixture.host.setPresentationHidden(true)
+    XCTAssertEqual(active.hiddenCalls, [true])
+    XCTAssertEqual(kept.hiddenCalls, [true])
+
+    // Applying a new surface while hidden must not order it on screen yet.
+    var fresh = fixture.descriptor
+    fresh.wallpaperId = "third"
+    fresh.entryFile = "index.html"
+    await fixture.host.apply([fresh])
+    let newlyOpened = try XCTUnwrap(fixture.model.surfaces.last)
+    XCTAssertEqual(newlyOpened.presentCalls, 0, "new web surfaces stay off-screen while presentation is hidden")
+
+    // Restoring unhides active and kept windows.
+    fixture.host.setPresentationHidden(false)
+    XCTAssertEqual(newlyOpened.hiddenCalls, [false])
+    XCTAssertEqual(active.hiddenCalls, [true, false])
   }
 }

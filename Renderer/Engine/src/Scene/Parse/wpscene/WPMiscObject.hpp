@@ -63,8 +63,9 @@ inline void ReadMiscFlag(const nlohmann::json& json, const char* key, bool& out)
     if (json.contains(key)) ReadFlagSetting(json.at(key), out);
 }
 
-inline void ReadMiscNumber(const nlohmann::json& json, const char* key, float& out) {
-    if (json.contains(key)) ReadNumberSetting(json.at(key), out);
+template<typename T>
+void ReadMiscNumber(const nlohmann::json& json, const char* key, T& out) {
+    if (const auto found = json.find(key); found != json.end()) ReadNumberSetting(*found, out);
 }
 
 inline void ReadMiscString(const nlohmann::json& json, const char* key, std::string& out) {
@@ -234,7 +235,7 @@ struct WPTextObject : WPMiscObjectBase {
         if (json.contains("color")) ReadStrictVec(json.at("color"), color);
         ReadMiscNumber(json, "alpha", alpha);
         ReadMiscNumber(json, "brightness", brightness);
-        if (json.contains("colorBlendMode")) ReadNumberSetting(json.at("colorBlendMode"), colorBlendMode);
+        ReadMiscNumber(json, "colorBlendMode", colorBlendMode);
         if (json.contains("size")) ReadStrictVec(json.at("size"), size);
         ReadMiscFlag(json, "clampuvs", clampuvs);
         ReadMiscFlag(json, "perspective", perspective);
@@ -265,6 +266,7 @@ struct WPTextObject : WPMiscObjectBase {
 struct WPModelObject : WPMiscObjectBase {
     std::string model;
     std::string attachment;
+    int32_t     skin { 0 };
     bool        perspective { false };
     bool        solid { true };
     bool        disablepropagation { false };
@@ -282,6 +284,7 @@ struct WPModelObject : WPMiscObjectBase {
         FromCommonJson(json);
         ReadMiscString(json, "model", model);
         ReadMiscString(json, "attachment", attachment);
+        if (const auto value = json.find("skin"); value != json.end()) ReadInt32(UnwrapSetting(*value), skin);
         ReadMiscFlag(json, "perspective", perspective);
         ReadMiscFlag(json, "solid", solid);
         ReadMiscFlag(json, "disablepropagation", disablepropagation);

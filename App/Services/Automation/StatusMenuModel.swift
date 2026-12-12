@@ -3,7 +3,7 @@ import Foundation
 /// What the menu bar menu offers, decided without AppKit so the branching can be tested.
 ///
 /// A Mac with one display (or one that can show its own wallpaper) keeps the flat menu:
-/// Previous, Next, Random Wallpaper and Recently used act on that display. With two or more, each
+/// Previous, Next, Random Wallpaper, Wallpaper Carousel and Recently used act on that display. With two or more, each
 /// display gets a submenu with its own commands, so any of them can be changed without opening the panel.
 /// While Workshop downloads run, a line under Control Panel says how many and how far they are,
 /// and opens Discover where the downloads list is. On a Mac with a battery, an On Battery submenu
@@ -28,6 +28,8 @@ enum StatusMenuModel {
         case next(display: String)
         /// A random wallpaper other than the one the display shows; see `AutomationCommand.random`.
         case random(display: String)
+        /// Opens the wallpaper carousel over the display; see `AutomationCommand.showCarousel`.
+        case carousel(display: String)
         case apply(wallpaper: String, display: String)
         case remove(display: String)
         case startAgain(wallpaper: String, display: String)
@@ -55,7 +57,7 @@ enum StatusMenuModel {
         var percent: Int?
 
         /// `jobs` are the downloads in progress (`WorkshopDownloadManager.inProgressTransfers`): not
-        /// paused ones, finished or failed ones, nor the sign-in that downloads nothing. A job
+        /// paused ones, nor finished or failed ones. A job
         /// still waiting for a slot or signing in has no byte counts, and the percent is left
         /// out instead of guessed. The last percent is Steam's own success line to claim, so a
         /// job that is still in progress never reads as complete.
@@ -90,6 +92,9 @@ enum StatusMenuModel {
         /// Whether the library holds a wallpaper that can play, is not held back and is not the
         /// one this display shows.
         var canRandom: Bool = false
+        /// Whether the library holds a wallpaper that can play and is not held back, which is
+        /// what the wallpaper carousel shows.
+        var canBrowse: Bool = false
         /// Wallpapers used on this display, newest use first, that are still in the library.
         var recent: [Recent]
     }
@@ -272,8 +277,8 @@ enum StatusMenuModel {
         ]
     }
 
-    /// Previous, Next, Random Wallpaper and Recently used for one display; each appears only
-    /// when it can act.
+    /// Previous, Next, Random Wallpaper, Wallpaper Carousel and Recently used for one display;
+    /// each appears only when it can act.
     private static func navigation(for display: Display) -> [Entry] {
         var items: [Entry] = []
         if display.canPrevious {
@@ -284,6 +289,9 @@ enum StatusMenuModel {
         }
         if display.canRandom {
             items.append(.command(.random(display: display.id), title: String(localized: "Random Wallpaper"), checked: false))
+        }
+        if display.canBrowse {
+            items.append(.command(.carousel(display: display.id), title: String(localized: "Wallpaper Carousel"), checked: false))
         }
         let recent = display.recent.prefix(recentLimit)
         if !recent.isEmpty {
@@ -325,6 +333,7 @@ extension StatusMenuModel.Command {
         case .previous(let display): .previous(display: display)
         case .next(let display): .next(display: display)
         case .random(let display): .random(display: display, pool: .all)
+        case .carousel(let display): .showCarousel(display: display)
         case .apply(let id, let display), .startAgain(let id, let display): .apply(wallpaperID: id, display: display)
         case .remove(let display): .removeWallpaper(display: display)
         case .openControlPanel, .openDownloads, .openInPanel, .lockScreen, .toggleDesktopIcons, .batteryMode,

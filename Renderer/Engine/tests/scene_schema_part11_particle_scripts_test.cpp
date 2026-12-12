@@ -7,6 +7,7 @@
 #include "support/schema_fixtures.hpp"
 
 #include "Particle/ParticleSystem.h"
+#include "Runtime/DynamicValue.hpp"
 #include "Runtime/SceneRuntimeContext.hpp"
 
 #include <gtest/gtest.h>
@@ -97,6 +98,124 @@ struct ParticleStage {
 };
 
 } // namespace
+
+TEST(ParticleScripts, CreatedParticleAssetsSimulateIndependentlyAndRetireWithTheirLayer)
+{
+    ParticleStage stage(0);
+    ASSERT_TRUE(stage.ok());
+    stage.Run(R"JS(
+        var asset = engine.registerAsset('sparks.json');
+        var first = thisScene.createLayer(asset);
+        first.name = 'first';
+        var second = thisScene.createLayer(asset);
+        second.name = 'second';
+        first.instance.size = 3;
+        first.emitParticles(2);
+        second.emitParticles(5);
+    )JS");
+    stage.Frame();
+    stage.Frame();
+    ASSERT_EQ(stage.rt().scriptErrorCount(), 0u);
+    auto& systems = stage.scene->paritileSys->subsystems;
+    ASSERT_EQ(systems.size(), 3u);
+    ASSERT_FALSE(systems[1]->Instances().empty());
+    ASSERT_FALSE(systems[2]->Instances().empty());
+    EXPECT_EQ(systems[1]->Instances().front()->Particles().size(), 2u);
+    EXPECT_EQ(systems[2]->Instances().front()->Particles().size(), 5u);
+    stage.Run(R"JS(
+        var first = thisScene.getLayer('first');
+        if (first.instance.size !== 3 || thisScene.getLayer('second').instance.size === 3)
+            throw new Error('particle overrides were shared');
+        thisScene.destroyLayer(first);
+    )JS");
+    stage.Frame();
+    EXPECT_EQ(stage.rt().scriptErrorCount(), 0u);
+    ASSERT_EQ(systems.size(), 2u);
+    EXPECT_EQ(systems.back()->Instances().front()->Particles().size(), 5u);
+}
+
+namespace
+{
+FileMap BoundRopeAssets()
+{
+    auto files = ParticleAssets(0);
+    files["/shaders/genericropeparticle.vert"] = files.at("/shaders/genericimage.vert");
+    files["/shaders/genericropeparticle.frag"] = files.at("/shaders/genericimage.frag");
+    const Json setting = { { "value", 1 }, { "user", "ropeUv" } };
+    Json scripted = setting;
+    scripted["script"] = R"JS(export function update(value) {
+        const witness = thisScene.getLayer('sparks');
+        if (witness.origin.x > 0) {
+            thisScene.destroyLayer(thisLayer);
+            witness.origin = new Vec3(witness.origin.x + 1, 0, 0);
+        }
+        return value;
+    })JS";
+    scripted["scriptproperties"]["gate"] = { { "value", true }, { "user", "ropeUv" },
+                                             { "script", "export function update(value) { return value; }" } };
+    const Json rope = { { "name", "rope" }, { "uvscale", setting }, { "uvscrolling", setting },
+                        { "uvsmoothing", scripted } };
+    for (const char* path : { "/particle.json", "/child_particle.json" }) {
+        auto preset = Json::parse(files.at(path));
+        preset["renderer"] = Json::array({ rope, rope });
+        PutJson(files, path, preset);
+    }
+    return files;
+}
+} // namespace
+
+TEST(ParticleScripts, DestroyingARopeLayerDisconnectsItsChildrenAndRendererMirrors)
+{
+    ParticleStage stage(BoundRopeAssets());
+    ASSERT_TRUE(stage.ok());
+    auto& runtime = stage.rt();
+    runtime.ApplyProjectPropertyOverride({ { "ropeUv", RuntimeScalarValue::Float(2) } });
+    const auto* source = runtime.FindPropertyValue("ropeUv");
+    ASSERT_NE(source, nullptr);
+    for (const bool from_script : { false, true }) {
+        SCOPED_TRACE(from_script);
+        runtime.ApplyProjectPropertyOverride({ { "ropeUv", RuntimeScalarValue::Float(2) } });
+        ASSERT_EQ(source->SubscriberCount(), 0u);
+        const auto key = runtime.CreateLayerFromTemplate("particle.json", "");
+        ASSERT_FALSE(key.empty());
+        ASSERT_EQ(source->SubscriberCount(), 16u);
+        ASSERT_EQ(runtime.sceneScriptCount(), 8u);
+        const auto* root = stage.scene->paritileSys->ForLayer(key);
+        ASSERT_NE(root, nullptr);
+        ASSERT_EQ(root->Children().size(), 1u);
+        EXPECT_FLOAT_EQ(root->UvScale(), 2.0f);
+        runtime.ApplyProjectPropertyOverride({ { "ropeUv", RuntimeScalarValue::Float(3) } });
+        EXPECT_FLOAT_EQ(root->Children().front()->UvScale(), 3.0f);
+        if (from_script) {
+            stage.Run("thisScene.destroyLayer(thisScene.getLayer('" + key + "'));");
+            stage.Frame();
+        } else {
+            ASSERT_TRUE(runtime.DestroyLayer(key));
+        }
+        ASSERT_EQ(stage.scene->paritileSys->ForLayer(key), nullptr);
+        ASSERT_EQ(source->SubscriberCount(), 0u);
+        ASSERT_EQ(runtime.sceneScriptCount(), from_script ? 1u : 0u);
+        ASSERT_EQ(runtime.UnwindingScriptInputCount(), from_script ? 4u : 0u);
+        runtime.ApplyProjectPropertyOverride({ { "ropeUv", RuntimeScalarValue::Float(4) } });
+        EXPECT_FLOAT_EQ(source->getFloat(), 4.0f);
+    }
+    const auto key = runtime.CreateLayerFromTemplate("particle.json", "");
+    ASSERT_FALSE(key.empty());
+    ASSERT_EQ(source->SubscriberCount(), 16u);
+    ASSERT_EQ(runtime.sceneScriptCount(), 9u);
+    ASSERT_TRUE(runtime.SetNodeTranslate("sparks", { 1, 0, 0 }));
+    stage.Frame();
+    ASSERT_EQ(stage.scene->paritileSys->ForLayer(key), nullptr);
+    ASSERT_EQ(source->SubscriberCount(), 0u);
+    ASSERT_EQ(runtime.sceneScriptCount(), 1u);
+    ASSERT_EQ(runtime.UnwindingScriptInputCount(), 4u);
+    ASSERT_FLOAT_EQ(runtime.NodeTranslate("sparks").x(), 2.0f);
+    runtime.ApplyProjectPropertyOverride({ { "ropeUv", RuntimeScalarValue::Float(5) } });
+    stage.Frame();
+    EXPECT_EQ(runtime.UnwindingScriptInputCount(), 0u);
+    EXPECT_FLOAT_EQ(runtime.NodeTranslate("sparks").x(), 2.0f);
+    EXPECT_EQ(runtime.scriptErrorCount(), 0u);
+}
 
 TEST(ParticleScripts, EmitParticlesEmitsAtOnceEvenWithNoRateOfItsOwn)
 {

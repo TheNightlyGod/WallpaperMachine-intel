@@ -54,11 +54,45 @@ final class StorageCopierTests: XCTestCase {
         XCTAssertEqual(try read("102", in: copy), "now a file")
     }
 
+    func testPreparationRejectsTwoWallpaperFoldersAtTheSameTargetName() throws {
+        try put("owned", "linked/paper/project.json")
+        let owned = source.appendingPathComponent("linked/paper")
+        let otherName = equivalentSpelling(of: owned)
+        try put("manual", "manual/\(otherName)/project.json")
+        try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
+
+        let copier = StorageCopier(tolerant: true)
+        XCTAssertThrowsError(try copier.mirror([owned, source.appendingPathComponent("manual/\(otherName)")], into: copy))
+        XCTAssertEqual(try read("paper/project.json", in: copy), "owned")
+        XCTAssertEqual(try read("manual/\(otherName)/project.json", in: source), "manual")
+    }
+
+    func testLaunchRejectsAFileThatWouldOverwriteAPreparedWallpaperFolder() throws {
+        try put("owned", "linked/paper/project.json")
+        let owned = source.appendingPathComponent("linked/paper")
+        let otherName = equivalentSpelling(of: owned)
+        try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
+        try StorageCopier(tolerant: true).mirror([owned], into: copy)
+        let prepared = try inode("paper", in: copy)
+        try put("manual file", "manual/\(otherName)")
+
+        let copier = StorageCopier(tolerant: false)
+        XCTAssertThrowsError(try copier.mirror([owned, source.appendingPathComponent("manual/\(otherName)")], into: copy))
+        XCTAssertEqual(try read("paper/project.json", in: copy), "owned")
+        XCTAssertEqual(try inode("paper", in: copy), prepared)
+    }
+
     func testAMissingSourceRemovesTheCopy() throws {
         try StorageCopier(tolerant: false).mirror(source, to: copy)
         try FileManager.default.removeItem(at: source)
         try StorageCopier(tolerant: false).mirror(source, to: copy)
         XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
+    }
+
+    private func equivalentSpelling(of entry: URL) -> String {
+        let uppercase = entry.lastPathComponent.uppercased()
+        let alternate = entry.deletingLastPathComponent().appendingPathComponent(uppercase)
+        return FileManager.default.fileExists(atPath: alternate.path) ? uppercase : entry.lastPathComponent
     }
 
     private func put(_ text: String, _ path: String) throws {

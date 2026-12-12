@@ -63,6 +63,9 @@ final class SceneWallpaperPreviewSurface: WallpaperPreviewSurface {
     let view: NSView
     var onReady: (() -> Void)?
     var onFailure: ((String) -> Void)?
+    /// The layer the renderer draws into once started, which answers a frame request
+    /// (`DesktopPosterNotification`); nil before `start()` and after `stop()`.
+    var frameLayer: CALayer? { metal }
     private let request: WallpaperPreviewRequest
     private let cacheURL: URL
     private var metal: CAMetalLayer?

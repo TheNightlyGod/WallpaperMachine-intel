@@ -98,8 +98,11 @@ struct AnimatedPreview: NSViewRepresentable {
   let data: Data?
   let isPlaying: Bool
   var contentMode: ContentMode = .fill
+  var playsDuringTracking = false
 
-  func makeNSView(context: Context) -> AnimatedPreviewView { AnimatedPreviewView() }
+  func makeNSView(context: Context) -> AnimatedPreviewView {
+    AnimatedPreviewView(frame: .zero, playsDuringTracking: playsDuringTracking)
+  }
 
   func updateNSView(_ view: AnimatedPreviewView, context: Context) {
     view.contentMode = contentMode
@@ -119,6 +122,7 @@ final class AnimatedPreviewView: NSView {
     didSet { if contentMode != oldValue { needsLayout = true } }
   }
   private var frames: AnimatedFrames?
+  private let playsDuringTracking: Bool
   private let prepareFrames: @Sendable (Data) async -> AnimatedFrames?
   private var sourceLoad: Task<Void, Never>?
   private var loadedData: Data?
@@ -133,15 +137,20 @@ final class AnimatedPreviewView: NSView {
   /// The decode under way. Cancelled when what it decodes is no longer wanted, and checked again
   /// on its return, so a late frame is never drawn.
   private var decode: Task<Void, Never>?
+  private var decodeGeneration: UInt64 = 0
   private var isPlaying = false
   private var occlusionObserver: NSObjectProtocol?
   private let content = CALayer()
 
   override convenience init(frame: NSRect) {
-    self.init(frame: frame, prepareFrames: { await AnimatedFrames.load($0) })
+    self.init(frame: frame, playsDuringTracking: false)
   }
 
-  init(frame: NSRect, prepareFrames: @escaping @Sendable (Data) async -> AnimatedFrames?) {
+  init(
+    frame: NSRect, playsDuringTracking: Bool = false,
+    prepareFrames: @escaping @Sendable (Data) async -> AnimatedFrames? = { await AnimatedFrames.load($0) }
+  ) {
+    self.playsDuringTracking = playsDuringTracking
     self.prepareFrames = prepareFrames
     super.init(frame: frame)
     wantsLayer = true
@@ -154,6 +163,7 @@ final class AnimatedPreviewView: NSView {
 
   deinit {
     sourceLoad?.cancel()
+    decode?.cancel()
     timer?.invalidate()
     if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
   }
@@ -257,9 +267,11 @@ final class AnimatedPreviewView: NSView {
 
   private func schedule(after delay: TimeInterval) {
     timer?.invalidate()
-    timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+    let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated { self?.advance() }
     }
+    self.timer = timer
+    RunLoop.main.add(timer, forMode: playsDuringTracking ? .common : .default)
   }
 
   /// The current frame's time is up: the next one goes on show if it is ready, or as soon as it is.
@@ -298,13 +310,24 @@ final class AnimatedPreviewView: NSView {
     let pixels = Int((max(bounds.width, bounds.height, 64) * scale).rounded(.up))
     let colorSpace = (window?.colorSpace ?? window?.screen?.colorSpace)?.cgColorSpace
     decode?.cancel()
-    decode = Task { [weak self] in
-      let image = await Task.detached(priority: .utility) {
-        frames.image(at: index, maxPixelSize: pixels, colorSpace: colorSpace)
-      }.value
-      guard !Task.isCancelled, let self else { return }
-      self.decode = nil
-      done(image)
+    decodeGeneration &+= 1
+    let generation = decodeGeneration
+    decode = Task.detached(priority: .utility) { [weak self, playsDuringTracking] in
+      guard !Task.isCancelled else { return }
+      let image = frames.image(at: index, maxPixelSize: pixels, colorSpace: colorSpace)
+      guard !Task.isCancelled else { return }
+      let deliver: @MainActor () -> Void = { [weak self] in
+        guard let self, self.decode != nil, self.decodeGeneration == generation else { return }
+        self.decode = nil
+        done(image)
+      }
+      if playsDuringTracking {
+        let main = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(main, CFRunLoopMode.commonModes.rawValue) { MainActor.assumeIsolated { deliver() } }
+        CFRunLoopWakeUp(main)
+      } else {
+        await deliver()
+      }
     }
   }
 }

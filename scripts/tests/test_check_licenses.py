@@ -15,6 +15,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 SPEC = importlib.util.spec_from_file_location("check_licenses", SCRIPTS / "check_licenses.py")
 check_licenses = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = check_licenses
 SPEC.loader.exec_module(check_licenses)
 
 BUILD_RS = """

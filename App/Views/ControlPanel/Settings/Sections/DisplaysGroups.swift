@@ -1,5 +1,61 @@
 import SwiftUI
 
+// MARK: - Multi-display span
+
+/// Phase 1 multi-display span toggle (Native Video and packaged Still Image wallpapers only),
+/// shown in Settings › Displays whenever 2 or more displays are connected.
+struct DisplaysSpanGroup: View {
+  @Environment(PanelController.self) private var controller
+
+  var body: some View {
+    let state = controller.displaySpanState
+    let settings = controller.settings
+    let groupMatches =
+      settings.search.matches(settings.text(DisplaysSettingsSection.span.title ?? ""))
+      || settings.search.matches(settings.text(SettingsSection.displays.title))
+    SettingsGroup(DisplaysSettingsSection.span, in: .displays) {
+      DisplaysRow(item: DisplaysSettingsSection.spanEnabled, forced: groupMatches) {
+        Toggle(
+          noLabel,
+          isOn: Binding(
+            get: { state.isEnabled },
+            set: { enabled in
+              controller.launch(PanelActionCoordinator.key("displaySpan"), policy: .latestWins) {
+                try await controller.setDisplaySpanEnabled(enabled)
+              }
+            })
+        )
+        .labelsHidden()
+        .toggleStyle(.switch)
+        .disabled(controller.isStoreBusy)
+      }
+      if state.isEnabled {
+        switch state.unsupportedActiveKind {
+        case .scene:
+          DisplaysNote(
+            text: L(
+              "Multi-display span applies to video and still-image wallpapers only. Active scene wallpapers stay in their per-display mode."
+            ),
+            tone: .warning)
+        case .web:
+          DisplaysNote(
+            text: L(
+              "Multi-display span applies to video and still-image wallpapers only. Active web wallpapers stay in their per-display mode."
+            ),
+            tone: .warning)
+        case nil:
+          if state.needsSharedWallpaper {
+            DisplaysNote(
+              text: L(
+                "Apply the same video or still-image wallpaper to multiple displays, or mirror a display, to span it across screens."
+              ))
+          }
+        }
+      }
+    }
+  }
+}
+
 // MARK: - Display layouts
 
 /// Display layouts: the arrangements of wallpapers saved for the enabled independent displays, each
@@ -17,7 +73,9 @@ struct DisplaysLayoutsGroup: View {
     let state = controller.displayLayoutsState
     let settings = controller.settings
     let locked = controller.isStoreBusy
-    let groupMatches = settings.search.matches(settings.text(DisplaysSettingsSection.layouts.title ?? ""))
+    let groupMatches =
+      settings.search.matches(settings.text(DisplaysSettingsSection.layouts.title ?? ""))
+      || settings.search.matches(settings.text(SettingsSection.displays.title))
     let showsSave = groupMatches || settings.search.shows(DisplaysSettingsSection.layoutsSave)
     let error = model.layoutOutcome?.failure ?? state.loadError
     SettingsGroup(DisplaysSettingsSection.layouts, in: .displays) {
@@ -66,6 +124,7 @@ struct DisplaysLayoutsGroup: View {
     } else {
       HStack(spacing: 8) {
         Button("Save current layout…") { model.beginNewLayout() }
+          .buttonStyle(.panelSecondary(size: .small))
           .focused($focus, equals: .new)
           .disabled(locked || !state.canSave || state.isFull)
         Spacer(minLength: 0)
@@ -112,12 +171,13 @@ private struct DisplaysLayoutRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
           HStack(spacing: 8) {
             Button("Cancel") { model.cancelDelete() }
-            Button("Delete") {
+              .buttonStyle(.panelSecondary(size: .small))
+            Button("Delete", role: .destructive) {
               controller.launch(PanelActionCoordinator.key("displayLayoutDelete", id: layout.id)) {
                 await model.deleteLayout(layout.id)
               }
             }
-            .foregroundStyle(theme.surface.danger.color)
+            .buttonStyle(.panelSecondary(size: .small))
             .focused(focus, equals: .confirmDelete(layout.id))
             .disabled(locked)
           }
@@ -129,44 +189,79 @@ private struct DisplaysLayoutRow: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(verbatim: L("Delete layout")))
       } else {
-        DisplaysRowLayout {
-          VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: layout.name)
-              .font(.system(size: 13, weight: .semibold))
-              .lineLimit(1)
-            ForEach(layout.assignments.indices, id: \.self) { index in
-              let assignment = layout.assignments[index]
-              Text(verbatim: L("\(assignment.displayTitle): \(assignment.wallpaperTitle)"))
-                .font(.system(size: 11.5))
-                .foregroundStyle(theme.surface.muted.color)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            }
-            if let reason = layout.unavailableReason {
-              Text(verbatim: reason)
-                .font(.system(size: 11.5))
-                .foregroundStyle(theme.surface.warning.color)
-            }
-          }
-          .frame(maxWidth: .infinity, alignment: .leading)
-          HStack(spacing: 8) {
-            Button("Apply") {
-              controller.launch(PanelActionCoordinator.key("displayLayoutApply", id: layout.id)) {
-                await model.applyLayout(layout.id)
+        VStack(alignment: .leading, spacing: 6) {
+          DisplaysRowLayout {
+            VStack(alignment: .leading, spacing: 2) {
+              HStack(spacing: 6) {
+                Text(verbatim: layout.name)
+                  .font(.system(size: 13, weight: .semibold))
+                  .lineLimit(1)
+                if layout.autoApplyOnConnect {
+                  Text("Auto-apply")
+                    .font(.panel(.badge))
+                    .foregroundStyle(theme.accent.accent.color)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(theme.surface.well.color, in: Capsule())
+                    .overlay {
+                      Capsule().strokeBorder(theme.surface.divider.color, lineWidth: 0.5)
+                    }
+                    .lineLimit(1)
+                }
+              }
+              ForEach(layout.assignments.indices, id: \.self) { index in
+                let assignment = layout.assignments[index]
+                Text(verbatim: L("\(assignment.displayTitle): \(assignment.wallpaperTitle)"))
+                  .font(.system(size: 11.5))
+                  .foregroundStyle(theme.surface.muted.color)
+                  .lineLimit(1)
+                  .truncationMode(.middle)
+              }
+              if let reason = layout.unavailableReason {
+                Text(verbatim: reason)
+                  .font(.system(size: 11.5))
+                  .foregroundStyle(theme.surface.warning.color)
               }
             }
-            .accessibilityLabel(Text(verbatim: L("Apply layout “\(layout.name)”")))
-            .focused(focus, equals: .apply(layout.id))
-            .disabled(locked || layout.unavailableReason != nil)
-            Button("Rename…") { model.beginRenaming(layout) }
-              .accessibilityLabel(Text(verbatim: L("Rename layout “\(layout.name)”")))
-              .focused(focus, equals: .rename(layout.id))
-              .disabled(locked)
-            Button("Delete…") { model.askToDelete(layout.id) }
-              .accessibilityLabel(Text(verbatim: L("Delete layout “\(layout.name)”")))
-              .focused(focus, equals: .delete(layout.id))
-              .disabled(locked)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+              Button("Apply") {
+                controller.launch(PanelActionCoordinator.key("displayLayoutApply", id: layout.id)) {
+                  await model.applyLayout(layout.id)
+                }
+              }
+              .buttonStyle(.panelSecondary(size: .small))
+              .accessibilityLabel(Text(verbatim: L("Apply layout “\(layout.name)”")))
+              .focused(focus, equals: .apply(layout.id))
+              .disabled(locked || layout.unavailableReason != nil)
+              Button("Rename…") { model.beginRenaming(layout) }
+                .buttonStyle(.panelSecondary(size: .small))
+                .accessibilityLabel(Text(verbatim: L("Rename layout “\(layout.name)”")))
+                .focused(focus, equals: .rename(layout.id))
+                .disabled(locked)
+              Button("Delete…") { model.askToDelete(layout.id) }
+                .buttonStyle(.panelSecondary(size: .small))
+                .accessibilityLabel(Text(verbatim: L("Delete layout “\(layout.name)”")))
+                .focused(focus, equals: .delete(layout.id))
+                .disabled(locked)
+            }
           }
+          Toggle(
+            "Apply automatically when connected",
+            isOn: Binding(
+              get: { layout.autoApplyOnConnect },
+              set: { enabled in
+                controller.launch(PanelActionCoordinator.key("displayLayoutAutoApply", id: layout.id)) {
+                  await model.setLayoutAutoApply(layout.id, enabled: enabled)
+                }
+              })
+          )
+          .toggleStyle(.switch)
+          .font(.panel(.footnote))
+          .foregroundStyle(theme.surface.muted.color)
+          .disabled(locked)
+          .accessibilityLabel(Text(verbatim: L("Apply layout “\(layout.name)” automatically when connected")))
+          .accessibilityIdentifier("displays.layout-auto-apply.\(layout.id)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -189,15 +284,22 @@ struct DisplaysPlansGroup: View {
 
   var body: some View {
     let model = controller.displaysSettings
+    let settings = controller.settings
     let plans = controller.playlistPlanRows
+    let groupMatches =
+      settings.search.matches(settings.text(DisplaysSettingsSection.plans.title ?? ""))
+      || settings.search.matches(settings.text(SettingsSection.displays.title))
+      || settings.search.shows(DisplaysSettingsSection.plansList)
     SettingsGroup(DisplaysSettingsSection.plans, in: .displays) {
-      if plans.isEmpty {
+      if plans.isEmpty && groupMatches {
         DisplaysNote(
           text: L("No saved playlists yet. Set up a display’s playlist above, then choose Save as…."))
       }
-      // The rows are not units of the search: the group is found by its title or by the Saved
-      // playlist rows on the displays.
-      ForEach(plans) { plan in DisplaysPlanRowView(plan: plan, focus: $focus) }
+      ForEach(plans) { plan in
+        if groupMatches || settings.search.matches(plan.name) {
+          DisplaysPlanRowView(plan: plan, focus: $focus)
+        }
+      }
     }
     .onChange(of: model.planFocus, initial: true) { _, target in
       guard let target else { return }
@@ -241,12 +343,13 @@ private struct DisplaysPlanRowView: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           HStack(spacing: 8) {
             Button("Cancel") { model.cancelPlanDelete() }
-            Button("Delete") {
+              .buttonStyle(.panelSecondary(size: .small))
+            Button("Delete", role: .destructive) {
               controller.launch(PanelActionCoordinator.key("playlistPlanDelete", id: plan.id)) {
                 try await model.deletePlan(plan.id)
               }
             }
-            .foregroundStyle(theme.surface.danger.color)
+            .buttonStyle(.panelSecondary(size: .small))
             .focused(focus, equals: .confirmDelete(plan.id))
             .disabled(locked)
           }
@@ -268,9 +371,11 @@ private struct DisplaysPlanRowView: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           HStack(spacing: 8) {
             Button("Rename…") { model.beginRenaming(plan) }
+              .buttonStyle(.panelSecondary(size: .small))
               .focused(focus, equals: .rename(plan.id))
               .disabled(locked)
             Button("Delete…") { model.askToDeletePlan(plan.id) }
+              .buttonStyle(.panelSecondary(size: .small))
               .focused(focus, equals: .delete(plan.id))
               .disabled(locked)
           }
@@ -359,6 +464,7 @@ struct DisplaysSolarGroup: View {
                 try await model.clearLocation()
               }
             }
+            .buttonStyle(.panelSecondary(size: .small))
             .disabled(busy)
           }
           Button("Save location") { save() }
@@ -400,6 +506,7 @@ struct DisplaysSolarGroup: View {
                 try await controller.showSolarLocationSettings()
               }
             }
+            .buttonStyle(.panelSecondary(size: .small))
             .disabled(busy)
           } else {
             Button("Use current location") {
@@ -407,9 +514,14 @@ struct DisplaysSolarGroup: View {
                 try await model.startAutomaticLocation()
               }
             }
+            .buttonStyle(.panelSecondary(size: .small))
             .disabled(busy)
           }
         }
+      }
+      if let today = DisplaysSolarReadout.todaySummary(solar: controller.solarSettings, locale: locale) {
+        DisplaysNote(text: today)
+          .accessibilityIdentifier("displays.solar-today")
       }
       DisplaysNote(text: L("Solar times are approximate. Near the poles, a day may have no sunrise or sunset."))
     }

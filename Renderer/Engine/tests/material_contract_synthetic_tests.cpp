@@ -274,7 +274,7 @@ protected:
         std::size_t i = 0;
         for (float v : expected) { EXPECT_NEAR(at->second[i], v, 0.00001f) << name << '[' << i << ']'; ++i; }
     }
-    void UVs(const SceneMesh& mesh, float u, float v) {
+    void UVs(const auto& mesh, float u, float v) {
         ASSERT_GT(mesh.VertexCount(), 0u);
         const auto& array = mesh.GetVertexArray(0);
         const auto offsets = array.GetAttrOffsetMap();
@@ -327,8 +327,8 @@ protected:
         EXPECT_TRUE(state.has_value()); EXPECT_TRUE(layout.has_value());
         if (!state || !layout) return {};
         const auto frame = TextLayerRenderFrameForLayout(*state,*layout);
-        return {std::clamp(static_cast<int32_t>(std::floor(frame.size.x())),4,4096),
-                std::clamp(static_cast<int32_t>(std::floor(frame.size.y())),4,4096)};
+        return {std::clamp(static_cast<int32_t>(std::floor(frame.size.x())),4,kTextEffectExtentLimit),
+                std::clamp(static_cast<int32_t>(std::floor(frame.size.y())),4,kTextEffectExtentLimit)};
     }
     void TargetExtent(Scene& scene,const std::string& key,const std::array<int32_t,2>& extent) {
         const auto* target = scene.FindRenderTarget(key);
@@ -342,7 +342,7 @@ protected:
     }
     std::array<float,3> EffectiveTint(Scene& scene, SceneNode& node, const SceneMaterial& material) {
         std::array<float,3> rgb {-9,-9,-9};
-        const auto overlay = [&](const ShaderValue& value) {
+        const auto overlay = [&](std::span<const float> value) {
             for (std::size_t i = 0; i < std::min(rgb.size(),value.size()); ++i) rgb[i] = value[i];
         };
         if (const auto at = material.customShader.shader->default_uniforms.find("g_Color");
@@ -353,7 +353,7 @@ protected:
         updater.InitUniforms(&node,0,[](std::string_view name) { return name == "g_Color"; });
         sprite_map_t sprites;
         updater.FrameBegin();
-        updater.UpdateUniforms(&node,0,sprites,[&](std::string_view name,const ShaderValue& value) {
+        updater.UpdateUniforms(&node,0,sprites,[&](std::string_view name,std::span<const float> value) {
             // Own the lanes synchronously; the callback reference must not escape.
             if (name == "g_Color") overlay(value);
         });
@@ -397,6 +397,37 @@ TEST_F(MaterialContracts, AuthoredStorageControlsCardAndFlatPuppetUVs) {
         ASSERT_EQ(chain->FinalMesh().Submeshes().size(),1u);
         UVs(chain->FinalMesh(),1,1);
     }
+}
+
+TEST_F(MaterialContracts, DirectPuppetSamplesThePictureWithinStoredTexturePadding) {
+    Material("materials/mesh.json", "contract_image", {"sheet", "aux"});
+    for (bool padded : {false, true}) for (bool nopadding : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << padded << ' ' << nopadding);
+        Put("materials/sheet.tex", Tex(8, 8, 6, 4, padded ? 8 : 6, padded ? 8 : 4));
+        auto image = Image();
+        Puppet(image, 1);
+        PutJson("models/puppet.json", {{"material", "materials/base.json"}, {"autosize", false},
+            {"puppet", "models/square.mdl"}, {"nopadding", nopadding}});
+        auto scene = Load(Json::array({image})); ASSERT_NE(scene, nullptr);
+        auto* node = Node(*scene, "owner"); ASSERT_NE(node, nullptr);
+        ASSERT_TRUE(node->Camera().empty());
+        ASSERT_NE(node->Mesh(), nullptr);
+        UVs(*node->Mesh(), padded ? 0.75f : 1.0f, padded ? 0.5f : 1.0f);
+    }
+}
+
+TEST_F(MaterialContracts, IndependentPuppetSlotsUseTheirOwnTextureExtents) {
+    Put("materials/sheet.tex", Tex(8, 8, 6, 4, 8, 8));
+    Material("materials/channels.json", "contract_image", {"sheet", "aux"});
+    auto image = Image();
+    Puppet(image, 1, true);
+    auto scene = Load(Json::array({image})); ASSERT_NE(scene, nullptr);
+    auto* node = Node(*scene, "owner"); ASSERT_NE(node, nullptr);
+    ASSERT_NE(node->Mesh(), nullptr);
+    const auto& pieces = node->Mesh()->Submeshes();
+    ASSERT_EQ(pieces.size(), 2u);
+    UVs(pieces[0], 1.0f, 1.0f);
+    UVs(pieces[1], 0.75f, 0.5f);
 }
 
 TEST_F(MaterialContracts, MipBudgetNeverChangesAuthoredPaddingFacts) {

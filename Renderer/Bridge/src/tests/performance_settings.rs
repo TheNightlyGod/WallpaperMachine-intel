@@ -688,10 +688,19 @@ async fn unload_reports_a_failure_to_release_prepared_desktops_and_can_retry() {
     assert_eq!(bridge.app_snapshot().await.unwrap().active_wallpaper_ids, active);
     bridge.set_presentation_unloaded(true).await.unwrap();
     // The failed operation schedules a repair of the old assignment. If it was
-    // already in flight, its stale completion schedules a repair of the new unload.
+    // already in flight, its stale completion schedules a repair of the new unload,
+    // which closes whatever is open when it lands: let repairs settle before reloading.
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !engine.rendered_scenes().is_empty() { tokio::task::yield_now().await; }
-    }).await.expect("the retry and any stale repair must leave every desktop unloaded");
+        while !bridge.operation_repairs_idle_for_test().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the retry's repairs settle");
+    assert!(
+        engine.rendered_scenes().is_empty(),
+        "the retry and any stale repair must leave every desktop unloaded"
+    );
     bridge.set_presentation_unloaded(false).await.unwrap();
     assert!(!engine.rendered_scenes().is_empty());
 }

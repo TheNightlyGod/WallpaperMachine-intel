@@ -329,6 +329,31 @@ final class PanelPerformanceSettingsTests: PanelTestCase {
     }
   }
 
+  func testHideWindowsForScreenTimeIsStoredAndWarnsWhenDesktopPictureIsOff() async throws {
+    try pinPanelLanguageToEnglish()
+    try await withRecordingPanel { panel, _ in
+      let controller = panel.controller
+      XCTAssertFalse(controller.playbackSettings.hidesWindowsForScreenTime)
+      XCTAssertNil(controller.playbackSettings.hideWindowsForScreenTimeNote)
+
+      try await controller.setHidesWindowsForScreenTime(true)
+      XCTAssertTrue(controller.playback.hidesWindowsForScreenTime)
+      XCTAssertTrue(controller.playbackSettings.hidesWindowsForScreenTime)
+      XCTAssertTrue(controller.isSwitchOn(.hideWindowsForScreenTime))
+      XCTAssertNil(
+        controller.playbackSettings.hideWindowsForScreenTimeNote,
+        "Default note applies while the static desktop picture fallback is on")
+
+      controller.playback.writesDesktopPicture = false
+      let warning = try XCTUnwrap(controller.playbackSettings.hideWindowsForScreenTimeNote)
+      XCTAssertTrue(warning.contains("Use the wallpaper as the macOS desktop picture"))
+
+      try await controller.setSwitch(.hideWindowsForScreenTime, to: false)
+      XCTAssertFalse(controller.playbackSettings.hidesWindowsForScreenTime)
+      XCTAssertNil(controller.playbackSettings.hideWindowsForScreenTimeNote)
+    }
+  }
+
   /// The muting of every wallpaper is the app's own preference: stored, reported and kept across a
   /// relaunch; wallpapers keep their own sound until the user mutes them all.
   func testMutingEveryWallpaperIsStoredReportedAndSurvivesARelaunch() async throws {

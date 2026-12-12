@@ -65,6 +65,38 @@ final class InspectorPolicyTests: InspectorTestCase {
     XCTAssertFalse(reapplies(nil))
   }
 
+  /// The offer carries the button's words and symbol, so every inspector draws Apply and Reapply
+  /// alike: each its own label and symbol, and Apply never the Play symbol a rotation starts with.
+  func testApplyAndReapplyCarryTheirOwnLabelAndSymbolAndApplyIsNotPlay() {
+    let apply = ApplyOffer(wallpaperID: "a", shownID: "b", canApply: true, isBusy: { _ in false })
+    let reapply = ApplyOffer(wallpaperID: "a", shownID: "a", canApply: true, isBusy: { _ in false })
+    XCTAssertEqual(apply.systemImage, ApplyOffer.symbol)
+    XCTAssertEqual(reapply.systemImage, ApplyOffer.reapplySymbol)
+    XCTAssertNotEqual(apply.title, reapply.title)
+    XCTAssertFalse(apply.title.isEmpty || reapply.title.isEmpty)
+    XCTAssertNotEqual(apply.systemImage, "play.fill", "Play starts a rotation; applying is not playing")
+    XCTAssertEqual(apply.help, apply.title, "with no display to name, the help is the label")
+  }
+
+  /// With a display to name, the help says where the wallpaper goes; the label, which VoiceOver's
+  /// action and the UI tests read, stays the bare verb.
+  func testTheHelpNamesTheTargetDisplayOnlyWhenTheOfferHasOne() {
+    func offer(shown: String?, target: String?) -> ApplyOffer {
+      ApplyOffer(wallpaperID: "a", shownID: shown, canApply: true, targetName: target, isBusy: { _ in false })
+    }
+    let unnamed = offer(shown: nil, target: nil)
+    let named = offer(shown: nil, target: "Studio")
+    XCTAssertEqual(unnamed.help, unnamed.title)
+    XCTAssertTrue(named.help.contains("Studio"))
+    XCTAssertEqual(named.title, unnamed.title, "the label does not grow with the name")
+    XCTAssertEqual(named.systemImage, unnamed.systemImage)
+
+    let reapply = offer(shown: "a", target: "Studio")
+    XCTAssertTrue(reapply.help.contains("Studio"))
+    XCTAssertNotEqual(reapply.help, named.help, "reapplying and applying say so in the help too")
+    XCTAssertEqual(reapply.title, offer(shown: "a", target: nil).title)
+  }
+
   /// Port of `ControlPanelDisplayLayoutTests.testInspectorAppliesToEveryDisplay...` (offered with two
   /// displays that can take a wallpaper, not with one; nothing to do once all show it).
   func testApplyToAllDisplaysNeedsTwoSharedDisplaysAndAWallpaperThatCanRun() {
@@ -258,6 +290,42 @@ final class InspectorPolicyTests: InspectorTestCase {
     }
   }
 
+  // MARK: Apply changes
+
+  /// Revert and Apply changes are drawn only while something waits to be applied, and Apply
+  /// changes then takes the accent from Apply wallpaper: one accent button at a time.
+  func testTheFooterAndItsAccentApplyAppearOnlyWhileSomethingWaitsToBeApplied() {
+    func make(dirty: Bool = false, inputs: InspectorOptions.Inputs = .init()) -> InspectorOptions {
+      InspectorOptions.make(
+        BridgeSnapshotFixtures.options(
+          wallpaperId: "w", dirty: dirty,
+          properties: [property("caption", .textInput, label: "Caption", value: .string(value: "Hi"))]),
+        inputs: inputs)
+    }
+    let clean = make()
+    XCTAssertFalse(InspectorPolicy.showsFooter(clean), "nothing to apply or revert")
+    XCTAssertEqual(InspectorPolicy.primaryAction(clean), .applyWallpaper)
+    XCTAssertFalse(InspectorPolicy.showsFooter(nil), "the options are still loading")
+    XCTAssertEqual(InspectorPolicy.primaryAction(nil), .applyWallpaper)
+
+    var typed = InspectorOptions.Inputs()
+    typed.textDrafts = ["caption": "Hello"]
+    var chosen = InspectorOptions.Inputs()
+    chosen.pendingValues = ["caption": .string(value: "Hey")]
+    var engine = InspectorOptions.Inputs()
+    engine.pendingEngineValues = [.brightness: .number(value: 60)]
+    let waiting: [(String, InspectorOptions)] = [
+      ("an edit the bridge holds", make(dirty: true)), ("text typed", make(inputs: typed)),
+      ("a value on its way", make(inputs: chosen)),
+      ("an engine option on its way", make(inputs: engine)),
+    ]
+    for (what, options) in waiting {
+      XCTAssertTrue(InspectorPolicy.showsFooter(options), what)
+      XCTAssertEqual(InspectorPolicy.primaryAction(options), .applyChanges, what)
+      XCTAssertTrue(options.canRevert, "\(what): the footer's buttons have something to act on")
+    }
+  }
+
   // MARK: Frame rate
 
   func testADisplayTheNativePlayerDrawsOnHasNoFrameRateToSet() {
@@ -275,21 +343,35 @@ final class InspectorPolicyTests: InspectorTestCase {
       "a clip plays at its own rate on the native player; another display of it keeps the row")
   }
 
+  func testTheScalePercentageSliderIsOfferedWhereTheScaleFactorSizesAPicture() {
+    func offered(_ kind: BridgeWallpaperKind) -> Bool {
+      InspectorPolicy.offersScalePercentage(
+        InspectorOptions.make(BridgeSnapshotFixtures.options(wallpaperId: "w", kind: kind)))
+    }
+    XCTAssertTrue(offered(.projectScene))
+    XCTAssertTrue(offered(.video))
+    XCTAssertFalse(offered(.webpage), "a web page always fills its window")
+  }
+
   func testFitWithBlurredBackdropIsOfferedWhereAScalingModeMovesThePicture() {
     let configurations = [
       InspectorRenderFixture.config("primary", "Studio Display (1 - Primary)", mode: .fill, factor: 1, pan: (0.5, 0.5)),
       InspectorRenderFixture.config("second", "LG UltraFine (2 - Secondary)", mode: .matchBlurred, factor: 1, pan: (0.5, 0.5)),
+      InspectorRenderFixture.config("third", "Built-in (3 - Secondary)", mode: .fillBlurred, factor: 0.8, pan: (0.5, 0.5)),
     ]
     for kind in [BridgeWallpaperKind.projectScene, .video] {
       let options = InspectorOptions.make(
         BridgeSnapshotFixtures.options(wallpaperId: "w", kind: kind, displayConfigurations: configurations))
       XCTAssertEqual(
-        options.displays.map { InspectorPolicy.offersBlurredFit(options, display: $0) }, [true, true], "\(kind)")
+        options.displays.map { InspectorPolicy.offersBlurredFit(options, display: $0) }, [true, true, true], "\(kind)")
+      XCTAssertEqual(
+        options.displays.map { InspectorPolicy.offersBlurredFill(options, display: $0) }, [true, true, true], "\(kind)")
     }
-    // A web page fills its window whatever the mode; a display already set to it keeps it shown.
+    // A web page fills its window whatever the mode; a display already set to a blurred mode keeps it shown.
     let web = InspectorOptions.make(
       BridgeSnapshotFixtures.options(wallpaperId: "w", kind: .webpage, displayConfigurations: configurations))
-    XCTAssertEqual(web.displays.map { InspectorPolicy.offersBlurredFit(web, display: $0) }, [false, true])
+    XCTAssertEqual(web.displays.map { InspectorPolicy.offersBlurredFit(web, display: $0) }, [false, true, false])
+    XCTAssertEqual(web.displays.map { InspectorPolicy.offersBlurredFill(web, display: $0) }, [false, false, true])
   }
 
   func testOnlyANativelyPlayedVideoWithABlurredBackdropIsToldItsBarsStayBlack() {
@@ -299,11 +381,15 @@ final class InspectorPolicyTests: InspectorTestCase {
         InspectorRenderFixture.config("primary", "Studio Display (1 - Primary)", mode: .matchBlurred, factor: 1, pan: (0.5, 0.5)),
         InspectorRenderFixture.config("second", "LG UltraFine (2 - Secondary)", mode: .matchBlurred, factor: 1, pan: (0.5, 0.5)),
         InspectorRenderFixture.config("third", "Built-in (3 - Secondary)", mode: .match, factor: 1, pan: (0.5, 0.5)),
+        InspectorRenderFixture.config("fourth", "Pro Display (4 - Secondary)", mode: .fillBlurred, factor: 0.8, pan: (0.5, 0.5)),
+        InspectorRenderFixture.config("fifth", "Sidecar (5 - Secondary)", mode: .fillBlurred, factor: 0.8, pan: (0.5, 0.5)),
       ])
     var inputs = InspectorOptions.Inputs()
-    inputs.nativePlayerDisplays = [1, 3]
+    inputs.nativePlayerDisplays = [1, 3, 4]
     let displays = InspectorOptions.make(snapshot, inputs: inputs).displays
-    XCTAssertEqual(displays.map(InspectorPolicy.blurredFitNote(for:)), [.nativePlayer, .none, .none])
+    XCTAssertEqual(
+      displays.map(InspectorPolicy.blurredFitNote(for:)),
+      [.nativePlayer, .none, .none, .nativePlayer, .none])
   }
 
   func testAStillTheAppPackagedIsToldByItsIdAndTheArtworkIdIsRead() {
@@ -389,5 +475,151 @@ final class InspectorPolicyTests: InspectorTestCase {
         property("d", .text, label: "<img src=\"https://evil.test/x\" onerror=\"alert(1)\">"),
       ]))
     XCTAssertEqual(rows.map(\.id), ["a", "b", "c"])
+  }
+
+  func testPropertyFilterThresholdCountsOnlyEditablePropertiesAndModifiedIncludesStagedRows() {
+    var tenControls = (1...10).map { property("p\($0)", .bool, label: "Option \($0)") }
+    tenControls.insert(property("g1", .group, label: "Section"), at: 0)
+    tenControls.append(property("note", .text, label: "Some author note"))
+    let tenRows = InspectorPolicy.visibleProperties(options(tenControls))
+    XCTAssertFalse(
+      InspectorPolicy.showsPropertyFilter(for: tenRows),
+      "headings and descriptions do not count toward the 10-property threshold")
+
+    var elevenControls = tenControls
+    elevenControls.append(property("p11", .bool, label: "Option 11"))
+    elevenControls[1].dirty = true
+    elevenControls[2].staged = true  // staged back to default: isModified is false, isStaged is true
+    let elevenRows = InspectorPolicy.visibleProperties(options(elevenControls))
+    XCTAssertTrue(InspectorPolicy.showsPropertyFilter(for: elevenRows))
+    XCTAssertEqual(InspectorPolicy.modifiedPropertyCount(in: elevenRows), 2)
+
+    XCTAssertTrue(
+      InspectorPolicy.offersLiveDesktopEdits(
+        InspectorOptions.make(BridgeSnapshotFixtures.options(wallpaperId: "s", kind: .projectScene))))
+    XCTAssertFalse(
+      InspectorPolicy.offersLiveDesktopEdits(
+        InspectorOptions.make(
+          BridgeSnapshotFixtures.options(wallpaperId: "s", kind: .projectScene, supported: false))))
+    XCTAssertFalse(
+      InspectorPolicy.offersLiveDesktopEdits(
+        InspectorOptions.make(BridgeSnapshotFixtures.options(wallpaperId: "v", kind: .video))))
+    XCTAssertFalse(
+      InspectorPolicy.offersLiveDesktopEdits(
+        InspectorOptions.make(BridgeSnapshotFixtures.options(wallpaperId: "w", kind: .webpage))))
+  }
+
+  func testPropertyGroupsPreserveLeadingRowsAndHandleDecorativeAndEmptyHeadings() {
+    let rows = InspectorPolicy.visibleProperties(
+      options([
+        property("intro", .bool, label: "Master switch"),
+        property("hr1", .group, label: "<hr>"),
+        property("lighting", .group, label: "<b>Lighting</b>"),
+        property("glow", .slider, label: "Glow"),
+        property("hr2", .group, label: "<hr>"),
+        property("bloom", .bool, label: "Bloom"),
+        property("emptyHeading", .group, label: "Audio"),
+        property("trailing", .group, label: "Extras"),
+        property("clock", .bool, label: "Clock"),
+      ]))
+
+    let groups = InspectorPolicy.propertyGroups(in: rows)
+    XCTAssertEqual(groups.map(\.id), [InspectorPolicy.PropertyGroup.leadingID, "lighting", "emptyHeading", "trailing"])
+    XCTAssertNil(groups[0].heading)
+    XCTAssertEqual(groups[0].rows.map(\.id), ["intro", "hr1"])
+    XCTAssertFalse(groups[0].isCollapsible, "rows before the first heading stay always visible")
+
+    XCTAssertEqual(groups[1].heading?.id, "lighting")
+    XCTAssertEqual(groups[1].rows.map(\.id), ["glow", "hr2", "bloom"], "decorative headings stay inside their subgroup")
+    XCTAssertTrue(groups[1].isCollapsible)
+
+    XCTAssertEqual(groups[2].heading?.id, "emptyHeading")
+    XCTAssertTrue(groups[2].rows.isEmpty)
+    XCTAssertFalse(groups[2].isCollapsible, "a heading with no rows under it does not fold")
+
+    XCTAssertEqual(groups[3].heading?.id, "trailing")
+    XCTAssertEqual(groups[3].rows.map(\.id), ["clock"])
+    XCTAssertTrue(groups[3].isCollapsible)
+  }
+
+  func testPropertyGroupsFilterByQueryHeadingNameAndModifiedState() {
+    var mode = property("mode", .combo, label: "Weather")
+    mode.comboOptions = [
+      BridgeComboOption(label: "Rainy", value: .string(value: "rain")),
+      BridgeComboOption(label: "Sunny", value: .string(value: "sun")),
+    ]
+    var glow = property("glow", .bool, label: "Glow")
+    glow.dirty = true
+    var speed = property("speed", .slider, label: "Speed")
+    speed.staged = true
+    let rows = InspectorPolicy.visibleProperties(
+      options([
+        property("top", .bool, label: "Top switch"),
+        property("gLight", .group, label: "Lighting"),
+        glow,
+        property("dim", .bool, label: "Dimmer"),
+        property("gMotion", .group, label: "Motion"),
+        speed,
+        mode,
+      ]))
+
+    // Query by row label.
+    let byLabel = InspectorPolicy.propertyGroups(in: rows, query: "dim")
+    XCTAssertEqual(byLabel.map(\.id), ["gLight"])
+    XCTAssertEqual(byLabel[0].rows.map(\.id), ["dim"])
+
+    // Query by combo choice label.
+    let byChoice = InspectorPolicy.propertyGroups(in: rows, query: "rainy")
+    XCTAssertEqual(byChoice.map(\.id), ["gMotion"])
+    XCTAssertEqual(byChoice[0].rows.map(\.id), ["mode"])
+
+    // Query by heading name reveals its whole subgroup.
+    let byHeading = InspectorPolicy.propertyGroups(in: rows, query: "lighting")
+    XCTAssertEqual(byHeading.map(\.id), ["gLight"])
+    XCTAssertEqual(byHeading[0].rows.map(\.id), ["glow", "dim"])
+
+    // Modified filter includes both saved-dirty and staged rows, dropping untouched groups.
+    let modified = InspectorPolicy.propertyGroups(in: rows, modifiedOnly: true)
+    XCTAssertEqual(modified.map(\.id), ["gLight", "gMotion"])
+    XCTAssertEqual(modified[0].rows.map(\.id), ["glow"])
+    XCTAssertEqual(modified[1].rows.map(\.id), ["speed"])
+
+    // Heading query combined with modifiedOnly keeps only modified rows in that subgroup.
+    let headingAndModified = InspectorPolicy.propertyGroups(in: rows, query: "lighting", modifiedOnly: true)
+    XCTAssertEqual(headingAndModified.map(\.id), ["gLight"])
+    XCTAssertEqual(headingAndModified[0].rows.map(\.id), ["glow"])
+  }
+
+  func testPropertySectionStateAutoExpandsCollapsedSubgroupWhenScrollingToEditedRow() {
+    let rows = InspectorPolicy.visibleProperties(
+      options([
+        property("lead", .bool, label: "Lead"),
+        property("g1", .group, label: "Lighting"),
+        property("glow", .bool, label: "Glow"),
+        property("g2", .group, label: "Motion"),
+        property("speed", .slider, label: "Speed"),
+      ]))
+    let groups = InspectorPolicy.propertyGroups(in: rows)
+    let state = PropertySectionState()
+    state.unfilteredGroups = groups
+
+    state.toggle(groups[1])  // collapse Lighting
+    XCTAssertFalse(state.isExpanded(groups[1], filtering: false))
+    XCTAssertTrue(state.isExpanded(groups[1], filtering: true), "filtering auto-expands matching subgroups")
+
+    let editedRow = InspectorEditedRow()
+    editedRow.onReveal = { key in
+      state.expandGroup(containingPropertyKey: key, wallpaperID: "wp")
+    }
+    XCTAssertFalse(
+      editedRow.prepareToReveal(InspectorAction.property("wp", "lead")),
+      "the leading group is never collapsed")
+    XCTAssertFalse(
+      editedRow.prepareToReveal(InspectorAction.property("wp", "speed")),
+      "an already expanded subgroup reports no expansion")
+    XCTAssertTrue(
+      editedRow.prepareToReveal(InspectorAction.property("wp", "glow")),
+      "scrolling to an edited row inside a collapsed subgroup expands it")
+    XCTAssertTrue(state.isExpanded(groups[1], filtering: false))
   }
 }

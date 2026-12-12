@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the update manifest the in-app updater reads instead of the GitHub API.
+"""Write the compatibility manifest read by releases that predate Sparkle.
 
 Anonymous GitHub API requests are limited to 60 an hour per public IP address, shared
 by every app and device behind it, so a busy network can leave the updater locked out.
@@ -11,8 +11,8 @@ The manifest is the release object in the REST API's shape (`tag_name`, `html_ur
 `prerelease`, `body`, `assets` with `browser_download_url`, `size` and a `sha256:`
 `digest`), so the app parses both with `GitHubReleaseParser`. Everything in it is
 derived from the tag, the notes file that becomes the release body, the changelog and
-the image bytes;
-the name is `AppUpdateConfiguration.manifestName` in the app.
+the image bytes. Its public name and schema must stay stable for those installed apps.
+Sparkle clients use the signed appcast instead; their updater never trusts this manifest.
 
 `--changelog` adds one field the API does not have: `changelog`, the newest 20
 (CHANGELOG_SECTIONS) `## ` version sections of CHANGELOG.md verbatim, in all their
@@ -115,7 +115,8 @@ def manifest(tag, repository, notes, image, changelog=None, metadata=None):
         architectures = facts.get("architectures")
         if not isinstance(minimum, str) or not re.fullmatch(r"\d+(?:\.\d+){0,2}", minimum):
             raise ManifestError("Build metadata has no valid minimum macOS version.")
-        if not isinstance(architectures, list) or "arm64" not in architectures or any(
+        expected_arch = "x86_64" if "-x86_64." in image.name else "arm64"
+        if not isinstance(architectures, list) or expected_arch not in architectures or any(
                 arch not in ("arm64", "arm64e", "x86_64") for arch in architectures):
             raise ManifestError("Build metadata has no supported architecture list.")
         content.update(minimum_system_version=minimum, architectures=architectures,

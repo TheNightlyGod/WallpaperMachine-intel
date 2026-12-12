@@ -30,6 +30,10 @@ pub struct GetLibrarySnapshot;
 
 pub struct GetLockScreenScenes;
 
+pub struct GetNativeWallpaperScenes {
+    pub wallpaper_id: String,
+}
+
 pub struct GetWallpaperPreview {
     pub wallpaper_id: String,
     pub display_id: String,
@@ -183,6 +187,18 @@ pub struct SetMuted {
     pub muted: bool,
 }
 
+pub struct SetDisplayVolume {
+    pub wallpaper_id: String,
+    pub display_id: String,
+    pub volume: f32,
+}
+
+pub struct SetDisplayMuted {
+    pub wallpaper_id: String,
+    pub display_id: String,
+    pub muted: bool,
+}
+
 pub struct SetAudioResponseEnabled {
     pub wallpaper_id: String,
     pub enabled: bool,
@@ -317,24 +333,20 @@ pub struct SetSceneQuality {
     pub quality: crate::config::SceneQualityCfg,
 }
 
-pub struct SetSceneOptimizationEnabled {
+/// Saves one process-wide renderer switch, then pushes it to the renderer.
+pub struct SetRendererSwitch {
+    pub switch: wallpaper_core::RendererSwitch,
     pub enabled: bool,
 }
 
-pub struct SetMetalFxUpscalingEnabled {
-    pub enabled: bool,
+pub struct SetAudioResponseTuning {
+    pub sensitivity: f32,
+    pub noise_floor_db: f32,
+    pub smoothing: f32,
 }
 
-pub struct SetSceneOnDemandEnabled {
-    pub enabled: bool,
-}
-
-pub struct SetSceneVideoPlaneSamplingEnabled {
-    pub enabled: bool,
-}
-
-pub struct SetSceneDisplayFramingEnabled {
-    pub enabled: bool,
+pub struct SetAudioResponseTargetApp {
+    pub bundle_id: Option<String>,
 }
 
 /// A web page registered or dropped its audio listener.
@@ -342,6 +354,12 @@ pub struct SetWebAudioSubscribed {
     pub wallpaper_id: String,
     pub display_id: u32,
     pub subscribed: bool,
+}
+
+/// The lock-screen / screen-saver extension started or stopped needing live
+/// system-audio spectrum forwarding from the main app.
+pub struct SetLockScreenAudioDemand {
+    pub active: bool,
 }
 
 /// Live scenes whose renderers started or stopped reading system audio. The
@@ -354,6 +372,16 @@ pub struct AudioRequirementChanged {
 pub struct SetMediaIntegrationEnabled {
     pub wallpaper_id: String,
     pub enabled: bool,
+}
+
+pub struct SetWallpaperRenderScale {
+    pub wallpaper_id: String,
+    pub scale: Option<f32>,
+}
+
+pub struct SetWallpaperSceneQuality {
+    pub wallpaper_id: String,
+    pub quality: Option<crate::config::SceneQualityCfg>,
 }
 
 /// Delivers one already-serialized SceneScript media event to every desktop
@@ -374,10 +402,11 @@ pub struct FanOutSystemMediaArtwork {
 /// The host reads the system player only while something would receive it, so
 /// an empty answer is what keeps a machine with the setting off — or one whose
 /// wallpapers are all paused or suspended — from being asked for Automation
-/// permission and from running the adapter. The handles themselves matter too:
-/// a scene that has just been created starts with no media state, and the host
-/// can only know to replay for it by seeing a handle it has not fed.
+/// permission and from running the adapter. `GetSystemMediaScenes` also returns
+/// load IDs, so a host can distinguish replacement renderers on retained handles.
 pub struct GetSystemMediaSceneHandles;
+
+pub struct GetSystemMediaScenes;
 
 /// Asks which applied desktop scenes their user allowed near media at all.
 ///
@@ -386,6 +415,18 @@ pub struct GetSystemMediaSceneHandles;
 /// not shrink: a wallpaper whose button press is on its way must be judged on
 /// what its user permitted, not on whether it happens to be presenting.
 pub struct GetSystemMediaConsentHandles;
+
+/// Resolves the owning wallpaper ID and media-integration consent for a scene
+/// handle that emitted `engine.openUserShortcut`.
+pub struct ResolveUserShortcutContext {
+    pub scene_handle: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserShortcutContext {
+    pub wallpaper_id: String,
+    pub media_integration_enabled: bool,
+}
 
 /// Stores the absolute path the host staged for a file or directory property,
 /// or clears it. The path is persisted exactly as given.
@@ -514,19 +555,22 @@ pub type SetRenderScaleReply = AllSnapshotsReply;
 pub type SetFrameRateCapReply = AllSnapshotsReply;
 pub type SetQualityThrottleReply = AllSnapshotsReply;
 pub type SetBatteryQualityProfileReply = AllSnapshotsReply;
-pub type SetSceneOptimizationEnabledReply = AllSnapshotsReply;
+pub type SetRendererSwitchReply = AllSnapshotsReply;
 pub type SetSceneResolutionReply = AllSnapshotsReply;
 pub type SetSceneQualityReply = AllSnapshotsReply;
-pub type SetSceneOnDemandEnabledReply = AllSnapshotsReply;
-pub type SetMetalFxUpscalingEnabledReply = AllSnapshotsReply;
-pub type SetSceneVideoPlaneSamplingEnabledReply = AllSnapshotsReply;
-pub type SetSceneDisplayFramingEnabledReply = AllSnapshotsReply;
+pub type SetAudioResponseTuningReply = AllSnapshotsReply;
+pub type SetAudioResponseTargetAppReply = AllSnapshotsReply;
 pub type SetWebAudioSubscribedReply = Result<(), BridgeError>;
+pub type SetLockScreenAudioDemandReply = Result<(), BridgeError>;
 pub type AudioRequirementChangedReply = Result<(), BridgeError>;
 pub type SetMediaIntegrationEnabledReply = WallpaperMutationReply;
+pub type SetWallpaperRenderScaleReply = WallpaperMutationReply;
+pub type SetWallpaperSceneQualityReply = WallpaperMutationReply;
 pub type FanOutSystemMediaEventReply = Result<(), BridgeError>;
 pub type FanOutSystemMediaArtworkReply = Result<(), BridgeError>;
 pub type GetSystemMediaSceneHandlesReply = Result<Vec<u64>, BridgeError>;
+pub type GetSystemMediaScenesReply = Result<Vec<crate::api::BridgeSystemMediaScene>, BridgeError>;
 pub type GetSystemMediaConsentHandlesReply = Result<Vec<u64>, BridgeError>;
+pub type ResolveUserShortcutContextReply = Result<Option<UserShortcutContext>, BridgeError>;
 pub type SetPropertyPathReply = WallpaperMutationReply;
 pub type GetNativeVideoWallpapersReply = Result<Vec<BridgeNativeVideoWallpaper>, BridgeError>;

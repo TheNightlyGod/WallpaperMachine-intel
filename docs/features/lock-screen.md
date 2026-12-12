@@ -1,18 +1,54 @@
 # Lock screen and screen saver (experimental)
 
-The app can animate the macOS lock screen and use applied wallpapers as the
-screen saver. Both choices are off by default and require macOS 26 or later. The
+The app can animate the macOS lock screen and use a library wallpaper as the
+screen saver. Each can follow the desktop or use its own saved library choice.
+Both switches are off by default and require macOS 26 or later. The
 file exchange between the app and the sandboxed extension is specified in
-[architecture](../architecture.md#lock-screen-extension); this document describes
+[architecture](../architecture.md); this document describes
 what the user gets and the rules that keep the two native modes consistent.
 
 ## Enabling it
 
 Apply a scene, video, web or still wallpaper to a display, then enable **Settings → Desktop & Lock Screen →
 Animate lock screen**, or the same switch on the welcome guide's Preferences page
-(it applies at once there too; the guide's **Skip** turns it back to what it was
-when the guide opened). A status row next to the Settings switch reports the
-current state, and a **Retry** action appears when activation failed.
+(it applies at once there too; the page's **Skip** turns it back to what it was
+when the guide opened, while the guide's **Skip setup** keeps it as set). A status row next to the Settings switch reports the
+current state, and a **Retry** action appears when activation failed. While the app applies a
+switch, source change or Retry, both modes' controls wait. Background checks leave the
+switches, source pickers and Quick Settings tiles available. If macOS releases the renderer,
+the rows keep their committed status while it reloads and still report a real failure.
+
+The **Lock screen wallpaper** and **Screen saver wallpaper** controls below their
+switches default to **Same as desktop**. Choose an installed wallpaper or a
+[saved playlist](playlists.md) to use it for that mode without applying it to the
+desktop, or turn on **Different lock screen per display** / **Different screen saver
+per display** to assign an independent wallpaper, saved playlist or **Same as desktop**
+choice to each connected display (keyed by its stable display UUID, so disconnected
+monitors keep their saved choice without affecting active displays). Choices survive
+disabling the switch, restarting the app, and [local backup and restore](backup-restore.md);
+**Same as desktop** returns to following each display's applied wallpaper. An unavailable
+wallpaper or deleted saved playlist remains visible and reports an error rather than
+silently switching to a different wallpaper. If a selected source cannot be exported,
+only its native mode is restored to the previous system choice. The other mode keeps
+running and refreshing; Retry rechecks the unavailable source without forgetting its
+saved choice.
+
+When a **Saved Playlist** is bound to the lock screen or screen saver (either for all
+displays or for an individual display), routine 2-second monitor checks keep the current
+wallpaper stable. Rotation happens in the main app at low priority (`.utility`) after a
+brief settle debounce following `com.apple.screenIsUnlocked` (for bound lock-screen
+playlists) and `com.apple.screensaver.didstop` (for bound screen-saver playlists),
+coalescing rapid notifications so `LockScreenExchange` publishing never stalls unlock.
+Animated lock screen remains mutually exclusive with Space-based desktop wallpaper
+choices and keeps the macOS 26+ gate and `renderScale`-only pass-through (never passing
+`Display` 2D scene resolution to `Extension/`).
+
+An independent screen saver works on enabled, non-mirrored displays even when no
+WallpaperMachine wallpaper is applied, so macOS can keep a still desktop picture
+while a video plays as the saver. Animated lock screens still require an applied
+desktop wallpaper: macOS hosts them through its Desktop provider. Their separate
+choice is used while locked, and the applied desktop wallpaper is used while
+unlocked, including Mission Control. The app does not change desktop assignments.
 
 ### How the surface behaves
 
@@ -41,7 +77,20 @@ playback. This costs more resident memory than showing a static poster, but noth
 renders continuously while paused, and resolution, frame rate and effects are
 unchanged. A newly acquired surface or a changed wallpaper still needs an initial
 load, macOS can show its own cached snapshot before it presents the extension, and
-real lock/wake timing is OS-controlled.
+real lock/wake timing is OS-controlled. When the desktop, lock screen and saver
+use different wallpapers, a presentation change replaces the surface's renderer
+with the appropriate wallpaper; it does not keep three renderers running. The
+replacement needs its own first frame. Idle presentation selects the screen saver
+even when the login session is also locked, and unlocking returns to desktop
+content.
+
+An existing surface does not prepare a different source while its display sleeps,
+its login session is off-console, the host suspends it, or it has no presentation
+consumer. It keeps the current renderer paused and selects the latest source when
+presentation resumes, rather than loading every intermediate choice. A host's
+pending acquire still needs its first frame: its reply survives source replacement
+and is completed once for the current renderer. Removing the configuration or a
+display's source clears the surface and cancels pending acquires immediately.
 
 Whether the display is asleep, whether the session is locked and whether it is on the
 console are read from the system each time a surface decides, not remembered from a
@@ -63,11 +112,11 @@ the checks still pending, and a surface whose state did not change does nothing.
 A scene or video sits on the lock screen and as the screen saver where it sits on the
 desktop: the display's position decides how the room a Fit, Original size or small
 Scale factor leaves, or the overflow of Fill or a large one, is divided (see [scene
-rendering](scene-rendering.md)). Under Fit with blurred backdrop the extension, which
-always draws through the scene engine, fills that room with the blurred copy, a video
-included; a video the native player draws on the desktop shows black bars there and the
-copy here (scaling mode 4 in `configuration.json`; an extension that predates it refuses
-the configuration as invalid, and both ship in one app). The app publishes it with each scene in
+rendering](scene-rendering.md)). Under Fit with blurred backdrop (scaling mode 4 in
+`configuration.json`) and Fill with blurred backdrop (scaling mode 5), the extension
+draws scenes through the scene engine and fills any room around the picture with the
+blurred copy; plain videos played natively keep black bars (an extension that predates a
+mode refuses the configuration as invalid, and both ship in one app). The app publishes it with each scene in
 `configuration.json` as an optional `framing` (`panX` and `panY`, fractions from 0 to
 1). A file without it, such as one an older app wrote, reads as centred, and a copy of
 the extension that predates the key ignores it and draws the picture centred; the
@@ -88,6 +137,15 @@ rendering](scene-rendering.md#scene-renderer)), so a scene costs the lock screen
 costs the desktop. There is nothing to configure: the app no longer publishes a renderer
 choice, and a `sceneRenderer` key in a configuration an older app wrote is read past, whatever
 it names. After the first frame the extension logs `Backend display=… drew=native Metal`.
+
+With **Same as desktop**, a scene can keep a choice made by clicking the wallpaper.
+When the lock screen or screen saver starts showing the scene, it asks the running
+desktop scene on that display for the visibility and opacity its scripts set on authored
+layers. It takes those values once; it doesn't replay clicks, run shortcuts, copy
+JavaScript variables, or write the choice into the wallpaper's saved properties.
+An independently selected wallpaper starts with its own settings, even if it's the
+same library item. If the desktop scene isn't available or is previewing unsaved
+edits, the extension continues on its own without waiting for a reply.
 
 A scene the native renderer cannot draw is held, as on the
 desktop ([scene rendering](scene-rendering.md#when-native-metal-cannot-draw-a-scene)):
@@ -183,13 +241,54 @@ briefly stretch the old frame, and invalid dimensions are rejected before the
 existing renderer is touched. Whether macOS keeps a context after an acquire error is
 unverified.
 
-### Audio, media and the Enabled state
+### Audio, media, cursor and the Enabled state
 
-Lock-screen audio, audio input and media integration are disabled (see
-[Audio response](audio-response.md) and [Media integration](media-integration.md));
-the bridge exports lock-screen scenes with media off and the extension turns audio
-and media off again after applying the configuration, so a desktop Scene that uses
-now-playing does not keep that feed on the lock screen.
+Wallpaper sound output, mouse clicks, scrolling and keyboard input remain disabled in the
+lock-screen extension. Active, unpaused **lock-screen** Scene and Web surfaces track hover cursor
+motion (`LockScreenPointerTracker`) so scenes react with camera parallax (following each
+wallpaper's saved **Mouse parallax** option), shader/light hover effects (`g_PointerPosition`),
+particle mouse control points and SceneScript hover events (`cursorMove`, `cursorEnter`,
+`cursorLeave`), and web wallpapers receive DOM `pointermove` / `mousemove` / `mouseenter` /
+`mouseleave` hover events. Previews, unlocked desktop settle surfaces, screen savers (which macOS
+dismisses on mouse movement), paused or held surfaces, sleeping displays and plain videos never
+poll the cursor.
+
+Cursor tracking stays entirely inside the extension process (no main-app wakeups, no Accessibility
+or Input Monitoring permissions): it reads `CGEvent(source: nil)?.location` (falling back to
+`NSEvent.mouseLocation`) and `CGDisplayBounds`, maps into each active lock-screen display in
+normalized coordinates, deduplicates stationary coordinates and secondary-display exits, polls at
+the active surface frame rate (clamped to 15–60 Hz) while moving, backs off to 80 ms (~12.5 Hz)
+after 500 ms without motion, and cancels its timer completely as soon as no lock-screen surface is
+eligible. Whether macOS WindowServer continues updating cursor coordinates inside the sandboxed
+`com.apple.wallpaper` extension while the lock screen shield is up has not been exercised on a
+live locked screen.
+
+Live [media integration](media-integration.md#lock-screen-and-screen-saver)
+and [audio response](audio-response.md#what-wallpapers-receive) follow each wallpaper's
+own saved settings on active, unpaused lock-screen and screen-saver Scene and Web
+surfaces; previews, unlocked desktop settle surfaces and plain videos always keep both
+off.
+
+The extension never accesses MediaRemote, AppleScript or CoreAudio itself. While an
+unpaused lock-screen or screen-saver surface needs media or reads system audio (detected
+for scenes via `owe_scene_wallpaper_set_audio_requirement_callback` and for web pages via
+`wallpaperRegisterAudioListener` / `wallpaperRegisterMedia*Listener`), the extension
+writes `live-demand.json` and posts `app.wallpapermachine.lock-screen.demand.changed`.
+The main app's `LockScreenLiveFeedCoordinator` then keeps the shared `DesktopMediaSession`
+and/or CoreAudio tap running even while desktop presentation is suspended:
+
+- **Media:** `media-state.json` (plus `media-artwork.rgba` and `media-artwork.png` on
+  artwork changes) is written only on track, playback, artwork or seek changes; the
+  extension interpolates playback progress locally at 1 Hz while playing so ordinary
+  ticks write nothing to disk. Transport buttons (`usershortcut`) do not trigger because
+  clicks and keyboard input remain disabled in lock-screen and screen-saver extensions.
+- **Audio spectrum:** all 224 unclamped bands (`64`/`32`/`16` left+right) are written at
+  30 Hz into a 4096-byte `mmap` seqlock file (`audio-spectrum.shm`, never `msync`'d) and
+  read by the extension into its scene `AudioResponseService` and clamped 128-bin web
+  listeners.
+- **Power and cleanup:** display sleep, system sleep, user or battery pause, unlock,
+  disabling lock screen and screen saver, extension exit or app shutdown immediately drop
+  both feeds and delete the transient exchange files.
 
 "Enabled" is not claimed optimistically: it requires the system extension to
 acknowledge a rendered frame. Every snapshot refreshes the service, so refreshes
@@ -199,12 +298,13 @@ the original deadline (35 seconds), and only a confirmed activation saves the se
 for the next launch. The extension answers macOS only once that frame exists, and
 WallpaperAgent abandons an extension that has not answered after about 31 seconds
 (observed on macOS 27.2), so a scene must reach its first frame well inside that; see
-[startup costs](../testing/runtime-regressions.md#startup).
+startup costs.
 
 ## Use wallpaper as screen saver
 
-Enable **Settings → Desktop & Lock Screen → Screen saver → Use wallpaper as screen saver**. Each
-display follows its applied wallpaper and committed properties, including scene,
+Enable **Settings → Desktop & Lock Screen → Screen saver → Use wallpaper as screen saver**.
+With **Same as desktop**, each display follows its applied wallpaper; otherwise
+enabled, non-mirrored displays use the chosen library wallpaper. Both use committed properties, including scene,
 video, web and still-image/pixiv projects. Committed means saved: a property edit
 that the desktop only shows while it is made ([edits on the
 desktop](wallpaper-properties.md#showing-edits-on-the-desktop)) reaches the lock screen and
@@ -260,6 +360,26 @@ starts a new attempt, and late reports for the abandoned revision cannot overwri
 the screen saver's state. Retry preserves the last committed display mapping, and
 turning the screen saver off restores its Idle choice immediately even if a display
 UUID is temporarily unavailable during wake.
+The published display mapping is kept before first-frame readiness, so disabling
+either mode during the initial activation wait also restores its native choice
+without waiting for a display UUID to return. A surviving lock-screen selection
+keeps its original readiness deadline and is not reported enabled before a frame.
+The app remembers the screen saver for the next launch as soon as its native
+selection succeeds. A refresh that loses the display UUID while the lock screen
+is waiting for its first frame does not lose that choice or confirm the lock screen.
+Disabled source fields are removed consistently from the committed and freshly
+prepared manifests. Returning display UUIDs or repeated refreshes therefore do not
+reload an unchanged surviving mode or restart its unfinished readiness timeout.
+A mode given back while a display UUID is still missing, because it was switched off
+or its own wallpaper failed to load, is published again once it is switched back on
+or its wallpaper loads and the UUID returns, even though the scenes are then the ones
+it last showed.
+
+A Desktop selection with no recoverable original is also a lock-screen-only
+failure: when Idle can still be selected, the screen saver stays on and keeps
+refreshing. The lock-screen row retains the recovery error until its own Retry
+action or switch starts another attempt. The app does not replace a wallpaper
+manually selected in System Settings merely to enable the lock screen.
 
 Both modes share the publisher and extension. Configuration-loading errors,
 unresolved extension conflicts, reported renderer failures, and failed publication or
@@ -269,19 +389,27 @@ restoration can roll back both selections.
 
 Web and still wallpapers use a live WebKit layer tree, not a recorded video or a
 periodic screenshot. Only their staged project and referenced imports are granted file
-access. Audio, media integration, camera/microphone/display capture, interaction and
-author dialogs are disabled. Pause freezes page execution and retains the compositor
+access. Sound output, camera/microphone/display capture, clicks, scrolling, keyboard input
+and author dialogs are disabled; active, unpaused lock-screen pages receive coalesced
+synthetic DOM hover events (`pointermove` / `mousemove` / `mouseover` / `mouseout` /
+`mouseenter` / `mouseleave` in device pixels, without browser-native CSS `:hover` since the
+scheduling window is never ordered into WindowServer), and live media integration and audio
+response follow the wallpaper's saved settings on active lock-screen and screen-saver
+surfaces (see [Audio, media, cursor and the Enabled state](#audio-media-cursor-and-the-enabled-state)). Pause freezes page execution and retains the compositor
 tree; it does not resume playback the user paused. **Animate lock screen** takes them like
 a scene: the page loads and draws its first frame live, settles as the desktop picture,
 then holds a frame and runs again while the Mac is locked. The page's paused state is the
 one the surface tracks: a page loaded paused while the surface counted it as playing kept
 its first frame (often black or grey) through the settling and through a lock in its first
 seconds. A page with an audio listener hears silence (128 zeros) once a second while it
-plays, the desktop's spacing for a quiet stretch: Wallpaper Engine keeps calling the listener
+plays without live system audio, the desktop's spacing for a quiet stretch: Wallpaper Engine keeps calling the listener
 through silence, and a visualiser that starts its idle animation only after the first call
 otherwise never moves. Its `requestAnimationFrame` is held to the published frame rate,
 as on the desktop ([frame-rate limit](web-wallpapers.md#frame-rate-limit)), so a 30 fps
 cap or the reduced rate on battery applies here too instead of WebKit's cadence near 60.
+The published effective render scale (held to 50–100% for web pages) and the app's
+resolved lowercase BCP-47 `language` (`applyGeneralProperties({ fps, language })`) reach
+the page as well, updating live without restarting the surface.
 The page's scheduling window is never ordered on screen: the native host displays its
 exported layer tree. Where WebKit exposes window-occlusion control, the page ignores
 that hidden window and follows the host's explicit pause and resume instead, as a
@@ -311,13 +439,15 @@ resuming the page within 15 seconds is, and it is reported like any other surfac
 - Lock-screen animation replaces Desktop; screen-saver playback replaces Idle.
   Selection changes reload the wallpaper service, and unsupported per-display
   configurations are rejected rather than converted destructively.
-- Playback respects the pause and battery settings, and the reduced-quality frame
-  rate that Low Power Mode, heat or a low battery can ask for. Only the frame rate
-  reaches the lock screen and the screen saver: the lock-screen export carries no
-  render scale, so they draw at the surface's own resolution whatever the render
-  scale is. The [2D scene resolution](performance.md#2d-scene-resolution) is not
-  carried either: the extension never sets it, so a 2D scene there is rasterized at
-  its canvas size, the engine's own default. The lock screen covering the desktop does not pause it. A change made
+- Playback respects the pause and battery settings, the reduced-quality frame
+  rate, and the effective internal render scale that Performance settings, battery
+  power, Low Power Mode, heat or a low battery put in force (`LockScreenScene.renderScale`,
+  clamped to `0.25...1.0` for scenes via `owe_scene_wallpaper_set_render_scale` and
+  `0.5...1.0` for web pages, defaulting to `1.0` for manifests written by older apps;
+  plain videos omit it). The [2D scene resolution](performance.md#2d-scene-resolution) is
+  intentionally not carried: the extension never sets `Display` resolution so a 2D scene
+  there stays rasterized at its canvas size (the engine's default) within ExtensionKit
+  memory limits. The lock screen covering the desktop does not pause it. A change made
   while the Mac is locked has not been exercised.
 - The extension answers the whole private wallpaper-service protocol, 21 requests on
   macOS 27.0. macOS drops the connection of an extension that cannot answer a request,
@@ -511,10 +641,28 @@ If the native provider replaced a desktop poster, quit restores the native selec
 first, then waits for WallpaperAgent's asynchronous reload and restores the poster's
 saved original (poster ownership and the quit wait are described in
 [desktop picture](desktop-picture.md#quitting)).
-If restoration still fails after the wait, or takes longer than 20 seconds, quit is cancelled
-and an alert gives the error; it also stays in the menu bar (and native-feature status) so the
-user can retry. A failed activation
-also restores native selections, but resumes live desktop playback afterward.
+Both writers use `SystemWallpaperStore`'s explicit transaction queue, which stays
+held across asynchronous waits. Native takeover first cancels and drains pending
+poster writes. A reload waits for the verified old WallpaperAgent process to exit
+and a replacement to start after the store write, then checks the changed selections;
+a `LastUse` timestamp updated by WallpaperAgent as it loads or shows a choice is ignored
+during that check, while changes to `Content`, `LastSet` or other fields still detect an
+external edit.
+A stale save is retried only where the selection still matches the pre-write value;
+a different external choice is preserved and reported, never overwritten by a retry.
+The native journal is pruned only after confirmation, including partial restores.
+Cancellation or timeout leaves recovery information available for the next attempt.
+If restoration still fails after the wait, or takes longer than 20 seconds, a user's quit is
+cancelled and an alert gives the error; it also stays in the menu bar (and native-feature status) so the
+user can retry. An update's quit goes on instead and leaves the journal to the new version
+([updates](desktop-picture.md#updates)). A failed activation also restores native selections. If that
+restoration fails, the service keeps desktop ownership and poster synchronization
+stays suspended until restoration succeeds; the picture API's temporary stand-in
+must not become a new poster original. Live desktop playback is independent of this
+poster handoff. The poster ledger keeps a poster and its original while either the
+live journal or its archive can put it back, so a replay after relaunch can restore the
+user's picture even when desktop writing is switched off
+([the journal of originals](desktop-picture.md#the-journal-of-originals)).
 
 ## Background checks and recovery
 
@@ -547,9 +695,16 @@ hits modes that are already committed and still requested: WallpaperAgent rewrit
 its store between the app's read and write, WallpaperAgent between a restart and its
 relaunch, or no first frame within the readiness wait. The committed selection stays
 on the lock screen and the monitor publishes again after 2, 4, 8, 16 and 32 seconds,
-the status keeping its last progress text. A sixth failure in a row is reported and
-restored like any other, with **Retry**. A first activation, a switch change and every
-other failure report at once, as before. A write that lost the race to WallpaperAgent
+the status keeping its last progress text. Unrelated refreshes for the same desired scenes
+wait out that back-off instead of burning attempts early, while a newer wallpaper or
+configuration supersedes the pending retry and starts a fresh retry budget. A sixth
+failure in a row for the same target is reported and
+restored like any other, with **Retry**. A store race also does not fail an activation
+that turns no committed mode off (a first activation, at launch too, a switch or
+**Retry**): the journal can still restore everything, so the same back-off tries
+again. A restore, a switch turning a mode off and every other failure report at once,
+including a switch made while the first activation is still waiting for a frame.
+A write that lost the race to WallpaperAgent
 wrote nothing, so the selection's next attempt does not count the fields it was about
 to take as its own (it would read them as changed outside the app); the recovery
 journal keeps them on disk.
@@ -590,17 +745,84 @@ unchanged inputs also skip the compatibility check. A revision-only store update
 still need a service reload. The recovery union is persisted before the store changes
 and pruned only after a successful reload; failed writes, reloads or journal removal
 keep it for retry, and a malformed saved linked or inherited baseline fails recovery
-before the store changes or the journal is removed.
+before the store changes or the journal is removed. Fields a store write handed back stay
+in that union until a reload confirms the write. Until then the next attempt counts one as
+its own only where the store still shows the app's choice (WallpaperAgent can write its old
+selection back), so asking for a display again after a failed or cancelled reload takes its
+fields again instead of reporting them as changed outside the app, and journals the choices
+the store holds at that point as their originals.
+
+Reconciliation still covers every Space in the store, including historical and
+full-screen Spaces. Each pass indexes desired paths and journal entries for lookups
+while keeping the existing traversal and journal order. Both selection and the
+shared-store coordinator convert the Spaces dictionary once per decoded snapshot:
+confirming or replaying thousands of changed choices after a reload must not bridge
+the entire dictionary again for each lookup. Nested updates, including stale-save
+replay, detach the child dictionary before editing it to avoid repeatedly copying
+the full Spaces dictionary. These optimizations do not prune Apple's Space records,
+change ownership or restoration rules, move work off the main actor, or eliminate
+concurrent writes.
+
+If the store changes between reading it and the pre-write comparison, selection
+recomputes from the latest file, with at most three attempts per synchronization.
+Each attempt saves its recovery union before writing, and a failed comparison
+does not count planned fields as already owned. Newly created Spaces and native
+choices are read again; changes to fields already owned still stop selection.
+Only a comparison failure before writing is retried here: reload failures keep
+their existing recovery path. Exhausting all three attempts preserves the latest
+external store and the recovery journal, then reports the transient failure to
+the service. Successful and unchanged checks do no extra work.
+
+Restored fields are kept in `restored-native-selection.plist`, including when one
+mode is turned off while the other remains enabled. WallpaperAgent can save the
+store it loaded before a restore over that restore (seen after quitting), putting
+the extension back after its live journal entry was pruned. Startup reads that
+archive even when the live journal no longer exists, before desktop posters start.
+Each app-written `current:<revision>` field is taken back independently with its saved original,
+even while another field still has an active journal entry. Active originals take
+precedence; missing global choices are recovered only for modes taken back this way.
+A live global entry records the whole original node, so its newer choices (including
+an absent choice) take precedence over archived values even for modes it does not own.
+The manually selected WallpaperMachine item in System Settings uses plain `current`
+and does not adopt an archived original; it uses the current native fallback when
+activated. Other wallpaper choices made since are preserved.
+
+Before pruning the live journal, the app atomically archives the relinquished fields,
+replacing older originals for those same fields. A failed archive write keeps the
+live recovery journal intact. Fields taken back from the archive join the write-ahead
+journal before the next store write, so a failed reload or process exit can still
+restore them. Repeated toggles keep one archive entry per node with at most the two
+native fields; pruning drops paths no longer represented by the store or live
+journal. Archive reads share the existing store-change check and archive writes
+happen only when relinquishing fields, with no additional work on settled monitor
+ticks or rendering frames.
 
 macOS copies the extension's selection into the fallbacks it reloads (`SystemDefault`
 and each Space's `Default`), and a Space created while the feature is on, a new
 desktop or a full-screen app's, starts from those copies, so the live store has no
 native choice left to restore it to. Such a Space is taken over like any other, with
 originals taken from the journaled originals of those fallbacks, and restored to them
-when the feature turns off. A Space created after the last check, just before the
+when the feature turns off. Taking it over writes nothing while it already shows the
+published revision, because every store write restarts WallpaperAgent, which reloads
+the wallpaper and the menu bar's tint on every display: a node macOS copied with the
+published configuration is journaled as it is, and a display node the Space lacks (new
+Spaces have been seen with a node only for the display they were created on) is not added while both its
+display's own node and the Space's `Default` show the published revision in each mode
+that is on and neither has the extension in a mode that is off. The next store write,
+such as a new revision, adds those nodes like any other. A Space created after the last check, just before the
 feature turns off, was never journaled; turning off still restores its Default and the
 journaled displays' nodes the same way, and keeps the journal for a retry if nothing
 native is left to restore them to.
+
+Older app versions — or a transient display that vanishes during a display reconfiguration — can
+leave a revisioned `current:<revision>` selection behind without a live journal entry. Recovery
+repairs those app-written fields only: it uses surviving system selections or archived originals
+first, then macOS's default desktop image if neither survives. That image is a fallback, not a
+reconstruction of the lost wallpaper. The resolved image must exist, and its selection is journaled
+before any store write so a failed reload can be retried. Unrelated fields, foreign providers and
+manually selected plain `current` choices are preserved. This orphan scan runs at startup recovery,
+on full native restoration (quit and deactivation) and when relinquishing a native mode back to
+desktop posters, not on steady monitor ticks.
 
 ## Storage
 
@@ -620,11 +842,12 @@ links or special files; this does not broaden the extension's read grant.
 ## Verification
 
 The offscreen suites (service, selection journal, extension registration, frame
-backing, presentation authority, the protocol comparison, and the screen saver's
-native-context/WebKit surface) are inventoried under *Lock screen* in
-[coverage](../testing/coverage.md). They never mutate LaunchServices or PlugInKit and
+backing, presentation authority, the protocol comparison, `LockScreenLiveFeedTests`, and
+the screen saver's native-context/WebKit surface) are inventoried under *Lock screen* in
+coverage. They never mutate LaunchServices or PlugInKit and
 select no real wallpaper. Real idle transitions, password UI, multi-monitor compositor
-delivery, sleep/wake visuals, live registration repair, ending a genuinely stale
+delivery, live Now Playing and CoreAudio spectrum delivery across lock/unlock/sleep,
+sleep/wake visuals, live registration repair, ending a genuinely stale
 extension process, macOS choosing the intended extension, switching a really ignored
 renderer back on from Retry, the wallpaper service's wake and time-change notices
 completing without an error in WallpaperAgent's log, what the timing, connection and

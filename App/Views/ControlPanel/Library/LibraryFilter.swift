@@ -6,7 +6,7 @@ import Foundation
 ///
 /// Installed keeps Discover's filter model, applied in the app to each wallpaper's own tags. The
 /// library is the user's own, so nothing is excluded by default.
-struct LibraryFilter: Equatable, Sendable {
+struct LibraryFilter: Codable, Equatable, Sendable {
   var text = ""
   /// Tags every shown wallpaper must carry, in the order they were ticked. "Favorite" is the
   /// sidebar's Favorites view.
@@ -17,13 +17,41 @@ struct LibraryFilter: Equatable, Sendable {
   var collectionID: String?
 
   /// How many filters are in effect: every required tag, every box unticked, and the collection.
-  /// It reads zero right after Clear, and the Filter button's badge shows it.
+  /// It reads zero right after Clear, and the Filters sidebar's header shows it.
   var activeCount: Int {
     requiredTags.count + excludedTags.count + (collectionID == nil ? 0 : 1)
   }
 
+  /// How many filters narrow the view on show, leaving out the view's own scope: the collection
+  /// when one is shown, or `Favorite` when Favorites is the view. Used for the Filter button's
+  /// badge and matches `InstalledBrowserModel.narrowsView`.
+  var narrowingFilterCount: Int {
+    let narrowingRequired =
+      collectionID == nil
+      ? requiredTags.filter { $0 != LibraryFilterCatalog.favoriteTag }.count
+      : requiredTags.count
+    return narrowingRequired + excludedTags.count
+  }
+
   /// Tags and collection only; the search text is the search field's.
   var hasFilters: Bool { activeCount > 0 }
+
+  func chipSelection(_ tag: String) -> TagChip.Selection {
+    let lowered = LibraryFilterCatalog.canonicalTag(tag).lowercased()
+    if requiredTags.contains(where: { $0.lowercased() == lowered }) { return .required }
+    return excludedTags.contains(where: { $0.lowercased() == lowered }) ? .excluded : .plain
+  }
+
+  mutating func setChip(_ tag: String, _ selection: TagChip.Selection) {
+    let lowered = tag.lowercased()
+    requiredTags.removeAll { $0.lowercased() == lowered }
+    excludedTags.removeAll { $0.lowercased() == lowered }
+    switch selection {
+    case .plain: break
+    case .required: requiredTags.append(tag)
+    case .excluded: excludedTags.append(tag)
+    }
+  }
 
   /// The same filter with every tag and the collection cleared, keeping the text.
   func clearingFilters() -> LibraryFilter {

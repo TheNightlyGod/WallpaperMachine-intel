@@ -5,9 +5,8 @@ import Observation
 /// the downloads under way, and the pixiv account the user signed in to, if any.
 ///
 /// pixiv answers a listing (a ranking, or a search with its server-side filters); the age
-/// rating and, for rankings, orientation and size are applied here to the works it returned.
-/// Pages are cached per listing, so paging back, and changing a filter pixiv never sees, cost
-/// no request at all.
+/// rating and, for rankings, orientation and size are applied before dividing matches into pages.
+/// Source pages are cached per listing and reused when app-side filters change.
 ///
 /// Signing in happens on pixiv's own page, which hands over the session it sets; the session
 /// is checked with pixiv, kept in the keychain and sent with every request to pixiv's site.
@@ -21,11 +20,12 @@ final class PixivStore {
     private(set) var committedQuery: PixivQuery?
     /// The works on the page on show that the committed query admits, in pixiv's order.
     private(set) var works: [PixivWork] = []
-    /// Works pixiv returned for this page that the committed query's filters hide.
+    /// Unique works hidden across the source pages scanned for the committed query.
     private(set) var hiddenCount = 0
     private(set) var page = 1
     private(set) var totalPages = 1
     private(set) var totalCount = 0
+    private(set) var hasExactTotal = false
     private(set) var isLoading = false
     private(set) var hasLoaded = false
     private(set) var errorMessage: String?
@@ -43,9 +43,13 @@ final class PixivStore {
     private(set) var accountMessage: String?
     /// The signed-in `PHPSESSID`. Never logged, and sent to `www.pixiv.net` only.
     private var session: String?
-    /// Fetches the page after the one on show in the background; off unless the owner opts in.
+    /// Depth of the navigation stack for `Back` when viewing author pages.
+    private(set) var backStackCount = 0
+    /// Search text the user explicitly asked to search as typed (skipping Japanese translation).
+    @ObservationIgnored var declinedTranslationText: String?
+    /// Prefetches the next unscanned source page; off unless the owner opts in.
     @ObservationIgnored var prefetchesNextPage = false
-    /// Told every thumbnail address as a page arrives, so the owner can start caching them.
+    /// Announces displayed thumbnails and selected-page previews for image caching.
     @ObservationIgnored var onThumbnailsAvailable: (@MainActor ([URL]) -> Void)?
     @ObservationIgnored private let service: PixivService
     @ObservationIgnored private let sessions: any PixivSessionStoring
@@ -56,13 +60,32 @@ final class PixivStore {
     @ObservationIgnored private var cacheID = UUID()
     @ObservationIgnored private var cachedPages: [Int: PixivResultPage] = [:]
     @ObservationIgnored private var fetches: [Int: Task<PixivResultPage, Error>] = [:]
-    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var loadTask: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var failedPage: Int?
+    /// The page asked for last, so `unload()` knows what a load still on its way was for.
+    @ObservationIgnored private var lastLoad: (page: Int, query: PixivQuery)?
+    /// What `unload()` left: the page the listing was on, read again by `loadIfNeeded()`.
+    @ObservationIgnored private var resumeLoad: (page: Int, query: PixivQuery)?
+    @ObservationIgnored private var isUnloaded = false
     @ObservationIgnored private var pageLists: [String: [PixivPage]] = [:]
     @ObservationIgnored private var pageListOrder: [String] = []
-    @ObservationIgnored private var pagesTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var pagesTask: Task<Void, Never>?
+    @ObservationIgnored private var history: [HistoryEntry] = []
     private static let pageListLimit = 64
+    /// Maximum number of snapshots retained on the `Back` navigation stack.
+    static let maxHistory = 16
+
+    private struct HistoryEntry {
+        let query: PixivQuery
+        let page: Int
+        let selectedWork: PixivWork?
+        let selectedPage: Int
+        let scrollOffset: Double
+        var cacheListing: PixivListing?
+        var cachedPages: [Int: PixivResultPage]
+        let session: String?
+    }
 
     /// `sessions` is read only by `restoreSession()`, and written only when signing in or out
     /// or when pixiv has ended the session.
@@ -77,31 +100,204 @@ final class PixivStore {
 
     var isSignedIn: Bool { session != nil }
 
+    /// Whether the `Back` navigation stack has a snapshot to return to.
+    var canGoBack: Bool { backStackCount > 0 }
+
+    /// The signed-in user's validated pixiv user id: confirmed account id once known, else parsed
+    /// from the held session cookie. Nil while signed out.
+    var signedInUserID: String? {
+        if let id = account?.id, PixivWork.isValidID(id) { return id }
+        return session.flatMap(PixivService.userID(fromSession:))
+    }
+
     /// Commits `query`, as far as the account allows (see `PixivQuery.sanitized(signedIn:)`).
-    /// A different listing, or `refresh`, fetches its first page afresh; otherwise only the
-    /// app-side filters changed and the page on show is filtered again, or, while it is still
-    /// loading, published with them when it arrives.
+    /// Filter changes restart at the first matching page and reuse cached source pages.
     func apply(_ query: PixivQuery, refresh: Bool = false) {
         let query = query.sanitized(signedIn: isSignedIn)
-        self.query = query
-        if !refresh, cacheListing == query.listing {
-            if isLoading { return }
-            if committedQuery?.listing == query.listing, let cached = cachedPages[page] {
-                publish(cached, for: query)
-                return
-            }
+        // Leaving an author page via search bar, tag click or Clear search returns to a top-level
+        // scope, so drop any Back stack instead of leaving an orphaned Back button on Explore.
+        if case .author = query.scope {} else if !history.isEmpty {
+            clearHistory()
         }
+        let unchanged = self.query == query
+        self.query = query
+        if query.listing.requiresSignIn, !isSignedIn {
+            showSignInRequired(for: query)
+            return
+        }
+        if !refresh, unchanged, cacheListing == query.listing,
+            isLoading || (hasLoaded && committedQuery == query && errorMessage == nil) {
+            return
+        }
+        if refresh || cacheListing != query.listing {
+            resetCache(for: query.listing)
+        }
+        load(page: 1, of: query, refresh: refresh)
+    }
+
+    /// Switches to a top-level scope (`explore`, `bookmarks`, `following`), clearing the Back stack
+    /// and preserving active filters.
+    func openScope(_ scope: PixivBrowseScope) {
+        clearHistory()
+        var next = query
+        next.scope = scope
+        if scope != .explore {
+            next.text = ""
+            next.translation = nil
+        }
+        apply(next)
+    }
+
+    /// Pushes the current browse snapshot onto the bounded Back stack and opens an artist's works.
+    func openAuthor(id: String, name: String, leavingAt scrollOffset: Double = 0) {
+        guard PixivWork.isValidID(id) else { return }
+        if case .author(let currentID, _) = query.scope, currentID == id { return }
+        let currentQuery = committedQuery ?? query
+        let entry = HistoryEntry(
+            query: currentQuery,
+            page: page,
+            selectedWork: selectedWork,
+            selectedPage: selectedPage,
+            scrollOffset: scrollOffset.isFinite && scrollOffset >= 0 ? scrollOffset : 0,
+            cacheListing: cacheListing,
+            cachedPages: cachedPages,
+            session: session
+        )
+        history.append(entry)
+        if history.count > Self.maxHistory { history.removeFirst() }
+        backStackCount = history.count
+
+        pagesTask?.cancel()
+        selectedWork = nil
+        selectedPages = nil
+        selectedPage = 0
+
+        var next = query
+        next.scope = .author(id: id, name: name.trimmingCharacters(in: .whitespacesAndNewlines))
+        next.text = ""
+        next.translation = nil
+        apply(next)
+    }
+
+    /// Pops the latest browse snapshot from the Back stack, restoring its mode, query, filters,
+    /// page, and selection. Returns the scroll offset captured when leaving, if cached pages were
+    /// still valid under the current session.
+    @discardableResult
+    func goBack() -> Double? {
+        guard let previous = history.popLast() else { return nil }
+        backStackCount = history.count
+        let restored = previous.query.sanitized(signedIn: isSignedIn)
+        self.query = restored
+
+        if let priorWork = previous.selectedWork, isSignedIn || priorWork.rating != .mature {
+            selectedWork = priorWork
+            selectedPage = max(0, min(previous.selectedPage, max(0, pageCount(of: priorWork) - 1)))
+            loadPages(of: priorWork)
+        } else {
+            pagesTask?.cancel()
+            selectedWork = nil
+            selectedPages = nil
+            selectedPage = 0
+        }
+
+        if restored.listing.requiresSignIn, !isSignedIn {
+            showSignInRequired(for: restored)
+            return nil
+        }
+
+        if previous.session == session, previous.cacheListing == restored.listing, !previous.cachedPages.isEmpty {
+            resetCache(for: restored.listing)
+            cachedPages = previous.cachedPages
+            load(page: previous.page, of: restored)
+            return previous.scrollOffset
+        }
+
+        resetCache(for: restored.listing)
+        load(page: previous.page, of: restored)
+        return nil
+    }
+
+    private func clearHistory() {
+        history.removeAll()
+        backStackCount = 0
+    }
+
+    private func showSignInRequired(for query: PixivQuery) {
+        loadTask?.cancel()
+        generation = UUID()
+        isLoading = false
         resetCache(for: query.listing)
-        load(page: 1, of: query)
+        clearResults()
+        committedQuery = query
+        errorMessage = nil
+        failedPage = nil
+        lastLoad = (page: 1, query: query)
+        resumeLoad = nil
     }
 
     func loadPage(_ number: Int) {
         guard let committedQuery, number >= 1, number <= totalPages else { return }
+        if committedQuery.listing.requiresSignIn, !isSignedIn { return }
         load(page: number, of: committedQuery)
     }
 
     func retry() {
-        load(page: failedPage ?? page, of: committedQuery ?? query)
+        let target = committedQuery ?? query
+        if target.listing.requiresSignIn, !isSignedIn {
+            showSignInRequired(for: target)
+            return
+        }
+        load(page: failedPage ?? page, of: target)
+    }
+
+    /// Whether `loadIfNeeded()` would show a listing `unload()` left rather than start afresh.
+    var canResume: Bool { resumeLoad != nil }
+
+    /// The panel closed: the query, page and selected work stay, but not the pages read for them
+    /// nor the selected work's page list; `loadIfNeeded()` reads them again on the next visit. A
+    /// place an earlier close left stays until a visit reads it. Prefetching stops with the panel.
+    func unload() {
+        isUnloaded = true
+        prefetchesNextPage = false
+        onThumbnailsAvailable = nil
+        let resume: (page: Int, query: PixivQuery)? =
+            isLoading
+            ? lastLoad : committedQuery.map { (page: failedPage ?? page, query: $0) } ?? resumeLoad
+        loadTask?.cancel()
+        pagesTask?.cancel()
+        generation = UUID()
+        isLoading = false
+        resetCache(for: query.listing)
+        for index in history.indices {
+            history[index].cachedPages = [:]
+            history[index].cacheListing = nil
+        }
+        pageLists = [:]
+        pageListOrder = []
+        selectedPages = nil
+        clearResults()
+        committedQuery = nil
+        errorMessage = nil
+        failedPage = nil
+        resumeLoad = resume
+    }
+
+    /// A visit to the pixiv page: shows the listing `unload()` left at its page, with the selected
+    /// work's pages, or asks for the query's first page, unless a listing is on show or loading.
+    /// The listing left is asked for as the account now allows, as `apply` would.
+    func loadIfNeeded() {
+        guard !hasLoaded, !isLoading else { return }
+        if let selectedWork, selectedPages == nil { loadPages(of: selectedWork) }
+        if let resumeLoad {
+            let resumed = resumeLoad.query.sanitized(signedIn: isSignedIn)
+            if resumed.listing.requiresSignIn, !isSignedIn {
+                showSignInRequired(for: resumed)
+            } else {
+                load(page: resumeLoad.page, of: resumed)
+            }
+        } else {
+            apply(query)
+        }
     }
 
     /// Resolves a work id against the page on show, the selection and the downloads, so a
@@ -168,13 +364,14 @@ final class PixivStore {
     }
 
     /// Forgets the session, here and in the keychain, and shows what an anonymous visitor
-    /// sees. pixiv itself keeps the session until it expires or is signed out on pixiv.
-    func signOut() {
+    /// sees. pixiv itself keeps the session until it expires or is signed out on pixiv. Throws,
+    /// still signed in, when the keychain keeps the saved session: the next launch would restore it.
+    func signOut() throws {
+        try sessions.remove()
         restoreTask?.cancel()
         signInTask?.cancel()
         signInTask = nil
         isSigningIn = false
-        sessions.remove()
         accountMessage = nil
         use(nil, account: nil)
     }
@@ -225,7 +422,8 @@ final class PixivStore {
                 self.account = account
             } else {
                 AppLog.info("pixiv ended the saved sign-in")
-                self.sessions.remove()
+                // A saved copy the keychain keeps signs no one in; the store logs why.
+                try? self.sessions.remove()
                 self.use(nil, account: nil)
                 self.accountMessage = PixivFailure(code: .signedOut).localizedDescription
             }
@@ -248,16 +446,20 @@ final class PixivStore {
             selectedWork = nil
             selectedPages = nil
             selectedPage = 0
-        } else if let selectedWork {
+        } else if let selectedWork, !isUnloaded {
             loadPages(of: selectedWork)
         }
         if session == nil {
-            let kept = works.filter { $0.rating != .mature }
-            hiddenCount += works.count - kept.count
-            works = kept
+            if query.listing.requiresSignIn {
+                clearResults()
+            } else {
+                let kept = works.filter { $0.rating != .mature }
+                hiddenCount += works.count - kept.count
+                works = kept
+            }
         }
         let query = query.sanitized(signedIn: session != nil)
-        if hasLoaded || isLoading || committedQuery != nil {
+        if !isUnloaded && (hasLoaded || isLoading || committedQuery != nil || query.listing.requiresSignIn) {
             apply(query, refresh: true)
         } else {
             self.query = query
@@ -319,18 +521,21 @@ final class PixivStore {
     }
 
     /// Starts, or joins, the fetch of one page for the current cache.
-    private func fetch(_ number: Int, of listing: PixivListing) -> Task<PixivResultPage, Error> {
-        if let task = fetches[number] { return task }
+    private func fetch(
+        _ number: Int, of listing: PixivListing, bypassCache: Bool = false
+    ) -> Task<PixivResultPage, Error> {
+        if !bypassCache, let task = fetches[number] { return task }
         let cacheID = cacheID
         let service = service
         let session = session
+        let userID = signedInUserID
         let task = Task { [weak self] in
             defer { if let self, self.cacheID == cacheID { self.fetches[number] = nil } }
-            let result = try await service.page(number, of: listing, session: session)
+            let result = try await service.page(
+                number, of: listing, session: session, userID: userID, bypassCache: bypassCache)
             try Task.checkCancellation()
             if let self, self.cacheID == cacheID {
                 self.cachedPages[number] = result
-                self.onThumbnailsAvailable?(result.works.compactMap(\.thumbnailURL))
             }
             return result
         }
@@ -338,36 +543,56 @@ final class PixivStore {
         return task
     }
 
-    private func load(page number: Int, of query: PixivQuery) {
+    private func load(page number: Int, of query: PixivQuery, refresh: Bool = false) {
+        if query.listing.requiresSignIn, !isSignedIn {
+            showSignInRequired(for: query)
+            return
+        }
+        isUnloaded = false
+        lastLoad = (page: number, query: query)
+        resumeLoad = nil
         loadTask?.cancel()
         if cacheListing != query.listing { resetCache(for: query.listing) }
+        if committedQuery != query { clearResults() }
         generation = UUID()
         errorMessage = nil
-        if let cached = cachedPages[number] {
+        let cached = filteredResults(for: query)
+        if cached.complete || (query.listing.isOnDemandPaginated && cached.works.count > number * cached.pageSize) {
             isLoading = false
-            publish(cached, for: query)
+            publish(cached, page: number, for: query)
             return
         }
         let requestID = generation
         let listing = query.listing
         isLoading = true
         loadTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, self.generation == requestID, !Task.isCancelled else { return }
             do {
-                let result = try await self.fetch(number, of: listing).value
-                guard self.generation == requestID, !Task.isCancelled else { return }
-                // Filters changed while the page loaded apply to it as it arrives.
-                self.publish(result, for: self.query.listing == listing ? self.query : query)
+                var result = cached
+                var shouldBypassCache = refresh
+                while !result.complete && (!listing.isOnDemandPaginated || result.works.count <= number * result.pageSize) {
+                    _ = try await self.fetch(
+                        result.nextPage, of: listing, bypassCache: shouldBypassCache
+                    ).value
+                    shouldBypassCache = false
+                    guard self.generation == requestID, !Task.isCancelled else { return }
+                    result = self.filteredResults(for: query, continuing: result)
+                }
+                self.publish(result, page: number, for: query)
             } catch {
                 guard self.generation == requestID, !Task.isCancelled else { return }
                 // Another listing failed to open: the works on show answer the one it was to
                 // replace, so they go too, rather than showing under it and paging it on Next.
-                if self.committedQuery?.listing != listing { self.clearResults() }
+                if self.committedQuery != query { self.clearResults() }
                 self.errorMessage = error.localizedDescription
                 self.failedPage = number
                 self.committedQuery = query
-                // pixiv refusing an R-18 ranking may mean it ended the session.
-                if let failure = error as? PixivFailure, failure.code == .r18Hidden { self.checkAccount() }
+                // pixiv refusing an R-18 ranking or signed-in feed may mean it ended the session.
+                if let failure = error as? PixivFailure,
+                    failure.code == .r18Hidden || failure.code == .signedOut
+                {
+                    self.checkAccount()
+                }
             }
             if self.generation == requestID { self.isLoading = false }
         }
@@ -379,22 +604,68 @@ final class PixivStore {
         page = 1
         totalPages = 1
         totalCount = 0
+        hasExactTotal = false
         hasLoaded = false
     }
 
-    private func publish(_ result: PixivResultPage, for query: PixivQuery) {
-        works = result.works.filter(query.admits)
-        hiddenCount = result.works.count - works.count
-        totalPages = min(PixivService.maxPages, max(1, result.totalPages, result.page))
-        totalCount = result.totalCount
-        page = min(totalPages, max(1, result.page))
+    private struct FilteredResults {
+        var works: [PixivWork] = []
+        var seen: Set<String> = []
+        var hidden = 0
+        var nextPage = 1
+        var complete = false
+        let pageSize: Int
+    }
+
+    private static func pageSize(for listing: PixivListing) -> Int {
+        switch listing {
+        case .ranking: PixivService.rankingPageSize
+        case .search: PixivService.searchPageSize
+        case .author: PixivService.authorPageSize
+        case .bookmarks: PixivService.bookmarksPageSize
+        case .following: PixivService.followingPageSize
+        case .illust: 1
+        }
+    }
+
+    private func filteredResults(for query: PixivQuery, continuing previous: FilteredResults? = nil) -> FilteredResults {
+        let listing = query.listing
+        var result = previous ?? FilteredResults(pageSize: Self.pageSize(for: listing))
+        while let source = cachedPages[result.nextPage] {
+            for work in source.works where result.seen.insert(work.id).inserted {
+                let admitted =
+                    listing.isDirectLookup
+                    ? query.admitsDirectLookup(work, signedIn: isSignedIn)
+                    : query.admits(work)
+                if admitted { result.works.append(work) } else { result.hidden += 1 }
+            }
+            result.nextPage += 1
+            if result.nextPage > min(PixivService.maxPages, max(1, source.totalPages)) {
+                result.complete = true
+                break
+            }
+        }
+        if !listing.isDirectLookup, query.ratings.isEmpty { result.complete = true }
+        return result
+    }
+
+    private func publish(_ result: FilteredResults, page number: Int, for query: PixivQuery) {
+        totalCount = result.works.count
+        totalPages = max(1, (totalCount + result.pageSize - 1) / result.pageSize)
+        page = min(totalPages, max(1, number))
+        works = Array(result.works.dropFirst((page - 1) * result.pageSize).prefix(result.pageSize))
+        hiddenCount = result.hidden
+        hasExactTotal = result.complete
         hasLoaded = true
         committedQuery = query
         errorMessage = nil
         failedPage = nil
-        // A failed prefetch is simply retried as an ordinary load when the user gets there.
-        if prefetchesNextPage, page < totalPages, cachedPages[page + 1] == nil {
-            _ = fetch(page + 1, of: query.listing)
+        onThumbnailsAvailable?(works.compactMap(\.thumbnailURL))
+        if query.listing.isDirectLookup, let work = works.first {
+            select(work)
+        }
+        if prefetchesNextPage, !result.complete, cachedPages[result.nextPage] == nil {
+            _ = fetch(result.nextPage, of: query.listing)
         }
     }
 }

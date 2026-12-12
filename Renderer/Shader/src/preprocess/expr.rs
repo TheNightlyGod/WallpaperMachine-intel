@@ -2,7 +2,7 @@
 //
 //! `#if` and `#elif` expressions (R24 to R26, R25a).
 //!
-//! Integers, identifiers, `|| && ! == != < <= > >=`, parentheses and one
+//! Integers, identifiers, `defined`, `|| && ! == != < <= > >=`, parentheses and one
 //! optional trailing `;`. Identifiers read their macro's replacement text:
 //! undefined is 0, a plain number is that number, anything else is opaque.
 //! There is no short circuit: both operands are always evaluated, so an invalid
@@ -295,6 +295,7 @@ impl Parser<'_> {
                 Ok(Operand { value: Value::flag(!inner.value.truthy()), ident: None })
             }
             Tok::Int(i) => Ok(Operand { value: Value::Int(i), ident: None }),
+            Tok::Ident(name) if name == "defined" => self.defined(),
             Tok::Ident(name) => {
                 let value = match self.env.get(&name) {
                     None => Value::Int(0),
@@ -312,6 +313,23 @@ impl Parser<'_> {
             }
             other => Err(unsupported(format!("unexpected {}", describe(&other)))),
         }
+    }
+
+    fn defined(&mut self) -> Result<Operand, String> {
+        let parenthesized = self.peek() == Some(&Tok::LParen);
+        self.pos += usize::from(parenthesized);
+        let Some(Tok::Ident(name)) = self.toks.get(self.pos) else {
+            return Err(unsupported("`defined` expects a macro name"));
+        };
+        let value = Value::flag(self.env.contains_key(name));
+        self.pos += 1;
+        if parenthesized {
+            if self.peek() != Some(&Tok::RParen) {
+                return Err(unsupported("`defined(` expects a closing `)` after the macro name"));
+            }
+            self.pos += 1;
+        }
+        Ok(Operand { value, ident: None })
     }
 }
 
@@ -345,7 +363,7 @@ fn describe(tok: &Tok) -> String {
 /// marks the text as a test of run-time values (`g_Texture0Resolution.x < g_Texture0Resolution.y`):
 /// a `.` after a name, a number or a `)` (a member access), and any character outside names,
 /// numbers, parentheses and the operators of the C preprocessor (`[`, `,`, a quote...). Tokens of
-/// that language this evaluator does not support (`defined`, arithmetic, `?:`, `0x10`, `2.5`) are
+/// that language this evaluator does not support (arithmetic, `?:`, `0x10`, `2.5`) are
 /// not such a mark. `None` when there is no such token.
 pub(super) fn runtime_token(expr: &str) -> Option<String> {
     let bytes = expr.as_bytes();
@@ -464,8 +482,11 @@ mod tests {
     fn unsupported_constructs_name_the_phrase() {
         let e = [("A", "1"), ("B", "2"), ("C", "3"), ("X", "1")];
         for expr in [
-            "defined(X)",
-            "defined X",
+            "defined",
+            "defined()",
+            "defined(1)",
+            "defined(X",
+            "defined(X Y)",
             "A + 1",
             "A - 1",
             "A * 2",

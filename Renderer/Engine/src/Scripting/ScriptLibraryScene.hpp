@@ -12,6 +12,20 @@ inline constexpr char kScene[] = R"JS(
 
 // ---- small value helpers --------------------------------------------------
 function num(x) { return typeof x === 'number' ? x : 0; }
+// A finite numeric value for scalar native setters: numbers, booleans (0/1),
+// and non-empty numeric strings; undefined, null, NaN, infinities, blank or
+// non-numeric strings, objects, arrays, and symbols yield undefined so the
+// setter leaves the layer's existing value unchanged.
+function finiteNumber(v) {
+  if (typeof v === 'number') return isFinite(v) ? v : undefined;
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  if (typeof v === 'string') {
+    if (v.trim() === '') return undefined;
+    var parsed = Number(v);
+    return isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
 function isVecLike(v) { return v instanceof Vec2 || v instanceof Vec3 || v instanceof Vec4; }
 function parseNumbers(text) {
   var parts = text.trim().split(/[\s,]+/);
@@ -209,7 +223,10 @@ class Layer {
   resetBonePhysicsSimulation(bone) { n.bone(this[KEY].key, 'reset', bone); }
   getBlendShapeIndex(name) { return n.bone(this[KEY].key, 'shapeIndex', name); }
   getBlendShapeWeight(shape) { return n.bone(this[KEY].key, 'shapeWeight', shape); }
-  setBlendShapeWeight(shape, weight) { n.bone(this[KEY].key, 'setShapeWeight', shape, [Number(weight)]); }
+  setBlendShapeWeight(shape, weight) {
+    var w = finiteNumber(weight);
+    if (w !== undefined) n.bone(this[KEY].key, 'setShapeWeight', shape, [w]);
+  }
   getTextureAnimation() {
     var st = this[KEY];
     if (st.sheet === null) st.sheet = new Sheet(st.key);
@@ -240,14 +257,14 @@ class Layer {
     if (st.listeners === null) st.listeners = Object.create(null);
     var list = st.listeners[event];
     if (list === undefined) st.listeners[event] = list = [];
-    list.push(fn);
+    list.push(captureCallback(fn));
   }
   emit(event, payload) {
     var st = this[KEY];
     var list = st.listeners === null ? undefined : st.listeners[event];
     if (list === undefined) return;
     var count = list.length;
-    for (var i = 0; i < count; ++i) list[i](payload);
+    for (var i = 0; i < count; ++i) callInProgram(list[i].program, list[i].fn, payload);
   }
 }
 
@@ -260,7 +277,7 @@ accessor('name',
   function (v) { n.renameLayer(this[KEY].key, String(v)); });
 accessor('visible',
   function () { return n.visible(this[KEY].key); },
-  function (v) { n.setVisible(this[KEY].key, !!v); });
+  function (v) { n.setVisible(this[KEY].key, !!v, activeProgram && activeProgram.handledButton); });
 accessor('origin',
   function () { return toVec3(n.origin(this[KEY].key)); },
   function (v) { var a = vec3Parts(v); n.setOrigin(this[KEY].key, a[0], a[1], a[2]); });
@@ -288,10 +305,10 @@ accessor('alpha',
   },
   function (v) {
     var st = this[KEY];
-    var value = Number(v);
-    if (!isFinite(value)) value = 0;
+    var value = finiteNumber(v);
+    if (value === undefined || !isFinite(Math.fround(value))) return;
     st.alpha = value;
-    n.setAlpha(st.key, value);
+    n.setAlpha(st.key, value, activeProgram && activeProgram.handledButton);
   });
 accessor('text',
   function () { return n.text(this[KEY].key); },
@@ -318,7 +335,12 @@ function layerFlagAccessor(name) {
     },
     function (v) {
       var st = this[KEY];
-      var value = isBool ? (v ? 1 : 0) : (name === 'colorBlendMode' ? Math.trunc(Number(v)) : Number(v));
+      var value;
+      if (isBool) value = v ? 1 : 0;
+      else {
+        var parsed = finiteNumber(v);
+        value = parsed === undefined ? NaN : (name === 'colorBlendMode' ? Math.trunc(parsed) : parsed);
+      }
       if (n.setLayerFlag(st.key, name, value)) return;
       if (name === 'castshadow' && n.setLight(st.key, name, value)) return;
       st.plain[name] = v;
@@ -349,7 +371,12 @@ cursorAccessor('disablepropagation', 2);
 // `sortorder`, an integer of every layer (@292).
 accessor('sortorder',
   function () { var st = this[KEY]; var v = n.sortOrder(st.key); return v === undefined ? st.plain.sortorder : v; },
-  function (v) { var st = this[KEY]; if (!n.setSortOrder(st.key, Number(v))) st.plain.sortorder = v; });
+  function (v) {
+    var st = this[KEY];
+    var parsed = finiteNumber(v);
+    if (parsed === undefined) { if (n.sortOrder(st.key) === undefined) st.plain.sortorder = v; return; }
+    if (!n.setSortOrder(st.key, parsed)) st.plain.sortorder = v;
+  });
 
 // A light layer's members (we_ss_reg_LightLayer 0x14025DA80); `color`, `castshadow` and
 // `visible` are shared with other layers above.
@@ -370,7 +397,7 @@ function lightAccessor(name) {
       if (name === 'light') done = n.setLight(st.key, name, String(value));
       else if (hasOwn.call(LIGHT_VEC3S, name)) { var a = vec3Parts(value); done = n.setLight(st.key, name, a[0], a[1], a[2]); }
       else if (hasOwn.call(LIGHT_BOOLS, name)) done = n.setLight(st.key, name, value ? 1 : 0);
-      else done = n.setLight(st.key, name, Number(value));
+      else { var parsed = finiteNumber(value); done = n.setLight(st.key, name, parsed === undefined ? NaN : parsed); }
       if (!done) st.plain[name] = value;
     });
 }
@@ -392,7 +419,10 @@ var SOUND_BOOLS = { muteineditor: 1, startsilent: 1, spatialization: 1 };
     },
     function (value) {
       var st = this[KEY];
-      var arg = name === 'playbackmode' ? String(value) : (isBool ? (value ? 1 : 0) : Number(value));
+      var arg;
+      if (name === 'playbackmode') arg = String(value);
+      else if (isBool) arg = value ? 1 : 0;
+      else { var parsed = finiteNumber(value); arg = parsed === undefined ? NaN : parsed; }
       if (!n.setSoundMember(st.key, name, arg)) st.plain[name] = value;
     });
 });
@@ -426,8 +456,8 @@ function styleAccessor(name, kind) {
         text = a.join(' ');
       } else if (kind === 'bool') text = value ? '1' : '0';
       else if (kind === 'number' || kind === 'int') {
-        var number = Number(value);
-        if (!isFinite(number) || (name === 'pointsize' && number <= 0)) return;
+        var number = finiteNumber(value);
+        if (number === undefined || (name === 'pointsize' && number <= 0)) return;
         text = String(kind === 'int' ? Math.trunc(number) : number);
       } else text = String(value);
       if (hasOwn.call(STYLE_WORDS, name)) {
@@ -457,8 +487,8 @@ accessor('volume',
   function () { var st = this[KEY]; return n.hasSound(st.key) ? n.soundVolume(st.key) : st.volume; },
   function (v) {
     var st = this[KEY];
-    var value = Number(v);
-    if (!isFinite(value)) value = 0;
+    var value = finiteNumber(v);
+    if (value === undefined) return;
     if (n.hasSound(st.key)) n.soundSetVolume(st.key, value); else st.volume = value;
   });
 accessor('muted',
@@ -494,14 +524,19 @@ function materialConstantFloats(v) {
 }
 // A constant as the material holds it (a number, or a vector of its width), or what a script
 // stored under a name the material does not have.
-function materialConstantOf(reference, index, store, key) {
-  var live = n.materialConstant(reference, index, key);
+function constantValueOf(live, store, key) {
   if (live === undefined) return store[key];
   if (live.length === 1) return live[0];
   if (live.length === 2) return new Vec2(live[0], live[1]);
   if (live.length === 3) return new Vec3(live[0], live[1], live[2]);
   if (live.length === 4) return new Vec4(live[0], live[1], live[2], live[3]);
   return live;
+}
+function materialConstantOf(reference, index, store, key) {
+  return constantValueOf(n.materialConstant(reference, index, key), store, key);
+}
+function effectPropertyOf(reference, store, key) {
+  return constantValueOf(n.effectMaterialProperty(reference, key), store, key);
 }
 function materialObjectOf(reference, index) {
   var id = reference + '\u0001' + index;
@@ -535,23 +570,23 @@ function effectObjectOf(layer, reference) {
   var found = effectCache.get(reference);
   if (found !== undefined) return found;
   var customName;
-  var object = {};
-  nativeLifetimes.set(object, function () { return n.effectExists(reference); });
-  Object.defineProperty(object, 'name', {
+  var store = Object.create(null);
+  var target = {};
+  Object.defineProperty(target, 'name', {
     get: function () { return customName !== undefined ? customName : n.effectName(reference); },
     set: function (v) { customName = v; },
     enumerable: false, configurable: true
   });
-  Object.defineProperty(object, 'visible', {
+  Object.defineProperty(target, 'visible', {
     get: function () { return n.effectVisible(reference); },
     set: function (v) { n.setEffectVisible(reference, !!v); },
     enumerable: false, configurable: true
   });
-  Object.defineProperty(object, 'getMaterialCount', {
+  Object.defineProperty(target, 'getMaterialCount', {
     value: function () { return n.effectMaterialCount(reference); },
     writable: true, enumerable: false, configurable: true
   });
-  Object.defineProperty(object, 'getMaterial', {
+  Object.defineProperty(target, 'getMaterial', {
     value: function (index) {
       var at = typeof index === 'string' ? n.effectMaterialByName(reference, index) : Number(index);
       if (!(Number.isInteger(at) && at >= 0 && at < n.effectMaterialCount(reference))) return null;
@@ -559,25 +594,93 @@ function effectObjectOf(layer, reference) {
     },
     writable: true, enumerable: false, configurable: true
   });
-  Object.defineProperty(object, 'setMaterialProperty', {
+  Object.defineProperty(target, 'setMaterialProperty', {
     value: function (name, value) {
       var values = materialConstantFloats(value);
       if (values.length > 0) n.setMaterialProperty(reference, String(name), values, typeof value === 'number');
     },
     writable: true, enumerable: false, configurable: true
   });
-  Object.defineProperty(object, 'executeMaterialFunction', {
+  Object.defineProperty(target, 'executeMaterialFunction', {
     value: function (name) { n.executeMaterialFunction(reference, String(name)); },
     writable: true, enumerable: false, configurable: true
   });
-  effectCache.set(reference, object);
-  return object;
+  Object.defineProperty(target, 'getAnimation', {
+    value: function (name) { return layer.getAnimation(name); },
+    writable: true, enumerable: false, configurable: true
+  });
+  found = new Proxy(target, {
+    get: function (obj, prop) {
+      if (typeof prop !== 'string' || prop in obj) return obj[prop];
+      return effectPropertyOf(reference, store, prop);
+    },
+    set: function (obj, prop, value) {
+      if (typeof prop !== 'string' || prop in obj) {
+        obj[prop] = value;
+        return true;
+      }
+      var values = materialConstantFloats(value);
+      if (values.length > 0 && n.setMaterialProperty(reference, prop, values, typeof value === 'number')) {
+        delete store[prop];
+      } else {
+        store[prop] = value;
+      }
+      return true;
+    }
+  });
+  nativeLifetimes.set(found, function () { return n.effectExists(reference); });
+  effectCache.set(reference, found);
+  return found;
 }
-// What a script on a keyed setting has as `thisObject`: its layer, except that
-// `getAnimation()` with no name is the setting's own animation.
-function settingObjectOf(layer, reference) {
-  var object = Object.create(layer);
-  nativeLifetimes.set(object, function () { return n.hasNode(layer[KEY].key); });
+// What a script on a shader constant of a layer's own material (image, model or particle) has:
+// that material, as Wallpaper Engine's IMaterial. A name the material declares (its material name
+// or a uniform) reads and writes the constant, live, from any handler; every other name is the
+// layer's, so a script that writes `thisObject.scale` there still moves the layer.
+var layerMaterialCache = new WeakMap();
+function layerMaterialObjectOf(layer, reference) {
+  var perLayer = layerMaterialCache.get(layer);
+  if (perLayer === undefined) {
+    perLayer = Object.create(null);
+    layerMaterialCache.set(layer, perLayer);
+  }
+  var found = perLayer[reference];
+  if (found !== undefined) return found;
+  var constants = new Set(n.materialConstantNames(reference, 0));
+  found = new Proxy(layer, {
+    get: function (obj, prop) {
+      if (typeof prop === 'string' && constants.has(prop)) {
+        var live = n.materialConstant(reference, 0, prop);
+        return live !== undefined ? constantValueOf(live, null, prop) : undefined;
+      }
+      return Reflect.get(obj, prop);
+    },
+    set: function (obj, prop, value) {
+      if (typeof prop === 'string' && constants.has(prop)) {
+        var floats = materialConstantFloats(value);
+        if (floats.length > 0) n.setMaterialConstant(reference, 0, prop, floats);
+        return true;
+      }
+      return Reflect.set(obj, prop, value);
+    },
+    has: function (obj, prop) {
+      return (typeof prop === 'string' && constants.has(prop)) || Reflect.has(obj, prop);
+    }
+  });
+  nativeLifetimes.set(found, nativeLifetimes.get(layer));
+  perLayer[reference] = found;
+  return found;
+}
+function particleInstanceObjectOf(layer) {
+  var st = layer[KEY];
+  if (st.particleInstance === null) st.particleInstance = new ParticleInstance(st.key);
+  return st.particleInstance;
+}
+// What a script on a keyed setting has as `thisObject`: its owning object (layer, effect or
+// particle instance), except that `getAnimation()` with no name is the setting's own animation.
+function settingObjectOf(base, layer, reference) {
+  var object = Object.create(base);
+  var alive = nativeLifetimes.get(base);
+  nativeLifetimes.set(object, alive || function () { return n.hasNode(layer[KEY].key); });
   var own = null;
   Object.defineProperty(object, 'getAnimation', {
     value: function (name) {
@@ -681,13 +784,13 @@ class AnimationLayer {
       endedListeners.set(id, list);
       fileAnimationId(st.layer, id);
     }
-    list.push(fn);
+    list.push(captureCallback(fn));
   }
   removeEndedCallback(fn) {
     var st = this[KEY];
     var list = endedListeners.get(st.layer + '\u0001' + st.serial);
     if (list === undefined) return;
-    var at = list.indexOf(fn);
+    var at = list.findIndex(function (callback) { return callback.fn === fn; });
     if (at >= 0) list.splice(at, 1);
   }
 }
@@ -782,7 +885,7 @@ function notifyAnimationLayerEnded(layerKey, serial, removed) {
     for (var i = 0; i < copy.length; ++i) {
       // A listener an earlier one removed never fires.
       if (list.indexOf(copy[i]) < 0) continue;
-      try { copy[i](); } catch (e) { if (!failed) { failed = true; failure = e; } }
+      try { callInProgram(copy[i].program, copy[i].fn); } catch (e) { if (!failed) { failed = true; failure = e; } }
     }
     if (failed) reportError('layer-ended notice', failure);
   }
@@ -798,7 +901,10 @@ class ParticleInstance {
 ['alpha', 'size', 'count', 'speed', 'lifetime', 'rate', 'brightness'].forEach(function (name) {
   Object.defineProperty(ParticleInstance.prototype, name, {
     get: function () { return n.particleInstance(this[KEY].key, name); },
-    set: function (value) { n.setParticleInstance(this[KEY].key, name, Number(value)); },
+    set: function (value) {
+      var parsed = finiteNumber(value);
+      if (parsed !== undefined) n.setParticleInstance(this[KEY].key, name, parsed);
+    },
     enumerable: true
   });
 });
@@ -831,12 +937,12 @@ class Sheet {
   get duration() { return num(this.info(2)); }
   get fps() { return num(this.info(3)); }
   get rate() { return n.sheet(this[KEY].key, 'rate'); }
-  set rate(v) { n.sheet(this[KEY].key, 'setRate', Number(v)); }
+  set rate(v) { var r = finiteNumber(v); if (r !== undefined) n.sheet(this[KEY].key, 'setRate', r); }
   play() { n.sheet(this[KEY].key, 'play'); }
   pause() { n.sheet(this[KEY].key, 'pause'); }
   stop() { n.sheet(this[KEY].key, 'stop'); }
   isPlaying() { return n.sheet(this[KEY].key, 'isPlaying') !== 0; }
-  setFrame(f) { n.sheet(this[KEY].key, 'setFrame', Math.trunc(Number(f))); }
+  setFrame(f) { var frame = finiteNumber(f); if (frame !== undefined) n.sheet(this[KEY].key, 'setFrame', Math.trunc(frame)); }
   join() { n.sheet(this[KEY].key, 'join'); }
   getFrame() { return n.sheet(this[KEY].key, 'frame'); }
 }
@@ -852,10 +958,13 @@ class Video {
   stop() { n.video(this[KEY].key, 'stop'); }
   isPlaying() { return n.video(this[KEY].key, 'isPlaying') !== 0; }
   getCurrentTime() { return n.video(this[KEY].key, 'time'); }
-  setCurrentTime(t) { n.video(this[KEY].key, 'setTime', Number(t)); }
+  setCurrentTime(t) { var v = finiteNumber(t); if (v !== undefined) n.video(this[KEY].key, 'setTime', v); }
   get duration() { return n.video(this[KEY].key, 'duration'); }
   get rate() { return n.video(this[KEY].key, 'rate'); }
-  set rate(v) { n.video(this[KEY].key, 'setRate', Number(v)); }
+  set rate(v) {
+    var r = finiteNumber(v);
+    if (r !== undefined && isFinite(Math.fround(r))) n.video(this[KEY].key, 'setRate', r);
+  }
   // we_ss_reg_VideoTexture 0x140214050: `loop` (pushed to the decoder) and the listeners
   // told when a clip that does not loop reaches its end.
   get loop() { return n.video(this[KEY].key, 'loop') !== 0; }
@@ -865,7 +974,7 @@ class Video {
     var key = this[KEY].key;
     var list = videoEndedListeners.get(key);
     if (list === undefined) videoEndedListeners.set(key, list = []);
-    list.push(fn);
+    list.push(captureCallback(fn));
   }
 }
 var videoEndedListeners = new Map();
@@ -873,7 +982,7 @@ function notifyVideoEnded(layerKey) {
   var list = videoEndedListeners.get(layerKey);
   if (list === undefined) return;
   var count = list.length;
-  for (var i = 0; i < count; ++i) list[i]();
+  for (var i = 0; i < count; ++i) callInProgram(list[i].program, list[i].fn);
 }
 
 // ---- scene API ------------------------------------------------------------
@@ -895,7 +1004,7 @@ var TEXT_KEY_KINDS = {
 };
 var TEXT_CONVERTERS = {
   text: function (v) { return String(v); },
-  number: function (v) { var x = Number(v); return isFinite(x) ? x : undefined; },
+  number: finiteNumber,
   flag: function (v) { return !!v; },
   vec3: function (v) { return vec3Parts(v).join(' '); },
   vec2: function (v) { return vec2Parts(v).join(' '); }
@@ -930,10 +1039,11 @@ function parentKeyOf(parent) {
 // (0x1401C1430), so its angles are radians, while the member is in degrees.
 var INDEPENDENT_OPTIONS = ['parallaxDepth', 'origin', 'scale', 'color', 'alpha', 'visible',
                            'alignment'];
-function applyCreateOptions(layer, cfg) {
+var PLACED_OPTIONS = ['parallaxDepth', 'color', 'alpha', 'visible', 'alignment'];
+function applyCreateOptions(layer, cfg, placed) {
   var st = layer[KEY];
   // The parent comes first so placement options are relative to it.
-  var parentKey = parentKeyOf(cfg.parent);
+  var parentKey = placed ? undefined : parentKeyOf(cfg.parent);
   if (parentKey !== undefined && parentKey !== st.key && n.hasNode(parentKey)) n.setParent(st.key, parentKey, -1, false);
   if (cfg.name !== undefined && cfg.name !== null) {
     n.renameLayer(st.key, String(cfg.name));
@@ -942,11 +1052,12 @@ function applyCreateOptions(layer, cfg) {
     var extent = vec2Parts(cfg.size);
     n.setSize(st.key, extent[0], extent[1]);
   }
-  INDEPENDENT_OPTIONS.forEach(function (member) {
+  (placed ? PLACED_OPTIONS : INDEPENDENT_OPTIONS).forEach(function (member) {
     if (cfg[member] !== undefined && cfg[member] !== null) layer[member] = cfg[member];
   });
-  if (cfg.angles !== undefined && cfg.angles !== null) {
-    var turn = vec3Parts(cfg.angles);
+  var angles = placed ? undefined : cfg.angles;
+  if (angles != null) {
+    var turn = vec3Parts(angles);
     n.setRotation(st.key, turn[0], turn[1], turn[2]);
   }
   // Recorded once everything else has taken effect.
@@ -1017,7 +1128,7 @@ function createLayer(cfg, creatorKey, workshopId) {
       options.reflected !== false);
     if (!key) throw new Error('Unable to create model layer');
   } else if (template !== undefined) {
-    key = n.createFromTemplate(template, creatorKey, workshopId === undefined ? '' : String(workshopId));
+    key = createTemplate(template, creatorKey, workshopId, cfg);
     if (!key) throw new Error('Unable to create layer: ' + template);
   } else {
     key = n.createText(textConfig(options), creatorKey);
@@ -1025,8 +1136,19 @@ function createLayer(cfg, creatorKey, workshopId) {
   }
   var layer = layerFor(key);
   if (template !== undefined) layer.template = template;
-  applyCreateOptions(layer, options);
+  applyCreateOptions(layer, options, template !== undefined);
   return layer;
+}
+
+function placementLanes(value) {
+  return value == null ? [undefined, undefined, undefined] : vec3Parts(value);
+}
+
+function createTemplate(template, creatorKey, workshopId, cfg) {
+  var item = workshopId === undefined ? '' : String(workshopId);
+  if (typeof cfg === 'string') return n.createFromTemplate(template, creatorKey, item);
+  return n.createFromTemplate(template, creatorKey, item, parentKeyOf(cfg.parent) || '',
+    ...placementLanes(cfg.origin), ...placementLanes(cfg.scale), ...placementLanes(cfg.angles));
 }
 
 function destroyLayer(x) {
@@ -1058,9 +1180,9 @@ var sceneApi = {
     if (value.eye !== undefined) { mask |= 1; eye = vec3Parts(value.eye); }
     if (value.center !== undefined) { mask |= 2; center = vec3Parts(value.center); }
     if (value.up !== undefined) { mask |= 4; up = vec3Parts(value.up); }
-    if (value.zoom !== undefined) { mask |= 8; zoom = Number(value.zoom); }
+    if (value.zoom !== undefined) { mask |= 8; zoom = finiteNumber(value.zoom); }
     var values = eye.concat(center, up, [zoom]);
-    if (!values.every(function (x) { return isFinite(x); })) return;
+    if (!values.every(function (x) { return typeof x === 'number' && isFinite(x); })) return;
     n.setCameraTransforms(mask, eye[0],eye[1],eye[2],center[0],center[1],center[2],up[0],up[1],up[2],zoom);
   },
   getLayer: getLayer,
@@ -1121,8 +1243,8 @@ function generalAccessor(name, kind) {
         var a = vec3Parts(value);
         if (a.every(isFinite)) n.setSceneGeneral(name,a[0],a[1],a[2]);
       } else {
-        var scalar = kind === 'bool' ? (value ? 1 : 0) : Number(value);
-        if (isFinite(scalar)) n.setSceneGeneral(name,scalar);
+        var scalar = kind === 'bool' ? (value ? 1 : 0) : finiteNumber(value);
+        if (scalar !== undefined) n.setSceneGeneral(name, scalar);
       }
     }
   });

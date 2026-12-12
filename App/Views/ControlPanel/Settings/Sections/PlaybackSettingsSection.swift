@@ -4,7 +4,7 @@ import SwiftUI
 /// behave on battery, in Low Power Mode, when the Mac is hot or inactive, under a Focus and beside
 /// other apps.
 struct PlaybackSettingsSection: View {
-  private static let playback = SettingsItem.Group("playback", title: "Playback")
+  static let playback = SettingsItem.Group("playback", title: "Playback")
   private static let context = SettingsItem.Group("context")
   /// The state a search reads in the notes that name how hot the Mac is; the page shows the real one.
   private static let sampleState = "normal"
@@ -18,7 +18,7 @@ struct PlaybackSettingsSection: View {
     id: "playback.desktop-covered", section: .playback, group: playback,
     title: "When windows cover the desktop",
     note:
-      "Covered means windows hide everything but the menu bar and the screen edges. Pause keeps the last frame there. Wallpapers you can’t see at all always pause."
+      "Covered means windows hide everything but the menu bar and the screen edges. Pause keeps the last frame there. Mute and Reduce volume keep wallpapers playing and change only their sound, once windows cover every display that shows one. Wallpapers you can’t see at all always pause."
   )
   static let activeDisplayOnly = SettingsItem(
     id: "playback.active-display-only", section: .playback, group: playback,
@@ -36,13 +36,19 @@ struct PlaybackSettingsSection: View {
     id: "playback.other-audio-volume", section: .playback, group: playback,
     title: "Reduce volume to",
     note:
-      "Each wallpaper plays at this share of its own volume while the other sound lasts; its saved volume is not changed. In Web wallpapers it reaches only the audio and video played through media elements."
+      "Each wallpaper plays at this share of its own volume while windows cover the desktop or another app plays sound, whichever you set to Reduce volume; its saved volume is not changed. In Web wallpapers it reaches only the audio and video played through media elements."
   )
   static let otherAppInFront = SettingsItem(
     id: "playback.other-app-in-front", section: .playback, group: playback,
     title: "When another app is in front",
     note:
       "Clicking the desktop brings Finder to the front, so Finder and this app count as the desktop. Mute and Pause work as they do when another app plays sound. Pause on battery applies only on battery: the wallpaper holds its last frame and plays again when you click the desktop or plug in your Mac."
+  )
+  static let hideWindowsForScreenTime = SettingsItem(
+    id: "playback.hide-windows-for-screen-time", section: .playback, group: playback,
+    title: "Hide windows for Screen Time",
+    note:
+      "Hides desktop wallpaper windows behind the macOS desktop picture while another app is in front or the Mac is inactive, so macOS Screen Time stops counting WallpaperMachine. Click the desktop to resume."
   )
   static let displaySleep = SettingsItem(
     id: "playback.display-sleep", section: .playback, group: playback,
@@ -64,6 +70,11 @@ struct PlaybackSettingsSection: View {
     note:
       "Reduced quality uses the scale and frame rate below instead of your usual quality settings. Pause stops wallpapers until you plug in."
   )
+  static let batteryWallpaper = SettingsItem(
+    id: "playback.battery-wallpaper", section: .playback, group: playback, title: "Wallpaper on battery",
+    note:
+      "Temporarily switches every display to this wallpaper or saved playlist while on battery and restores it when you plug in. A display’s own battery choice overrides this. Works alongside Reduced quality.",
+    keywords: ["Leave as it is", "Use wallpaper", "Use saved playlist"])
   static let batteryScale = SettingsItem(
     id: "playback.battery-scale", section: .playback, group: playback,
     title: "Render scale when reduced",
@@ -107,27 +118,29 @@ struct PlaybackSettingsSection: View {
     keywords: ["Open Focus Settings…"])
   static let appRules = SettingsItem(
     id: "playback.app-rules", section: .playback, group: playback, title: "App rules",
-    note: "Pause, mute or stop wallpapers while a chosen app is running or in front.")
+    note: "Pause, mute, stop or temporarily switch wallpapers while a chosen app is running or in front.")
   static let addAppRule = SettingsItem(
     id: "playback.app-rules-add", section: .playback, inside: appRules, title: "Add app…",
     keywords: [
-      "No app rules yet. Add an app to pause, mute or stop wallpapers while it is running or in front."
+      "No app rules yet. Add an app to pause, mute, stop or switch wallpapers while it is running or in front.",
+      "Switch wallpaper", "All displays",
     ])
   static let whatChanges = SettingsItem(
     id: "playback.context", section: .playback, group: context,
     title: "What these settings change")
 
   static let items = [
-    muteAll, desktopCovered, activeDisplayOnly, otherAudio, otherAudioVolume, otherAppInFront, displaySleep,
+    muteAll, desktopCovered, activeDisplayOnly, otherAudio, otherAudioVolume, otherAppInFront,
+    hideWindowsForScreenTime, displaySleep,
     inactivity,
-    inactivityTime, batteryMode, batteryScale,
+    inactivityTime, batteryMode, batteryWallpaper, batteryScale,
     batteryFps, reducedQuality, lowBattery, lowBatteryLevel, lowPowerMode, thermal, focus, appRules,
     addAppRule, whatChanges,
-  ]
+  ] + AudioResponseSettingsSection.items
 
   /// The rows this page leaves out now, by the rules its body draws them with: "Only play on the
   /// display I'm using" needs two displays (or is on), the reduced volume needs Reduce volume to
-  /// be the choice for other-app sound, the time without input needs an inactivity
+  /// be the choice for a covered desktop or other-app sound, the time without input needs an inactivity
   /// rule that does something, the reduced profile needs a Reduced quality choice, and the
   /// low-battery rows need a battery (the level also a rule that does something).
   @MainActor
@@ -145,6 +158,11 @@ struct PlaybackSettingsSection: View {
     return Set(hidden.map(\.id))
   }
 
+  /// Searchable text for an app rule: its display name and bundle identifier.
+  static func appRuleSearchText(_ rule: AppRule) -> String {
+    [rule.name, rule.bundleIdentifier].filter { !$0.isEmpty }.joined(separator: "\n")
+  }
+
   @Environment(PanelController.self) private var controller
 
   var body: some View {
@@ -160,6 +178,10 @@ struct PlaybackSettingsSection: View {
             options: DesktopCoveredAction.allCases.map { ($0, $0.title) }
           ) { try await controller.setDesktopCoveredAction($0) }
         }
+        // One level for both rows that can turn wallpapers down, under the first that does.
+        if playback.showsOtherAudioVolume, playback.reducedVolumeFollowsDesktopCovered {
+          reducedVolumeRow(playback)
+        }
         if playback.showsActiveDisplayOnly {
           SettingsRow(Self.activeDisplayOnly) {
             SettingsSwitchControl(key: .playOnlyOnActiveDisplay)
@@ -171,20 +193,17 @@ struct PlaybackSettingsSection: View {
             options: OtherAudioAction.allCases.map { ($0, $0.title) }
           ) { try await controller.setOtherAudioAction($0) }
         }
-        if playback.showsOtherAudioVolume {
-          SettingsRow(Self.otherAudioVolume) {
-            // A percentage reads the same in every language.
-            SettingsSliderControl(
-              key: "otherAudioVolume", saved: playback.otherAudioVolume,
-              range: PlaybackPreferences.otherAudioVolumeRange, readout: { "\($0)%" }
-            ) { try await controller.setOtherAudioVolume($0) }
-          }
+        if playback.showsOtherAudioVolume, !playback.reducedVolumeFollowsDesktopCovered {
+          reducedVolumeRow(playback)
         }
         SettingsRow(Self.otherAppInFront, note: playback.otherAppInFrontNote) {
           menu(
             "otherAppInFrontAction", saved: playback.otherAppInFrontAction,
             options: OtherAppInFrontAction.allCases.map { ($0, $0.title) }
           ) { try await controller.setOtherAppInFrontAction($0) }
+        }
+        SettingsRow(Self.hideWindowsForScreenTime, note: playback.hideWindowsForScreenTimeNote) {
+          SettingsSwitchControl(key: .hideWindowsForScreenTime)
         }
         SettingsRow(Self.displaySleep) {
           menu(
@@ -213,6 +232,15 @@ struct PlaybackSettingsSection: View {
             "batteryMode", saved: playback.batteryMode,
             options: [BridgeBatteryMode.keepRunning, .reducedQuality, .pause].map { ($0, $0.title) }
           ) { try await controller.setBatteryMode($0) }
+        }
+        SettingsRow(Self.batteryWallpaper) {
+          DisplaysTargetPicker(
+            selection: controller.globalBatteryTarget, targets: controller.automationTargets,
+            isRequired: false, popoverTitle: L("Wallpaper on battery"),
+            key: PanelActionCoordinator.key("automationBatteryGlobal"),
+            commit: { try await controller.setGlobalBatteryTarget($0) }
+          )
+          .disabled(controller.isStoreBusy)
         }
         if quality.reducedQualityChosen {
           reducedProfileRows(playback, quality)
@@ -252,16 +280,35 @@ struct PlaybackSettingsSection: View {
           }
         }
         SettingsDisclosure(Self.appRules) {
-          if playback.appRules.isEmpty { PlaybackAppRulesEmptyRow() }
-          ForEach(playback.appRules) { PlaybackAppRuleRow(rule: $0) }
+          let search = controller.settings.search
+          let showsAllRules =
+            !search.isActive || search.matchesItself(Self.appRules) || search.shows(Self.addAppRule)
+          if playback.appRules.isEmpty && showsAllRules { PlaybackAppRulesEmptyRow() }
+          ForEach(playback.appRules) { rule in
+            if showsAllRules || search.matches(Self.appRuleSearchText(rule)) {
+              PlaybackAppRuleRow(rule: rule)
+            }
+          }
           PlaybackAddAppRuleRow()
         }
       }
+      AudioResponseSettingsGroup()
       SettingsGroup(Self.context, in: .playback) {
         SettingsDisclosure(Self.whatChanges) { context }
       }
     }
     .onAppear { controller.refreshSystemReadings() }
+  }
+
+  /// The share of its own volume each wallpaper keeps wherever Reduce volume is the choice.
+  private func reducedVolumeRow(_ playback: PlaybackSettings) -> some View {
+    SettingsRow(Self.otherAudioVolume) {
+      // A percentage reads the same in every language.
+      SettingsSliderControl(
+        key: "otherAudioVolume", saved: playback.otherAudioVolume,
+        range: PlaybackPreferences.otherAudioVolumeRange, readout: { "\($0)%" }
+      ) { try await controller.setOtherAudioVolume($0) }
+    }
   }
 
   /// The render scale and frame rate every Reduced quality choice shares, and which reason is
@@ -313,7 +360,7 @@ struct PlaybackSettingsSection: View {
   private var context: some View {
     SettingsProse {
       Text(
-        "Wallpapers you can’t see, such as behind a full-screen app, pause on their own. When windows cover the desktop, Pause keeps the last frame and Keep running keeps it moving in the gaps."
+        "Wallpapers you can’t see, such as behind a full-screen app, pause on their own. When windows cover the desktop, Pause keeps the last frame, Mute and Reduce volume keep it moving silenced or quieter, and Keep running keeps it moving in the gaps."
       )
       Text(
         "With two or more displays, Only play on the display I’m using pauses the others a few seconds after your pointer leaves them."
@@ -337,7 +384,10 @@ struct PlaybackSettingsSection: View {
         "When the battery is low, wallpapers pause or stop once the charge falls to the level you chose, and resume when you plug in or the charge recovers."
       )
       Text(
-        "App rules pause, mute or stop wallpapers while a chosen app is running or in front. Your own Play and Pause are not changed."
+        "App rules pause, mute, stop or temporarily switch wallpapers while a chosen app is running or in front, restoring your previous wallpaper and playlist when the app no longer matches. Your own Play and Pause are not changed."
+      )
+      Text(
+        "When multiple automatic rules apply at once, Presentation mode and manual Pause come first, followed by Focus filters, app-driven wallpaper switches, battery wallpaper overrides, and then per-desktop Spaces stacked with system appearance or time schedules."
       )
       Text(
         "Low Power Mode, a hot Mac and a Focus filter work the same way: while they hold, wallpapers pause, mute or stop as you chose, and resume when they end. Stop frees renderer memory and reloads wallpapers afterwards."

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -19,15 +21,28 @@ struct RuntimeScalarValue
     static RuntimeScalarValue Bool(bool value);
     static RuntimeScalarValue Float(float value);
     static RuntimeScalarValue String(std::string value);
+    static RuntimeScalarValue UserShortcut(std::string value);
 
     bool               asBool() const;
     float              asFloat() const;
     const std::string& asString() const;
+    std::optional<std::array<float, 3>> asColor() const;
+    bool sameValueAs(const RuntimeScalarValue& other) const {
+        if (kind != other.kind) return false;
+        switch (kind) {
+        case Kind::Bool: return bool_value == other.bool_value;
+        case Kind::Float: return float_value == other.float_value;
+        case Kind::String: return is_color == other.is_color && string_value == other.string_value;
+        }
+        return true;
+    }
 
     Kind        kind { Kind::String };
     bool        bool_value { false };
     float       float_value { 0.0f };
     std::string string_value {};
+    bool        is_user_shortcut { false };
+    bool        is_color { false };
 };
 
 using ProjectProperties = std::unordered_map<std::string, RuntimeScalarValue>;

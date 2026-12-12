@@ -186,12 +186,22 @@ PassNode* RenderGraph::createBookkeepingWriter() {
     return node;
 }
 
-std::vector<NodeID> RenderGraph::topologicalOrder() const {
-    if (m_order_valid) return m_order_cache;
+void RenderGraph::applyInPlaceCopyTargetHints(
+    std::span<const NodeID> in_place_copies,
+    const std::unordered_map<std::string_view, size_t>& target_index,
+    std::vector<size_t>& target_of) const {
+    // A private snapshot read from tile memory executes on its source attachment.
+    // Giving it that target preference keeps its reader and preceding scene writers
+    // together when their layer buffers can be prepared earlier. All edges still apply.
+    for (const auto id : in_place_copies) {
+        const auto* pass = getPassNode(id);
+        if (!pass || pass->m_reads.size() != 1) continue;
+        const auto target = target_index.find(pass->m_reads.front()->key());
+        if (target != target_index.end()) target_of[id] = target->second;
+    }
+}
 
-    // Order the passes alone: a texture node is only a hand-over point, so a pass
-    // that writes a version precedes every pass that reads it, and the ids of texture
-    // nodes must not influence which pass goes first.
+DependencyGraph RenderGraph::buildPassDependencyGraph() const {
     DependencyGraph passes;
     for (NodeID id = 0; id < m_dg.NodeNum(); ++id)
         passes.AddNode(std::make_unique<DependencyGraph::Node>());
@@ -206,6 +216,14 @@ std::vector<NodeID> RenderGraph::topologicalOrder() const {
                 if (to != from && m_pass_at[to] != nullptr) passes.Connect(from, to);
         }
     }
+    return passes;
+}
+
+std::vector<NodeID> RenderGraph::computeTopologicalOrder(std::span<const NodeID> in_place_copies) const {
+    // Order the passes alone: a texture node is only a hand-over point, so a pass
+    // that writes a version precedes every pass that reads it, and the ids of texture
+    // nodes must not influence which pass goes first.
+    const DependencyGraph passes = buildPassDependencyGraph();
     // The target a pass draws into, as a dense index per key.
     std::vector<char>                            is_pass(m_dg.NodeNum(), 0);
     std::vector<char>                            is_virtual(m_dg.NodeNum(), 0);
@@ -220,11 +238,17 @@ std::vector<NodeID> RenderGraph::topologicalOrder() const {
         target_of[id] = target_index.try_emplace(pass->m_writes.front()->key(), target_index.size())
                             .first->second;
     }
-    const std::vector<NodeID> order =
-        PassScheduler(passes, std::move(is_pass), std::move(is_virtual), std::move(target_of)).run();
-    m_order_cache = order;
-    m_order_valid = true;
-    return order;
+    applyInPlaceCopyTargetHints(in_place_copies, target_index, target_of);
+    return PassScheduler(passes, std::move(is_pass), std::move(is_virtual), std::move(target_of)).run();
+}
+
+std::vector<NodeID> RenderGraph::topologicalOrder(std::span<const NodeID> in_place_copies) const {
+    if (!in_place_copies.empty()) return computeTopologicalOrder(in_place_copies);
+    if (!m_order_valid) {
+        m_order_cache = computeTopologicalOrder({});
+        m_order_valid = true;
+    }
+    return m_order_cache;
 }
 
 void RenderGraph::orderBefore(NodeID before, NodeID after) {

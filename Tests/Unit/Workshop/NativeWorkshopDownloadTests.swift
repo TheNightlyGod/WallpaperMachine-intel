@@ -51,6 +51,30 @@ final class NativeWorkshopDownloadTests: DownloaderTestCase {
     XCTAssertEqual(leftovers, [], "staging is removed once the item is in the library")
   }
 
+  func testAManifestHTTPFailureIdentifiesTheJobAndServerWithoutSavingItsRequestCode() async throws {
+    let root = try makeRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let steam = try FakeSteam(item: itemID, files: [:], failingHost: "cdn.test")
+    let session = steam.session(store: MemorySteamTokenStore(SteamTestToken.token()))
+    await session.restore()
+    let manager = WorkshopDownloadManager(
+      sessionDirectory: root.appendingPathComponent("SteamSession"), runtimeProvider: ShellRuntimeProvider(),
+      downloadRegion: { .steamsChoice })
+
+    manager.startNative(item: item(), session: session, library: root.appendingPathComponent("Library")) {
+      XCTFail("a failed manifest must not be imported")
+    }
+    try await waitUntil { !manager.isRunning }
+
+    let output = try XCTUnwrap(manager.failureLog.read())
+    XCTAssertTrue(output.contains(String(itemID)))
+    XCTAssertTrue(output.contains("transferring"))
+    XCTAssertTrue(output.contains("manifest"))
+    XCTAssertTrue(output.contains("cdn.test"))
+    XCTAssertTrue(output.contains("503"))
+    XCTAssertFalse(output.contains("999"), "the manifest request code must not reach the failure log")
+  }
+
   func testDownloadsShareOneSteamConnection() async throws {
     let root = try makeRoot()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -84,6 +108,34 @@ final class NativeWorkshopDownloadTests: DownloaderTestCase {
     XCTAssertEqual(job.errorMessage, SteamNativeSession.Failure.signInExpired.localizedDescription)
     XCTAssertFalse(session.isSignedIn)
     XCTAssertNil(store.token, "a token Steam refused is removed from the keychain")
+  }
+
+  /// A logon Steam refuses for too many sign-ins pauses the downloads still waiting: each would
+  /// open another logon and meet the same refusal. The sign-in itself is still good.
+  func testARateLimitedLogOnPausesTheDownloadsStillWaiting() async throws {
+    let root = try makeRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let steam = try FakeSteam(item: itemID, files: [:])
+    steam.logOnResult = 84
+    let session = steam.session(store: MemorySteamTokenStore(SteamTestToken.token()))
+    await session.restore()
+    let manager = WorkshopDownloadManager(
+      sessionDirectory: root.appendingPathComponent("SteamSession"), runtimeProvider: ShellRuntimeProvider(),
+      maximumConcurrentDownloads: 1, downloadRegion: { .steamsChoice })
+    let next = WorkshopItem(
+      id: String(itemID + 1), title: "Next", creator: "Test", summary: "", previewURL: nil,
+      tags: ["Video"], size: 0, subscriptions: 0)
+    for requested in [item(), next] {
+      manager.startNative(item: requested, session: session, library: root.appendingPathComponent("Library")) {}
+    }
+    let first = try XCTUnwrap(manager.download(for: String(itemID)))
+    let waiting = try XCTUnwrap(manager.download(for: next.id))
+    try await waitUntil { !manager.isRunning }
+
+    XCTAssertEqual(first.errorMessage, NativeWorkshopDownloader.message(for: SteamCMConnection.Failure.logOnRefused(eresult: 84)))
+    XCTAssertTrue(waiting.isPaused)
+    XCTAssertEqual(steam.connectionsOpened, 1, "no further logon after Steam's limit")
+    XCTAssertTrue(session.isSignedIn, "a rate limit is no reason to forget the sign-in")
   }
 
   func testDownloadsWaitingOnTheSameLogOnAllLearnTheSignInExpired() async throws {
@@ -410,6 +462,101 @@ final class NativeWorkshopDownloadTests: DownloaderTestCase {
     try session.signOut()
     XCTAssertEqual(store.stage(for: request), .setup, "without the QR sign-in, SteamCMD is needed again")
     await store.steamCMDSetup.shutdown()
+  }
+
+  /// The prerequisite every request in `stageRows` waits for on one real store, in each state of
+  /// `stageColumns` in turn.
+  func testARequestWaitsForTheFirstPrerequisiteItStillNeeds() async throws {
+    XCTAssertEqual(Set(Self.stageRows.map { Self.name($0.request) }).count, Self.stageRows.count, "every request, once")
+    let root = try makeRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let runtime = try makeRuntime("exit 0")
+    defer { try? FileManager.default.removeItem(at: runtime) }
+    let executable = runtime.appendingPathComponent("runtime/steamcmd")
+    let steam = try FakeSteam(item: itemID, files: [:])
+    let session = steam.session(store: MemorySteamTokenStore(SteamTestToken.token()))
+    let store = WorkshopStore(
+      downloader: WorkshopDownloadManager(
+        sessionDirectory: root.appendingPathComponent("SteamSession"), runtimeProvider: ShellRuntimeProvider(),
+        downloadRegion: { .steamsChoice }),
+      supportDirectory: root, defaults: try TemporaryDefaults.make(for: self).defaults,
+      runtimeProvider: ShellRuntimeProvider(), sceneAssetsAvailable: { _ in false }, nativeSession: session)
+
+    assertStages(of: store, column: 0)
+    await session.restore()
+    assertStages(of: store, column: 1)
+    store.steamCMDSetup.selectExisting(at: executable)
+    try await waitUntil { store.steamCMDSetup.selectedRuntime != nil && !store.steamCMDSetup.isBusy }
+    assertStages(of: store, column: 2)
+    try session.signOut()
+    assertStages(of: store, column: 3)
+    // Checking the runtime again keeps it selected, and the setup is busy until the check runs.
+    store.steamCMDSetup.selectExisting(at: executable)
+    XCTAssertTrue(store.steamCMDSetup.isBusy && store.steamCMDSetup.selectedRuntime != nil)
+    assertStages(of: store, column: 4)
+    try await waitUntil { !store.steamCMDSetup.isBusy }
+    await store.steamCMDSetup.shutdown()
+  }
+
+  /// The states the store is brought through, in this order: the columns of `stageRows`.
+  private static let stageColumns = [
+    "no QR sign-in and no SteamCMD", "a QR sign-in and no SteamCMD", "a QR sign-in and SteamCMD",
+    "SteamCMD and no QR sign-in", "SteamCMD checked again and no QR sign-in",
+  ]
+
+  private static let video = WorkshopItem(
+    id: "222", title: "Video", creator: "Test", summary: "", previewURL: nil, tags: ["Video"], size: 0,
+    subscriptions: 0)
+  /// The shared assets are missing, so it needs them.
+  private static let scene = WorkshopItem(
+    id: "111", title: "Scene", creator: "Test", summary: "", previewURL: nil, tags: ["Scene"], size: 0,
+    subscriptions: 0)
+
+  /// Every combination of a refused request, an account name, consent to the shared assets and an
+  /// item that needs them; then an account name of blanks, and the shared assets themselves.
+  private static let stageRows: [(request: WorkshopDownloadRequest, stages: [WorkshopDownloadStage])] = [
+    (request(video), [.setup, .ready, .ready, .ready, .setup]),
+    (request(video, consent: true), [.setup, .ready, .ready, .ready, .setup]),
+    (request(video, account: ""), [.setup, .ready, .ready, .account, .setup]),
+    (request(video, account: "", consent: true), [.setup, .ready, .ready, .account, .setup]),
+    (request(video, refused: true), [.setup, .account, .account, .account, .setup]),
+    (request(video, refused: true, consent: true), [.setup, .account, .account, .account, .setup]),
+    (request(video, account: "", refused: true), [.setup, .account, .account, .account, .setup]),
+    (request(video, account: "", refused: true, consent: true), [.setup, .account, .account, .account, .setup]),
+    (request(scene), [.setup, .resources, .resources, .resources, .setup]),
+    (request(scene, consent: true), [.setup, .ready, .ready, .ready, .setup]),
+    (request(scene, account: ""), [.setup, .resources, .resources, .account, .setup]),
+    (request(scene, account: "", consent: true), [.setup, .ready, .ready, .account, .setup]),
+    (request(scene, refused: true), [.setup, .account, .account, .account, .setup]),
+    (request(scene, refused: true, consent: true), [.setup, .account, .account, .account, .setup]),
+    (request(scene, account: "", refused: true), [.setup, .account, .account, .account, .setup]),
+    (request(scene, account: "", refused: true, consent: true), [.setup, .account, .account, .account, .setup]),
+    (request(video, account: " \n"), [.setup, .ready, .ready, .account, .setup]),
+    (request(nil), [.setup, .resources, .resources, .resources, .setup]),
+    (request(nil, consent: true), [.setup, .ready, .ready, .ready, .setup]),
+  ]
+
+  /// A request for `item`, or for the shared assets without one.
+  private static func request(
+    _ item: WorkshopItem?, account: String = "someone", refused: Bool = false, consent: Bool = false
+  ) -> WorkshopDownloadRequest {
+    WorkshopDownloadRequest(
+      id: item?.id ?? WorkshopStore.sceneAssetsRequestID, item: item, account: account, rememberSession: true,
+      includesResources: consent, refused: refused)
+  }
+
+  private static func name(_ request: WorkshopDownloadRequest) -> String {
+    let item = request.item.map { "a \($0.kind.rawValue.lowercased())" } ?? "the shared assets"
+    return "\(item), account \(request.account.debugDescription), refused \(request.refused), "
+      + "consent \(request.includesResources)"
+  }
+
+  private func assertStages(of store: WorkshopStore, column: Int, line: UInt = #line) {
+    for row in Self.stageRows {
+      XCTAssertEqual(
+        store.stage(for: row.request), row.stages[column], "\(Self.stageColumns[column]): \(Self.name(row.request))",
+        line: line)
+    }
   }
 
   func testAnApprovedQRSignInIsSavedAndAnExpiredOneIsNotRestored() async throws {

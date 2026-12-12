@@ -16,9 +16,11 @@ class PanelTestCase: XCTestCase {
     await AccessibilityClient.connect()
   }
 
-  func makeStore(supportPrompt: SupportPromptStore? = nil) -> (store: BridgeStore, bridge: LayoutSnapshotBridge) {
+  func makeStore(
+    supportPrompt: SupportPromptStore? = nil, usage: WallpaperUsageStore? = nil
+  ) -> (store: BridgeStore, bridge: LayoutSnapshotBridge) {
     let bridge = LayoutSnapshotBridge(noPointer: .init())
-    let store = BridgeStore(bridge: bridge, supportPrompt: supportPrompt)
+    let store = BridgeStore(bridge: bridge, supportPrompt: supportPrompt, usage: usage)
     store.settingsSnapshot.displays = [
       BridgeDisplaySettingsRow(
         displayId: "primary",
@@ -36,24 +38,26 @@ class PanelTestCase: XCTestCase {
   /// first-run guide. The caller owns `shutdown()`.
   func makeController(
     displayTitles: DisplayTitleResolver = .renderer, supportPrompt: SupportPromptStore? = nil,
+    usage: WallpaperUsageStore? = nil,
     spaces: WallpaperSpaceMonitor? = nil, welcomeSeen: Bool = true,
-    letterbox: VideoLetterboxStore? = nil
+    letterbox: VideoLetterboxStore? = nil, nativeSession: SteamNativeSession? = nil
   ) throws -> PanelFixture {
-    let fixture = makeStore(supportPrompt: supportPrompt)
+    let fixture = makeStore(supportPrompt: supportPrompt, usage: usage)
     return try PanelFixture(
       store: fixture.store, bridge: fixture.bridge, displayTitles: displayTitles, spaces: spaces,
-      welcomeSeen: welcomeSeen, letterbox: letterbox)
+      welcomeSeen: welcomeSeen, letterbox: letterbox, nativeSession: nativeSession)
   }
 
   /// `makeController` that is started, handed to `body` and always shut down afterwards.
   func withPanel(
     displayTitles: DisplayTitleResolver = .renderer, supportPrompt: SupportPromptStore? = nil,
     spaces: WallpaperSpaceMonitor? = nil, welcomeSeen: Bool = true,
+    nativeSession: SteamNativeSession? = nil,
     _ body: (PanelFixture) async throws -> Void
   ) async throws {
     let panel = try makeController(
       displayTitles: displayTitles, supportPrompt: supportPrompt, spaces: spaces,
-      welcomeSeen: welcomeSeen)
+      welcomeSeen: welcomeSeen, nativeSession: nativeSession)
     do {
       try await panel.start()
       try await body(panel)
@@ -140,6 +144,23 @@ class LayoutSnapshotBridge: WallpaperBridge {
   /// Stands in for the engine's reply to a scale-factor edit. Without one the usual bundle is
   /// returned, which needs the wallpaper's options in the snapshot.
   @MainActor var scalingFactorReply: (@MainActor (_ wallpaperId: String, _ displayId: String, _ factor: Double) throws -> BridgeWallpaperMutationBundle)?
+  @MainActor var wallpaperRenderScaleCalls: [(wallpaperId: String, scale: Float?)] = []
+  @MainActor var wallpaperSceneQualityCalls: [(wallpaperId: String, quality: BridgeSceneQuality?)] = []
+  @MainActor var rendererCountersEnabledCalls: [Bool] = []
+  @MainActor var rendererCountersReport = BridgeRendererCountersReport(
+    recording: false, surfaces: [], audioAnalysisDeliveries: 0, audioAcceptedFrames: 0,
+    audioActiveConsumers: 0, presentationFeedbackAvailable: false)
+
+  override func rendererCounters() async throws -> BridgeRendererCountersReport {
+    await MainActor.run { rendererCountersReport }
+  }
+
+  override func setRendererCountersEnabled(enabled: Bool) async throws {
+    await MainActor.run {
+      rendererCountersEnabledCalls.append(enabled)
+      rendererCountersReport.recording = enabled
+    }
+  }
 
   override func setBatteryMode(mode: BridgeBatteryMode) async throws -> BridgeSnapshotBundle {
     try await reply { $0.batteryModeCalls.append(mode) }
@@ -172,6 +193,36 @@ class LayoutSnapshotBridge: WallpaperBridge {
 
   override func editScalingFactor(wallpaperId: String, displayId: String, factor: Double) async throws -> BridgeWallpaperMutationBundle {
     try await recordScalingFactor(wallpaperId: wallpaperId, displayId: displayId, factor: factor)
+  }
+
+  override func setWallpaperRenderScale(wallpaperId: String, scale: Float?) async throws -> BridgeWallpaperMutationBundle {
+    try await recordWallpaperRenderScale(wallpaperId: wallpaperId, scale: scale)
+  }
+
+  override func setWallpaperSceneQuality(wallpaperId: String, quality: BridgeSceneQuality?) async throws -> BridgeWallpaperMutationBundle {
+    try await recordWallpaperSceneQuality(wallpaperId: wallpaperId, quality: quality)
+  }
+
+  @MainActor private func recordWallpaperRenderScale(wallpaperId: String, scale: Float?) throws -> BridgeWallpaperMutationBundle {
+    wallpaperRenderScaleCalls.append((wallpaperId, scale))
+    guard let bundle = bundleProvider?() ?? snapshot else { throw CancellationError() }
+    var current = options[wallpaperId] ?? bundle.wallpaperOptions ?? BridgeSnapshotFixtures.options(wallpaperId: wallpaperId)
+    current.renderScaleOverride = scale
+    options[wallpaperId] = current
+    return BridgeWallpaperMutationBundle(
+      app: bundle.app, library: bundle.library, wallpaperOptions: current,
+      monitorInformation: bundle.monitorInformation, settings: bundle.settings)
+  }
+
+  @MainActor private func recordWallpaperSceneQuality(wallpaperId: String, quality: BridgeSceneQuality?) throws -> BridgeWallpaperMutationBundle {
+    wallpaperSceneQualityCalls.append((wallpaperId, quality))
+    guard let bundle = bundleProvider?() ?? snapshot else { throw CancellationError() }
+    var current = options[wallpaperId] ?? bundle.wallpaperOptions ?? BridgeSnapshotFixtures.options(wallpaperId: wallpaperId)
+    current.sceneQualityOverride = quality
+    options[wallpaperId] = current
+    return BridgeWallpaperMutationBundle(
+      app: bundle.app, library: bundle.library, wallpaperOptions: current,
+      monitorInformation: bundle.monitorInformation, settings: bundle.settings)
   }
 
   @MainActor private func recordScalingFactor(wallpaperId: String, displayId: String, factor: Double) throws -> BridgeWallpaperMutationBundle {
@@ -218,75 +269,6 @@ class LayoutSnapshotBridge: WallpaperBridge {
   /// A rescan of the library answers with whatever `bundleProvider` (or `snapshot`) holds.
   override func refreshLibrary() async throws -> BridgeSnapshotBundle {
     try await reply { _ in }
-  }
-}
-
-final class PanelUpdateClient: AppUpdateClient, @unchecked Sendable {
-  var release: GitHubRelease?
-  var fetchCalls = 0
-  var downloadCalls = 0
-
-  func fetchLatestRelease() async throws -> GitHubRelease? {
-    fetchCalls += 1
-    return release
-  }
-
-  func download(
-    _ asset: GitHubReleaseAsset, to destination: URL,
-    progress: @escaping @Sendable (Int64, Int64, Int64) -> Void
-  ) async throws {
-    downloadCalls += 1
-    progress(asset.size, asset.size, 0)
-    try FileManager.default.createDirectory(
-      at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try Data("dmg".utf8).write(to: destination)
-  }
-
-  /// A release body in the shape `scripts/release_notes.py --release-body` writes.
-  static let notesBody = """
-    ### Fixed
-
-    - **scene** — Stop a crash ([`bbb2222`](https://github.com/o/r/commit/bbb2222))
-
-    Plus 2 documentation, test and tooling commits.
-
-    **Full changelog**: https://github.com/o/r/compare/v1.0.0...v1.1.0
-
-    \(ReleaseNotes.boundary)
-
-    ### Install
-
-    1. Open `WallpaperMachine-1.1.0-arm64.dmg` and drag WallpaperMachine to Applications.
-    """
-
-  static func release(version: String, notes: String = "") -> GitHubRelease {
-    GitHubRelease(
-      version: SemanticVersion(version)!,
-      htmlURL: URL(
-        string: "https://github.com/bobbyhuang-dev/WallpaperMachine/releases/tag/v\(version)")!,
-      prerelease: false,
-      assets: [
-        GitHubReleaseAsset(
-          name: "WallpaperMachine-\(version)-arm64.dmg",
-          downloadURL: URL(
-            string:
-              "https://github.com/bobbyhuang-dev/WallpaperMachine/releases/download/v\(version)/WallpaperMachine-\(version)-arm64.dmg"
-          )!,
-          size: 1_000, digest: nil)
-      ], notes: notes)
-  }
-}
-
-final class PanelUpdateInstaller: AppUpdateInstalling, @unchecked Sendable {
-  var canInstallInPlace = true
-  var installCalls = 0
-  func prepareInstallation(archive: URL) async throws -> URL { archive }
-  func install(extractedApp: URL, replacing destination: URL) throws -> any AppUpdateInstallationTask {
-    installCalls += 1
-    return Installation()
-  }
-  private struct Installation: AppUpdateInstallationTask {
-    func cancel() async -> Bool { true }
   }
 }
 
@@ -366,6 +348,7 @@ final class PanelFixture {
   /// The condition rules engaged, as the app's monitor would publish them; empty until a test sets it.
   let systemConditions = SystemConditionState()
   let collections: WallpaperCollectionStore
+  let metadata: WallpaperMetadataStore
   let presets: WallpaperPresetStore
   let backup: WallpaperBackupStore
   let imagePlacement: StillImagePlacementStore
@@ -390,7 +373,8 @@ final class PanelFixture {
 
   init(store: BridgeStore, bridge: LayoutSnapshotBridge, displayTitles: DisplayTitleResolver,
     pixivTransport: (any PixivTransport)? = nil, spaces: WallpaperSpaceMonitor? = nil,
-    welcomeSeen: Bool = true, letterbox: VideoLetterboxStore? = nil) throws {
+    welcomeSeen: Bool = true, letterbox: VideoLetterboxStore? = nil,
+    nativeSession: SteamNativeSession? = nil) throws {
     self.store = store
     self.bridge = bridge
     self.displayTitles = displayTitles
@@ -403,23 +387,14 @@ final class PanelFixture {
     previousHome = ProcessInfo.processInfo.environment["WALLPAPER_MACHINE_HOME"]
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     executable = root.appendingPathComponent("steamcmd")
-    // A download prints its password prompt and blocks until `advance` appears; a sign-in-only
-    // session (no `+workshop_download_item`) reads the password, records it and signs in.
+    // A download prints its password prompt and blocks until `advance` appears. With
+    // `reads-password` beside it, it first reads the answer and records it in `password`.
     try Data("""
       #!/bin/sh
-      mode=signin
-      for argument in "$@"; do [ "$argument" = +workshop_download_item ] && mode=download; done
       printf 'Password:\\n'
-      if [ "$mode" = signin ]; then
+      if [ -e "\(root.path)/reads-password" ]; then
         IFS= read -r password
         printf '%s' "$password" > "\(root.path)/password"
-        printf 'Waiting for user info...OK\\n'
-        if [ -f "\(root.path)/ownership" ]; then
-          cat "\(root.path)/ownership"
-        else
-          printf 'License packageID 12345:\\n - State : Active( flags 512 )\\n - Apps : 431960, (1 in total)\\n'
-        fi
-        exit 0
       fi
       while [ ! -e "\(root.path)/advance" ]; do /bin/sleep 0.02; done
       printf 'Downloading item 222\\n'
@@ -436,7 +411,7 @@ final class PanelFixture {
       service: WorkshopService(session: OfflineSteamProtocol.session()),
       downloader: downloader, supportDirectory: root, defaults: defaults,
       runtimeProvider: PanelRuntime(), updates: OfflineSteamProtocol.updates(defaults: defaults),
-      sceneAssetsAvailable: { [sceneAssets] _ in sceneAssets.available })
+      sceneAssetsAvailable: { [sceneAssets] _ in sceneAssets.available }, nativeSession: nativeSession)
     let image = try PanelTestCase.gif(frames: 1, brightness: 0.6)
     self.image = image
     let transport = PixivFixtureTransport(respondingToSession: { url, session in
@@ -463,6 +438,7 @@ final class PanelFixture {
     automations = WallpaperAutomationStore(defaults: defaults)
     self.spaces = spaces ?? WallpaperSpaceMonitor()
     collections = WallpaperCollectionStore(defaults: defaults)
+    metadata = WallpaperMetadataStore(defaults: defaults)
     presets = WallpaperPresetStore(
       defaults: defaults, managed: ManagedUserAssetStore(root: root.appendingPathComponent("UserAssets")))
     let pickers = self.pickers
@@ -475,6 +451,10 @@ final class PanelFixture {
       service: WallpaperCompatibilityService(
         libraryURL: library, assetsURL: { sceneAssetsFolder }))
   }
+
+  /// What the controller built next switches and pauses in Settings › Library & Steam; nil leaves
+  /// the rows out, as in the panels of most tests.
+  var stillRendering: WallpaperStillBaker?
 
   /// A controller over this fixture's stores. The fixture builds one on first use; a test that
   /// needs the panel reopened over the same stores builds another.
@@ -496,11 +476,13 @@ final class PanelFixture {
         libraryRoot: { library }),
       dialogs: dialogs,
       appLanguage: language, playback: PlaybackPreferences(defaults: defaults), playlists: playlists,
-      hotKeys: HotKeyPreferences(defaults: defaults), collections: collections, presets: presets,
+      hotKeys: HotKeyPreferences(defaults: defaults), collections: collections, metadata: metadata,
+      presets: presets,
       backup: backup, imagePlacement: imagePlacement, compatibility: compatibility, letterbox: letterbox,
       automations: automations, solarLocationTracker: solarLocationTracker,
       spaces: self.spaces, systemConditions: systemConditions,
       searchTranslation: .fake(defaults: defaults, backend: translation, language: language))
+    controller.stillRendering = stillRendering
     controller.signInToPixiv = { nil }
     return controller
   }
@@ -512,14 +494,34 @@ final class PanelFixture {
     try await waitUntil(timeout: 15) { !self.workshop.steamCMDSetup.isBusy }
   }
 
-  /// The sign-in-only job once the guide has started it.
-  func waitForSignIn() async throws -> WorkshopDownload {
-    try await waitUntil(timeout: 5) { self.workshop.downloader.signIn != nil }
-    return try XCTUnwrap(workshop.downloader.signIn)
+  /// Saves `account` on this Mac as a kept Steam sign-in would (`controller.steamAccount.saved`).
+  /// The fake SteamCMD keeps no session of its own, so the one Steam would have saved is written
+  /// while a download of it waits at its password prompt; the queue reads it back once that
+  /// download, cancelled, has ended, and the cancelled download is cleared away.
+  func saveSteamAccount(_ account: String = "fixture") async throws {
+    let item = WorkshopItem(
+      id: "222", title: "Fixture", creator: "Fixture", summary: "", previewURL: nil, tags: ["Video"],
+      size: 0, subscriptions: 0)
+    workshop.downloader.start(
+      item: item, username: account, executable: executable, library: library, rememberSession: true,
+      onImported: {})
+    let job = try XCTUnwrap(workshop.downloader.download(for: item.id))
+    try await waitUntil(timeout: 15) { job.worker.prompt == .password }
+    let session = root.appendingPathComponent("session", isDirectory: true)
+    try FileManager.default.createDirectory(
+      at: session, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try Data(account.utf8).write(to: session.appendingPathComponent("account"))
+    workshop.downloader.cancel(job)
+    try await waitUntil(timeout: 15) { !job.isPending }
+    workshop.clearDownloadActivity()
   }
 
-  /// Shows the panel to everything gated on visibility, as a window ordered front would.
-  func show() { presentation.show(); controller.refreshVisibilityGatedWork() }
+  /// Shows the panel to everything gated on visibility, as a window ordered front would. `date` is
+  /// when it was shown, for a window that has been open a while.
+  func show(at date: Date = Date()) {
+    presentation.show(at: date)
+    controller.refreshVisibilityGatedWork()
+  }
   func hide() { presentation.hide(); controller.refreshVisibilityGatedWork() }
 
   /// Waits for a state, never a duration: the deadline only matters when the machine is slow (the

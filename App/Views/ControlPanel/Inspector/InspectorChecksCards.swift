@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// The Compatibility check card: what the app could establish about the wallpaper before it plays
-/// on the target display, and which backend draws it now. Nothing here is the card's own verdict;
-/// every line comes from the check, and an unknown stays unknown until the wallpaper runs.
+/// on the target display, and what draws it there now, in words, with the renderer's own id
+/// beneath (never for a web page, which nothing reports on). Nothing here is the card's own
+/// verdict; every line comes from the check, and an unknown stays unknown until the wallpaper runs.
 struct CompatibilityCard: View {
   let state: CompatibilityState
   let row: LibraryRow
@@ -21,8 +22,7 @@ struct CompatibilityCard: View {
             if state.isChecking { ProgressRing(value: nil, lineWidth: 1.5).frame(width: 11, height: 11) }
             Text(verbatim: summary)
               .font(.system(size: 11, weight: .medium))
-              .foregroundStyle(
-                state.unavailableCount > 0 ? theme.surface.danger.color : theme.surface.muted.color)
+              .foregroundStyle(summaryColor)
           }
           .accessibilityElement(children: .combine)
           .announcing(summary)
@@ -33,23 +33,38 @@ struct CompatibilityCard: View {
         CheckRow(check: check)
       }
       if state.checks.isEmpty {
-        InspectorCardRow {
-          if state.isChecking {
+        if state.isChecking {
+          InspectorCardRow {
             InspectorNote("Reading the wallpaper’s files…")
-          } else {
+          }
+        } else if let cached = state.cachedSummary {
+          CachedSummaryRow(summary: cached)
+        } else {
+          InspectorCardRow {
             InspectorNote("Not checked yet on this display.")
           }
         }
       }
-      InspectorCardRow {
-        if let backend = InspectorWording.backendLine(state) {
-          Text(verbatim: backend)
-            .font(.system(size: 11.5))
-            .foregroundStyle(theme.surface.text.color)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .textSelection(.enabled)
-        } else {
-          InspectorNote("Which backend draws it is known once it plays on this display.")
+      if let backend = InspectorWording.backendLine(state) {
+        InspectorCardRow {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: backend.text)
+              .font(.panel(.footnote))
+              .foregroundStyle(theme.surface.text.color)
+              .textSelection(.enabled)
+            if let detail = backend.detail {
+              // The renderer's own id, kept as it is for a problem report.
+              Text(verbatim: detail)
+                .font(.panel(.caption))
+                .foregroundStyle(theme.surface.muted.color)
+                .textSelection(.enabled)
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+      } else if state.reportsWhatDrawsIt {
+        InspectorCardRow {
+          InspectorNote("How it’s drawn is shown here once it plays on this display.")
         }
       }
       InspectorCardRow {
@@ -65,7 +80,7 @@ struct CompatibilityCard: View {
               Label("Check again", systemImage: "arrow.clockwise")
             }
           }
-          .buttonStyle(.inspectorLink)
+          .buttonStyle(.panelCardLink)
           .disabled(state.isChecking || !state.canCheck || controller.isBusy(checkKey))
           .help(
             state.canCheck
@@ -80,7 +95,7 @@ struct CompatibilityCard: View {
             } label: {
               Label("Reinstall from Workshop…", systemImage: "arrow.triangle.2.circlepath")
             }
-            .buttonStyle(.inspectorLink)
+            .buttonStyle(.panelCardLink)
           }
         }
       }
@@ -101,11 +116,11 @@ struct CompatibilityCard: View {
           .accessibilityLabel(InspectorWording.statusWord(check.status))
         VStack(alignment: .leading, spacing: 2) {
           Text(verbatim: check.title)
-            .font(.system(size: 12.5, weight: .medium))
+            .font(.panel(.label))
             .foregroundStyle(theme.surface.text.color)
           if !check.detail.isEmpty {
             Text(verbatim: check.detail)
-              .font(.system(size: 11.5))
+              .font(.panel(.footnote))
               .foregroundStyle(theme.surface.muted.color)
           }
         }
@@ -121,6 +136,63 @@ struct CompatibilityCard: View {
 
     private var color: Color {
       switch check.status {
+      case .ok: theme.surface.approved.color
+      case .warning: theme.surface.warning.color
+      case .unavailable: theme.surface.danger.color
+      case .unknown: theme.surface.muted.color
+      }
+    }
+  }
+
+  private var summaryColor: Color {
+    if state.unavailableCount > 0 { return theme.surface.danger.color }
+    if state.checks.isEmpty, let cached = state.cachedSummary {
+      switch cached.status {
+      case .ok: return theme.surface.approved.color
+      case .warning: return theme.surface.warning.color
+      case .unavailable: return theme.surface.danger.color
+      case .unknown: return theme.surface.muted.color
+      }
+    }
+    return theme.surface.muted.color
+  }
+
+  private struct CachedSummaryRow: View {
+    let summary: WallpaperCompatibilitySummary
+    @Environment(\.panelTheme) private var theme
+
+    var body: some View {
+      HStack(alignment: .top, spacing: 8) {
+        Image(systemName: InspectorGlyphs.compatibility(summary.status.checkStatus))
+          .font(.panel(.label))
+          .foregroundStyle(color)
+          .frame(width: 16)
+          .padding(.top, 1)
+          .accessibilityLabel(InspectorWording.statusWord(summary.status.checkStatus))
+        VStack(alignment: .leading, spacing: 2) {
+          Text(verbatim: InspectorWording.cachedCompatibilityTitle(summary.status))
+            .font(.panel(.label))
+            .foregroundStyle(theme.surface.text.color)
+          if !summary.detail.isEmpty {
+            Text(verbatim: summary.detail)
+              .font(.panel(.footnote))
+              .foregroundStyle(theme.surface.muted.color)
+          }
+          Text("Cached from background check after download or import.")
+            .font(.panel(.caption))
+            .foregroundStyle(theme.surface.muted.color)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 8)
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier("inspector.compatibility.cachedBadge")
+    }
+
+    private var color: Color {
+      switch summary.status {
       case .ok: theme.surface.approved.color
       case .warning: theme.surface.warning.color
       case .unavailable: theme.surface.danger.color
@@ -156,7 +228,7 @@ struct LetterboxCard: View {
           HStack(spacing: 6) {
             ProgressRing(value: nil, lineWidth: 1.5).frame(width: 12, height: 12)
             Text("Looking for black bars…")
-              .font(.system(size: 11.5))
+              .font(.panel(.footnote))
               .foregroundStyle(theme.surface.muted.color)
           }
           .accessibilityElement(children: .combine)
@@ -176,7 +248,7 @@ struct LetterboxCard: View {
                 "Set scale factor to ×\(InspectorWording.factor(factor))",
                 systemImage: "slider.horizontal.3")
             }
-            .buttonStyle(.inspectorLink)
+            .buttonStyle(.panelCardLink)
             .disabled(!state.isEligible || controller.isBusy(stageKey))
           }
           Button {
@@ -190,7 +262,7 @@ struct LetterboxCard: View {
               Label("Look again", systemImage: "arrow.clockwise")
             }
           }
-          .buttonStyle(.inspectorLink)
+          .buttonStyle(.panelCardLink)
           .disabled(checking || !state.isEligible || controller.isBusy(checkKey))
           .help(
             state.isEligible
@@ -229,11 +301,11 @@ struct LetterboxCard: View {
           .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 2) {
           Text(verbatim: result.headline)
-            .font(.system(size: 12.5, weight: .medium))
+            .font(.panel(.label))
             .foregroundStyle(theme.surface.text.color)
           if let detail = result.detail {
             Text(verbatim: detail)
-              .font(.system(size: 11.5))
+              .font(.panel(.footnote))
               .foregroundStyle(theme.surface.muted.color)
           }
         }

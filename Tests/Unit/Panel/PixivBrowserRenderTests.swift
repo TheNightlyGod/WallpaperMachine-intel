@@ -291,6 +291,22 @@ final class PixivBrowserRenderTests: MediaPanelTestCase {
     }
   }
 
+  /// The first fetch shows the same ring as the Library's first read, which stops in a hidden
+  /// window and with Reduce Motion, never the system spinner, which keeps turning.
+  func testTheLoadingPageShowsThePanelsRingAndNoSystemSpinner() async throws {
+    let gate = PixivGate()
+    let hosted = try host(listing: .held(gate))
+    hosted.controller.launch { try await hosted.controller.navigate(.pixiv) }
+    try await hosted.layout(at: sizes[0])
+    XCTAssertEqual(
+      PixivEmptyState.make(hosted.controller.pixivBrowse), .loading, "pixiv has not answered yet")
+    XCTAssertNotNil(
+      AccessibilityElement(object: hosted.hosting.view).first(identifier: "pixiv-page"),
+      "the page is drawn, so an empty tree cannot pass")
+    XCTAssertEqual(AccessibilityElement.systemProgressIndicators(in: hosted.hosting.view), [])
+    gate.open()
+  }
+
   func testAPageListThatCannotBeReadIsSaidWithTryAgainForAWorkOfOnePageToo() async throws {
     // 301 has one page, and pixiv shows its page list to members only.
     let hosted = try host(membersOnly: [301])
@@ -492,11 +508,30 @@ final class PixivBrowserRenderTests: MediaPanelTestCase {
     XCTAssertFalse(PixivActivityPill.isActive(in: controller))
     try await hosted.layout(at: sizes[1])
     let idle = hosted.contentToolbarItems.count
+    let inspector = hosted.standalone(PixivInspector(), size: NSSize(width: 300, height: 760))
+    func height(of identifier: String) throws -> CGFloat {
+      inspector.layoutSubtreeIfNeeded()
+      let found = AccessibilityElement(object: inspector).first(identifier: identifier)
+      return try XCTUnwrap(found, "\(identifier) is drawn").frame.height
+    }
+    let download = try height(of: "pixiv-download")
 
     try await controller.pixivDownload(workID: "302", page: 0)
     try await hosted.fixture.waitUntil(timeout: 5) {
       hosted.fixture.pixiv.downloads.download(for: "pixiv-302-p0")?.status == .downloading
     }
+    try await Task.sleep(for: .milliseconds(300))
+    // Pause and Cancel take Download's place at its height, the panel's quiet button beside the
+    // accent one, so nothing under them moves when a save starts.
+    XCTAssertEqual(try height(of: "pixiv-pause"), download, accuracy: 1)
+    XCTAssertEqual(try height(of: "pixiv-cancel"), download, accuracy: 1)
+    // pixiv has not said the original's size yet: the inspector's bar is the panel's, which
+    // stops in a hidden window and with Reduce Motion, never the system's, which slides on.
+    guard case .pending(let saving) = controller.pixivSelection?.download else {
+      return XCTFail("the inspector follows the save")
+    }
+    XCTAssertNil(saving.progress, "the size is not known while pixiv holds the original")
+    XCTAssertEqual(AccessibilityElement.systemProgressIndicators(in: inspector), [])
     XCTAssertTrue(PixivActivityPill.isActive(in: controller))
     XCTAssertEqual(controller.pixivActivity?.jobCount, 1)
     let work = try XCTUnwrap(hosted.fixture.pixiv.works.first { $0.id == "302" })
@@ -518,6 +553,54 @@ final class PixivBrowserRenderTests: MediaPanelTestCase {
     // The finished row stays in the downloads list until it is cleared, and so does the button.
     XCTAssertTrue(DownloadsToolbarButton.isActive(in: controller))
     XCTAssertEqual(hosted.contentToolbarItems.count, idle + 1, "the pill leaves when the save is done")
+    await hosted.close()
+  }
+
+  func testActiveFilterChipsFitSmallestWindowBesideOpenInspectorAndHideWhenSidebarOpens()
+    async throws
+  {
+    let hosted = try host()
+    try await loadAndSelect(hosted)
+    let controller = hosted.controller
+    let model = controller.pixivBrowser
+    await model.choose(orientation: .landscape).value
+    await model.choose(minimumSize: .ultraHD).value
+    await model.set(hidesAIGenerated: true).value
+    controller.shell.setFiltersShown(false)
+    controller.shell.isInspectorShown = true
+
+    try await hosted.layout(at: sizes[0])
+    assertFits(hosted, sizes[0], "pixiv active filter chips beside open inspector")
+
+    let page = hosted.standalone(PixivBrowserPage(), size: NSSize(width: 360, height: 560))
+    try await Task.sleep(for: .milliseconds(250))
+    XCTAssertTrue(
+      identifiers(in: page).contains("pixiv-active-filters"),
+      "active filter chips appear when Filters sidebar is collapsed")
+
+    controller.shell.setFiltersShown(true)
+    page.layoutSubtreeIfNeeded()
+    try await Task.sleep(for: .milliseconds(200))
+    XCTAssertFalse(
+      identifiers(in: page).contains("pixiv-active-filters"),
+      "active filter chips hide when Filters sidebar opens")
+    await hosted.close()
+  }
+
+  func testMultiPageInspectorShowsThumbnailStripAndDownloadAllPagesAction() async throws {
+    let hosted = try host()
+    try await loadAndSelect(hosted)
+    let inspector = hosted.standalone(PixivInspector(), size: NSSize(width: 280, height: 760))
+    try await Task.sleep(for: .milliseconds(300))
+
+    let shown = identifiers(in: inspector)
+    XCTAssertTrue(shown.contains("pixiv-page-strip"), "multi-page works show the thumbnail strip: \(shown.sorted())")
+    XCTAssertTrue(shown.contains("pixiv-page-thumb-0"))
+    XCTAssertTrue(shown.contains("pixiv-page-thumb-1"))
+    XCTAssertTrue(shown.contains("pixiv-download-all-pages"))
+
+    press(try XCTUnwrap(element("pixiv-page-thumb-1", in: inspector)))
+    try await hosted.fixture.waitUntil(timeout: 5) { hosted.controller.pixivSelection?.pageIndex == 1 }
     await hosted.close()
   }
 }

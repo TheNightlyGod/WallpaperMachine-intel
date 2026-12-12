@@ -133,7 +133,7 @@ struct ImportPopover: View {
         if state.isBusy || !state.status.isEmpty {
           VStack(alignment: .leading, spacing: 6) {
             if state.isBusy {
-              ProgressView().progressViewStyle(.linear)
+              ProgressBar(value: nil)
                 .accessibilityLabel(Text("Importing…"))
             }
             if !state.status.isEmpty {
@@ -172,7 +172,8 @@ struct ImportPopover: View {
       .padding(12)
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(
-        theme.surface.sunken.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        theme.surface.sunken.color,
+        in: RoundedRectangle(cornerRadius: PanelCardSurface.cornerRadius, style: .continuous))
     }
   }
 

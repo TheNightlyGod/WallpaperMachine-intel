@@ -105,6 +105,9 @@ struct ScriptProgramCapabilities {
     bool update { false };
     uint8_t cursor_handlers { 0 };
     bool animation_event { false };
+    static ScriptProgramCapabilities FromMask(int bits) {
+        return { (bits & 1) != 0, static_cast<uint8_t>((bits >> 1) & 63), (bits & 128) != 0 };
+    }
 };
 
 class PropertyScriptProgram {
@@ -226,6 +229,7 @@ public:
     /// rate limit and the memory and stack caps apply from the next call on.
     void                        SetLimits(const ScriptLimits& limits);
     ScriptLimits                Limits() const;
+    bool                        IsCalling(const SceneRuntimeContext& scene) const;
 
     static void                 ResetStartupMetrics();          // zeroes the counters
     static ScriptStartupMetrics GetStartupMetrics();            // a copy of them

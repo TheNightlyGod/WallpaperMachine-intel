@@ -6,7 +6,12 @@ import Foundation
 struct LibraryPreviewFetcher: WorkshopThumbnailFetching {
     /// The same ceiling the panel's raw preview route has always applied.
     static let maximumBytes = 32 * 1024 * 1024
-    static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "gif", "webp", "heic", "avif", "bmp", "tiff"]
+    private static let animatedExtensions: Set<String> = ["gif", "webp", "apng"]
+    private static let imageExtensions = animatedExtensions.union(["jpg", "jpeg", "png", "heic", "avif", "bmp", "tiff"])
+
+    static func canAnimate(_ file: URL) -> Bool {
+        animatedExtensions.contains(file.pathExtension.lowercased())
+    }
 
     let root: URL
     let byteLimit: Int

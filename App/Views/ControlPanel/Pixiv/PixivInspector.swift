@@ -40,12 +40,9 @@ private struct PixivInspectorDetail: View {
         }
         if !work.tags.isEmpty { tags }
         links
-        Text(
+        InspectorNote(
           "Saved to your library as a still wallpaper that applies like any other. The artwork belongs to its artist."
         )
-        .font(.caption)
-        .foregroundStyle(theme.surface.muted.color)
-        .textSelection(.enabled)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(16)
@@ -75,22 +72,24 @@ private struct PixivInspectorDetail: View {
   private var heading: some View {
     VStack(alignment: .leading, spacing: 4) {
       Text(verbatim: work.displayTitle)
-        .font(.system(size: 17, weight: .bold))
+        .font(.panel(.title))
         .foregroundStyle(theme.surface.text.color)
         .textSelection(.enabled)
         .accessibilityAddTraits(.isHeader)
       if !work.authorName.isEmpty {
-        if let profile = work.authorProfileURL {
+        if PixivWork.isValidID(work.authorID) {
           Button {
-            ExternalLink.open(profile)
+            controller.pixivBrowser.openAuthor(of: work)
           } label: {
             Text(verbatim: work.authorName)
           }
-          .buttonStyle(.link)
-          .help(L("View on pixiv"))
+          .buttonStyle(.panelLink)
+          .font(.panel(.body))
+          .help(L("More by this author"))
+          .accessibilityIdentifier("pixiv-inspector-author")
         } else {
           Text(verbatim: work.authorName)
-            .font(.system(size: 13))
+            .font(.panel(.body))
             .foregroundStyle(theme.surface.muted.color)
             .textSelection(.enabled)
         }
@@ -98,7 +97,7 @@ private struct PixivInspectorDetail: View {
       let meta = PixivMeta.parts(selection)
       if !meta.isEmpty {
         Text(verbatim: meta.joined(separator: " · "))
-          .font(.system(size: 12))
+          .font(.panel(.callout))
           .foregroundStyle(theme.surface.muted.color)
           .textSelection(.enabled)
       }
@@ -117,8 +116,9 @@ private struct PixivInspectorDetail: View {
       VStack(alignment: .leading, spacing: 8) {
         if isMultiPage {
           PixivPageStepper(selection: selection)
+          PixivPageStrip(selection: selection)
           if selection.pages == .loading {
-            Text("Loading pages…").font(.caption).foregroundStyle(theme.surface.muted.color)
+            Text("Loading pages…").font(.panel(.caption)).foregroundStyle(theme.surface.muted.color)
           }
         }
         if let failure = pagesFailure {
@@ -126,8 +126,8 @@ private struct PixivInspectorDetail: View {
             Button("Try again") {
               controller.launch("pixivRetryPages") { try await controller.pixivRetryPages() }
             }
-            .buttonStyle(.link)
-            .controlSize(.small)
+            .buttonStyle(.panelLink)
+            .font(.panel(.callout))
             .accessibilityIdentifier("pixiv-retry-pages")
           }
         }
@@ -145,40 +145,54 @@ private struct PixivInspectorDetail: View {
 
   @ViewBuilder
   private var actions: some View {
-    switch selection.download {
-    case .saved:
-      applyButton
-    case .pending(let job):
-      HStack(spacing: 8) {
-        pauseButton(job)
-        cancelButton(job)
+    VStack(alignment: .leading, spacing: 8) {
+      switch selection.download {
+      case .saved:
+        applyButton
+      case .pending(let job):
+        HStack(spacing: 8) {
+          pauseButton(job)
+          cancelButton(job)
+        }
+      case .paused(let job):
+        HStack(spacing: 8) {
+          resumeButton(job)
+          cancelButton(job)
+        }
+      case .available(let label):
+        downloadButton(label)
       }
-    case .paused(let job):
-      HStack(spacing: 8) {
-        resumeButton(job)
-        cancelButton(job)
+      if selection.offersDownloadAllPages {
+        downloadAllPagesButton
       }
-    case .available(let label):
-      downloadButton(label)
     }
   }
 
+  private var downloadAllPagesButton: some View {
+    let key = PanelActionCoordinator.key("pixivDownloadAll", id: work.id)
+    let missingCount = selection.missingPages.count
+    return Button {
+      controller.pixivBrowser.downloadAllPages(of: work)
+    } label: {
+      if !selection.hasAnySavedOrPendingPages {
+        Label("Download all pages (\(selection.pageCount))", systemImage: "square.and.arrow.down.on.square")
+      } else if missingCount == 1 {
+        Label("Download 1 missing page", systemImage: "square.and.arrow.down.on.square")
+      } else {
+        Label("Download missing pages (\(missingCount))", systemImage: "square.and.arrow.down.on.square")
+      }
+    }
+    .buttonStyle(.panelSecondary(size: .regular, expands: true))
+    .disabled(controller.isBusy(key))
+    .accessibilityIdentifier("pixiv-download-all-pages")
+  }
+
+  /// The same button the Installed and Steam Workshop inspectors lead with.
   private var applyButton: some View {
     let offer = ApplyOffer(
       wallpaperID: selection.libraryID, target: controller.mediaApplyTarget,
-      isBusy: { controller.isBusy($0) })
-    return Button {
-      controller.launch(offer.key) { try await controller.apply(offer) }
-    } label: {
-      if offer.reapplies {
-        Label("Reapply wallpaper", systemImage: "play.fill")
-      } else {
-        Label("Apply wallpaper", systemImage: "play.fill")
-      }
-    }
-    .buttonStyle(.panelPrimary(size: .regular, expands: true))
-    .disabled(!offer.isEnabled)
-    .accessibilityIdentifier("pixiv-apply")
+      targetName: controller.applyTargetName, isBusy: { controller.isBusy($0) })
+    return InspectorApplyButton(offer: offer, identifier: "pixiv-apply")
   }
 
   private func downloadButton(_ label: PixivSelection.Download.Label) -> some View {
@@ -203,10 +217,9 @@ private struct PixivInspectorDetail: View {
     Button {
       controller.downloads.pause(DownloadRow(job))
     } label: {
-      Label("Pause download", systemImage: "pause.fill").frame(maxWidth: .infinity)
+      Label("Pause download", systemImage: DownloadRowAction.pause.systemImage)
     }
-    .buttonStyle(.bordered)
-    .controlSize(.large)
+    .buttonStyle(.panelSecondary(size: .regular, expands: true))
     .accessibilityIdentifier("pixiv-pause")
   }
 
@@ -214,7 +227,7 @@ private struct PixivInspectorDetail: View {
     Button {
       controller.downloads.resume(DownloadRow(job))
     } label: {
-      Label("Resume download", systemImage: "play.fill")
+      Label("Resume download", systemImage: DownloadRowAction.resume.systemImage)
     }
     .buttonStyle(.panelPrimary(size: .regular, expands: true))
     .accessibilityIdentifier("pixiv-resume")
@@ -224,10 +237,9 @@ private struct PixivInspectorDetail: View {
     Button {
       controller.downloads.cancel(DownloadRow(job))
     } label: {
-      Image(systemName: "xmark").font(.system(size: 12, weight: .semibold))
+      Image(systemName: DownloadRowAction.cancel.systemImage)
     }
-    .buttonStyle(.bordered)
-    .controlSize(.large)
+    .buttonStyle(.panelSecondary(size: .regular))
     .help(L("Cancel"))
     .accessibilityLabel(L("Cancel"))
     .accessibilityIdentifier("pixiv-cancel")
@@ -239,17 +251,11 @@ private struct PixivInspectorDetail: View {
   private var progress: some View {
     if case .pending(let job) = selection.download {
       VStack(alignment: .leading, spacing: 6) {
-        if let fraction = job.progress {
-          ProgressView(value: fraction)
-        } else {
-          ProgressView()
-        }
+        ProgressBar(value: job.progress)
         Text(verbatim: job.inspectorStatus())
-          .font(.caption)
+          .font(.panel(.footnote).monospacedDigit())
           .foregroundStyle(theme.surface.muted.color)
-          .monospacedDigit()
       }
-      .progressViewStyle(.linear)
       .accessibilityElement(children: .combine)
       .accessibilityLabel(Text("\(job.work.displayTitle) download progress"))
       .accessibilityValue(Text(verbatim: job.inspectorStatus()))
@@ -257,9 +263,17 @@ private struct PixivInspectorDetail: View {
   }
 
   private var tags: some View {
-    TagFlow(spacing: 6) {
+    let model = controller.pixivBrowser
+    return TagFlow(spacing: 6) {
       ForEach(Array(work.tags.enumerated()), id: \.offset) { _, tag in
-        TagChip(text: tag).frame(maxWidth: 220)
+        TagChip(
+          text: tag,
+          selection: model.isSearchingTag(tag) ? .required : .plain,
+          supportsExclude: false,
+          helpText: L("Click to search pixiv for this tag."),
+          onSelect: { _ in model.searchTag(tag) }
+        )
+        .frame(maxWidth: 220)
       }
     }
   }
@@ -275,10 +289,10 @@ private struct PixivInspectorDetail: View {
             try await controller.showInstalled(id)
           }
         } label: {
-          Label("Show in library", systemImage: "photo.on.rectangle")
+          Label("Show in library", systemImage: "photo")
         }
-        .buttonStyle(.link)
-        .labelStyle(PixivLinkLabelStyle())
+        .buttonStyle(.panelLink)
+        .labelStyle(.panelLinkRow)
         .accessibilityIdentifier("pixiv-show-in-library")
       }
       if let url = ExternalLink.pixivArtwork(id: work.id) {
@@ -287,22 +301,23 @@ private struct PixivInspectorDetail: View {
         } label: {
           Label("View on pixiv", systemImage: "arrow.up.right.square")
         }
-        .buttonStyle(.link)
-        .labelStyle(PixivLinkLabelStyle())
+        .buttonStyle(.panelLink)
+        .labelStyle(.panelLinkRow)
         .accessibilityIdentifier("pixiv-view-on-pixiv")
       }
+      if let profile = work.authorProfileURL {
+        Button {
+          ExternalLink.open(profile)
+        } label: {
+          Label("View artist on pixiv", systemImage: "person.crop.circle")
+        }
+        .buttonStyle(.panelLink)
+        .labelStyle(.panelLinkRow)
+        .accessibilityIdentifier("pixiv-view-artist-on-pixiv")
+      }
     }
-  }
-}
-
-/// A glyph and a title for a link-style button, with the glyphs in a column of one width so the
-/// titles of stacked links line up.
-private struct PixivLinkLabelStyle: LabelStyle {
-  func makeBody(configuration: Configuration) -> some View {
-    HStack(spacing: 6) {
-      configuration.icon.frame(width: 16)
-      configuration.title
-    }
+    // The Steam Workshop inspector's links set the same type.
+    .font(.panel(.callout))
   }
 }
 
@@ -336,7 +351,7 @@ private struct PixivNotice<Trailing: View>: View {
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 6) {
         Text(verbatim: message)
-          .font(.system(size: 12))
+          .font(.panel(.callout))
           .foregroundStyle(theme.surface.text.color)
           .textSelection(.enabled)
         trailing
@@ -355,7 +370,7 @@ extension PixivNotice where Trailing == EmptyView {
   }
 }
 
-/// Previous page, "Page 2 of 3" with a check when that page is saved, and next page.
+/// Previous page, "Page 2 of 3" with the library mark when that page is saved, and next page.
 private struct PixivPageStepper: View {
   let selection: PixivSelection
 
@@ -370,13 +385,14 @@ private struct PixivPageStepper: View {
       Spacer(minLength: 4)
       HStack(spacing: 5) {
         Text("Page \(index + 1) of \(count)")
-          .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+          .font(.panel(.label).monospacedDigit())
           .foregroundStyle(theme.surface.text.color)
         if selection.isSaved {
-          Image(systemName: "checkmark.circle.fill")
+          // The grid's mark for a page in the library, not a tick or the green of approval.
+          Image(systemName: TileMark.inLibrary.systemImage)
             .font(.system(size: 12))
-            .foregroundStyle(theme.surface.approved.color)
-            .help(L("In your library"))
+            .foregroundStyle(theme.surface.muted.color)
+            .help(TileMark.inLibrary.label)
         }
       }
       .accessibilityElement(children: .ignore)
@@ -387,13 +403,7 @@ private struct PixivPageStepper: View {
     }
     .padding(.horizontal, 4)
     .frame(height: 32)
-    .background(
-      theme.surface.card.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-    )
-    .overlay {
-      RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .strokeBorder(theme.surface.divider.color, lineWidth: 0.5)
-    }
+    .panelCardSurface()
     .accessibilityElement(children: .contain)
     .accessibilityLabel(L("Pages of this work"))
   }
@@ -422,5 +432,90 @@ private struct PixivPageStepper: View {
     .help(title)
     .accessibilityLabel(title)
     .accessibilityIdentifier(delta < 0 ? "pixiv-previous-work-page" : "pixiv-next-work-page")
+  }
+}
+
+/// Compact horizontal thumbnail strip for multi-page illustrations: clicking a thumbnail jumps
+/// directly to that page, and stepping through pages scrolls the selected thumbnail into view.
+private struct PixivPageStrip: View {
+  let selection: PixivSelection
+
+  @Environment(PanelController.self) private var controller
+  @Environment(\.panelTheme) private var theme
+
+  var body: some View {
+    ScrollViewReader { proxy in
+      ScrollView(.horizontal, showsIndicators: false) {
+        LazyHStack(spacing: 6) {
+          ForEach(0..<selection.pageCount, id: \.self) { index in
+            pageButton(index)
+              .id(index)
+          }
+        }
+        .padding(.vertical, 2)
+      }
+      .frame(height: 52)
+      .onChange(of: selection.pageIndex) { _, next in
+        proxy.scrollTo(next, anchor: .center)
+      }
+      .onChange(of: selection.work.id) { _, _ in
+        proxy.scrollTo(selection.pageIndex, anchor: .center)
+      }
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(L("Page thumbnails"))
+    .accessibilityIdentifier("pixiv-page-strip")
+  }
+
+  private func pageButton(_ index: Int) -> some View {
+    let isSelected = index == selection.pageIndex
+    let isSaved = selection.savedPages.contains(index)
+    let workID = selection.work.id
+    return Button {
+      controller.launch("pixivSelectPage", policy: .latestWins) {
+        try await controller.pixivSelectPage(workID: workID, page: index)
+      }
+    } label: {
+      ZStack {
+        theme.surface.mediaWell.color
+        PanelImage(source: selection.pagePreview(at: index), pointSize: 48)
+      }
+      .frame(width: 46, height: 46)
+      .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+      .overlay(alignment: .topLeading) {
+        if isSaved {
+          Image(systemName: TileMark.inLibrary.systemImage)
+            .font(.panel(.mark))
+            .foregroundStyle(theme.surface.markGlyph.color)
+            .padding(3)
+            .background(theme.surface.controlFill.color, in: Circle())
+            .padding(3)
+        }
+      }
+      .overlay(alignment: .bottomTrailing) {
+        Text(verbatim: "\(index + 1)")
+          .font(.panel(.mark).monospacedDigit())
+          .foregroundStyle(theme.surface.markGlyph.color)
+          .padding(.horizontal, 4)
+          .padding(.vertical, 1)
+          .background(theme.surface.scrimStrong.color, in: Capsule())
+          .padding(3)
+      }
+      .overlay {
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+          .strokeBorder(
+            isSelected ? theme.accent.focus.color : theme.surface.divider.color,
+            lineWidth: isSelected ? 2 : 0.5)
+      }
+      .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(
+      Text(
+        verbatim: isSaved
+          ? "\(L("Page \(index + 1) of \(selection.pageCount)")), \(L("In your library"))"
+          : L("Page \(index + 1) of \(selection.pageCount)")))
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
+    .accessibilityIdentifier("pixiv-page-thumb-\(index)")
   }
 }

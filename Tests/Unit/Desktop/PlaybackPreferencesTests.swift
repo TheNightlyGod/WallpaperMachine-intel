@@ -27,7 +27,10 @@ final class PlaybackPreferencesTests: XCTestCase {
         XCTAssertEqual(preferences.lowBatteryThreshold, 20)
         XCTAssertFalse(preferences.refreshesDesktopPicturePeriodically, "The Mission Control picture refreshes on a timer only when chosen")
         XCTAssertFalse(preferences.playsOnlyOnActiveDisplay, "Every display plays unless the user asks otherwise")
+        XCTAssertFalse(preferences.hidesWindowsForScreenTime, "Desktop windows stay visible while paused unless the user opts in")
         XCTAssertFalse(preferences.wallpapersMuted, "Wallpapers keep their own sound until the user mutes them all")
+        XCTAssertEqual(preferences.switchTransitionStyle, .fade)
+        XCTAssertEqual(preferences.switchTransitionDuration, 0.2, accuracy: 1e-9)
         XCTAssertTrue(preferences.appRules.isEmpty)
     }
 
@@ -43,6 +46,7 @@ final class PlaybackPreferencesTests: XCTestCase {
         preferences.lowBatteryThreshold = 30
         preferences.refreshesDesktopPicturePeriodically = true
         preferences.playsOnlyOnActiveDisplay = true
+        preferences.hidesWindowsForScreenTime = true
         let added = preferences.addRule(bundleIdentifier: "com.example.Player", name: "Player")
         try? preferences.updateRule(id: added.id, condition: .frontmost)
         try? preferences.updateRule(id: added.id, action: .stop)
@@ -58,11 +62,23 @@ final class PlaybackPreferencesTests: XCTestCase {
         XCTAssertEqual(reloaded.lowBatteryThreshold, 30)
         XCTAssertTrue(reloaded.refreshesDesktopPicturePeriodically)
         XCTAssertTrue(reloaded.playsOnlyOnActiveDisplay)
+        XCTAssertTrue(reloaded.hidesWindowsForScreenTime)
         XCTAssertEqual(reloaded.appRules.count, 1)
         XCTAssertEqual(reloaded.appRules[0].bundleIdentifier, "com.example.Player")
         XCTAssertEqual(reloaded.appRules[0].condition, .frontmost)
         XCTAssertEqual(reloaded.appRules[0].action, .stop)
         XCTAssertEqual(reloaded.appRules[0].id, added.id)
+    }
+
+    /// Every choice of "When windows cover the desktop" is kept for a later launch, and only Keep
+    /// running leaves the working areas unmeasured.
+    func testEveryCoveredDesktopChoicePersistsAndOnlyKeepRunningIgnoresCoverage() {
+        for action in DesktopCoveredAction.allCases {
+            PlaybackPreferences(defaults: defaults).desktopCoveredAction = action
+            XCTAssertEqual(PlaybackPreferences(defaults: defaults).desktopCoveredAction, action)
+            XCTAssertEqual(action.watchesCoverage, action != .keepRunning, "\(action)")
+        }
+        XCTAssertEqual(DesktopCoveredAction.allCases.filter(\.actsOnSound), [.mute, .reduceVolume])
     }
 
     func testCorruptStoredValuesFallBackToDefaults() {
@@ -356,6 +372,99 @@ final class PlaybackPreferencesTests: XCTestCase {
         XCTAssertEqual(posts.value, 5, "Removing an unknown rule changes nothing")
         preferences.playsOnlyOnActiveDisplay = true
         XCTAssertEqual(posts.value, 6, "The policy re-evaluates from this notification")
+    }
+
+    func testSwitchTransitionStyleAndDurationPersistValidateDecodeForwardCompatAndReset() throws {
+        let preferences = PlaybackPreferences(defaults: defaults)
+        for style in SwitchTransitionStyle.allCases {
+            preferences.switchTransitionStyle = style
+            XCTAssertEqual(PlaybackPreferences(defaults: defaults).switchTransitionStyle, style)
+        }
+        for duration in [0.15, 0.2, 0.75, 2.0] {
+            preferences.switchTransitionDuration = duration
+            XCTAssertEqual(PlaybackPreferences(defaults: defaults).switchTransitionDuration, duration, accuracy: 1e-9)
+        }
+
+        // Out-of-range and non-finite writes are ignored.
+        preferences.switchTransitionDuration = 0.5
+        for bad in [0.0, 0.14, 2.01, -0.5, Double.nan, Double.infinity] {
+            preferences.switchTransitionDuration = bad
+        }
+        XCTAssertEqual(PlaybackPreferences(defaults: defaults).switchTransitionDuration, 0.5, accuracy: 1e-9)
+
+        // Corrupt or unknown stored values fall back to defaults.
+        defaults.set("futureRipple", forKey: PlaybackPreferences.switchTransitionStyleKey)
+        XCTAssertEqual(PlaybackPreferences(defaults: defaults).switchTransitionStyle, .fade)
+        for stored: Any in [0.0, 0.14, 2.5, -1, "0.5", true, false] {
+            defaults.set(stored, forKey: PlaybackPreferences.switchTransitionDurationKey)
+            XCTAssertEqual(PlaybackPreferences(defaults: defaults).switchTransitionDuration, 0.2, accuracy: 1e-9, "\(stored)")
+        }
+
+        // Forward-compatible Codable decoding of unknown style falls back to `.fade`.
+        let decoded = try JSONDecoder().decode(SwitchTransitionStyle.self, from: Data(#""futureRipple""#.utf8))
+        XCTAssertEqual(decoded, .fade)
+
+        preferences.switchTransitionStyle = .wipe
+        preferences.switchTransitionDuration = 1.25
+        preferences.hidesWindowsForScreenTime = true
+        preferences.resetToDefaults()
+        XCTAssertEqual(preferences.switchTransitionStyle, .fade)
+        XCTAssertEqual(preferences.switchTransitionDuration, 0.2, accuracy: 1e-9)
+        XCTAssertFalse(preferences.hidesWindowsForScreenTime)
+        XCTAssertFalse(PlaybackPreferences(defaults: defaults).hidesWindowsForScreenTime)
+    }
+
+    func testSwitchWallpaperAppRulePersistsDecodesLegacyAndRejectsInvalidPayloads() throws {
+        let legacyJSON = Data(#"""
+            [{
+              "id": "11111111-1111-1111-1111-111111111111",
+              "bundleIdentifier": "com.example.Old",
+              "name": "Old",
+              "condition": "running",
+              "action": "pause"
+            }]
+            """#.utf8)
+        let decodedLegacy = try JSONDecoder().decode([AppRule].self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.count, 1)
+        XCTAssertNil(decodedLegacy[0].wallpaperTarget)
+        XCTAssertNil(decodedLegacy[0].displayID)
+
+        let preferences = PlaybackPreferences(defaults: defaults)
+        let added = preferences.addRule(bundleIdentifier: "com.apple.dt.Xcode", name: "Xcode")
+        let target = WallpaperAutomationTarget(kind: .wallpaper, id: "coding-dark")
+        try preferences.updateRule(id: added.id, condition: .frontmost)
+        try preferences.updateRule(id: added.id, action: .switchWallpaper)
+        try preferences.updateRule(id: added.id, wallpaperTarget: target)
+        try preferences.updateRule(id: added.id, displayID: "primary")
+
+        let reloaded = PlaybackPreferences(defaults: defaults)
+        XCTAssertEqual(reloaded.appRules.count, 1)
+        XCTAssertEqual(reloaded.appRules[0].action, .switchWallpaper)
+        XCTAssertEqual(reloaded.appRules[0].wallpaperTarget, target)
+        XCTAssertEqual(reloaded.appRules[0].displayID, "primary")
+
+        try reloaded.updateRule(id: added.id, displayID: nil)
+        XCTAssertNil(PlaybackPreferences(defaults: defaults).appRules[0].displayID)
+
+        XCTAssertThrowsError(try reloaded.updateRule(id: UUID(), wallpaperTarget: target)) { error in
+            XCTAssertTrue(error is PlaybackPreferences.UnknownRule)
+        }
+        XCTAssertThrowsError(try reloaded.updateRule(id: UUID(), displayID: "primary")) { error in
+            XCTAssertTrue(error is PlaybackPreferences.UnknownRule)
+        }
+
+        // Invalid wallpaperTarget or displayID fails Codable decoding so backup validation rejects it.
+        let badTarget = Data(#"""
+            {"id":"11111111-1111-1111-1111-111111111111","bundleIdentifier":"com.example.App","name":"App",
+             "condition":"running","action":"switchWallpaper","wallpaperTarget":{"kind":"wallpaper","id":""}}
+            """#.utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(AppRule.self, from: badTarget))
+
+        let badDisplay = Data(#"""
+            {"id":"11111111-1111-1111-1111-111111111111","bundleIdentifier":"com.example.App","name":"App",
+             "condition":"running","action":"switchWallpaper","displayID":""}
+            """#.utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(AppRule.self, from: badDisplay))
     }
 }
 

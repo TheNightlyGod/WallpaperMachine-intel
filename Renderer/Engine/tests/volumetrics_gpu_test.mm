@@ -1,3 +1,4 @@
+#include "mdl_fixtures.hpp"
 #include "support/gpu_scene.hpp"
 #include "Runtime/SceneRuntimeContext.hpp"
 #include "Scene/Scene.h"
@@ -364,7 +365,10 @@ TEST(VolumetricsGpu, FourKResourceFootprint) {
 }
 TEST(VolumetricsGpu, FourKDepthResourceFootprintUsesTheExistingResolveEncoder) {
     WE_SKIP_WITHOUT_METAL();
-    for (int samples : {0,4}) for (int quality : {0,2}) {
+    for (const auto [samples, authored_model] : {std::pair{0,false}, std::pair{4,false}, std::pair{4,true}})
+    for (int quality : {0,2}) {
+        SCOPED_TRACE(::testing::Message() << "requested=" << samples << " authored_model=" << authored_model
+                                         << " quality=" << quality);
         ScenePackage p;VolumeAssets(p);
         p.AddShader("black_model", "attribute vec3 a_Position;\nuniform mat4 g_ModelViewProjectionMatrix;\n"
             "void main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}",
@@ -384,16 +388,24 @@ export function init(value){
 )JS","0 0 0");
         SceneGeneral general;general.canvas_width=3840;general.canvas_height=2160;
         general.extra={{"lightconfig",{{"point",1}}}};
-        p.SetProject();p.SetScene(SceneJson(general,{host,{{"id",2},{"name","bulb"},
+        auto document=SceneJson(general,{host,{{"id",2},{"name","bulb"},
             {"light","lpoint"},{"origin","1920 1080 0"},{"radius",700},{"color","1 0 0"},
-            {"intensity",4},{"density",2},{"castvolumetrics",true},{"visible",true}}}));
+            {"intensity",4},{"density",2},{"castvolumetrics",true},{"visible",true}}});
+        if (authored_model) {
+            const auto model=mdltest::mdlFile(23, {{.material="materials/black_model.json"}});
+            p.Put("models/hidden.mdl", {reinterpret_cast<const char*>(model.data().data()), model.size()});
+            document["objects"].push_back({{"id",3},{"model","models/hidden.mdl"},{"visible",false}});
+        }
+        p.SetProject();p.SetScene(document);
         GpuSceneOptions options;options.width=3840;options.height=2160;
         options.scene_optimization=false;options.quality.volumetrics=quality;options.quality.msaa=samples;
         GpuScene scene(p,options);ASSERT_TRUE(scene.ok())<<scene.error();ASSERT_TRUE(scene.Step(2))<<scene.error();
         const auto* frame=scene.scene().FindRenderTarget("_rt_default");ASSERT_NE(frame,nullptr);
-        EXPECT_TRUE(frame->withDepth);EXPECT_EQ(frame->sample_count,samples?samples:1);
+        ASSERT_NE(scene.runtime(),nullptr);
+        ASSERT_TRUE(scene.runtime()->HasNodeNamed(scene.runtime()->ResolveLayerName("depth-writer")));
+        EXPECT_TRUE(frame->withDepth);EXPECT_EQ(frame->sample_count,authored_model?samples:1);
         EXPECT_EQ(scene.LastFramePasses().blit_passes,0u);
-        std::cout<<"volume_4k_depth msaa="<<samples<<" quality="<<quality
+        std::cout<<"volume_4k_depth requested_msaa="<<samples<<" samples="<<frame->sample_count<<" quality="<<quality
                  <<" target_bytes="<<scene.renderer().RenderTargetBytesForTests()
                  <<" geometry_bytes="<<scene.renderer().GeometryBufferBytesForTests()
                  <<" encoders="<<scene.LastFramePasses().render_passes<<"\n";

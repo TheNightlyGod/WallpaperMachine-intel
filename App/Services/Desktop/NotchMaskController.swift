@@ -47,6 +47,7 @@ final class NotchMaskController {
     private let screens: @MainActor () -> [Screen]
     private let makeMask: @MainActor (NSRect) -> NSWindow
     private var masks: [UInt32: NSWindow] = [:]
+    private var presentationHidden = false
     private var preferenceObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
 
@@ -116,7 +117,25 @@ final class NotchMaskController {
         place()
     }
 
+    /// Withdraws all notch mask windows while desktop windows are hidden
+    /// (displays asleep, screen locked, or Screen Time window hiding) and
+    /// restores them once presentation returns.
+    func setPresentationHidden(_ hidden: Bool) {
+        guard hidden != presentationHidden else { return }
+        presentationHidden = hidden
+        guard preferenceObserver != nil else { return }
+        if hidden {
+            removeAll()
+        } else if Self.isEnabled(defaults: defaults) {
+            place()
+        }
+    }
+
     private func place() {
+        guard !presentationHidden else {
+            removeAll()
+            return
+        }
         let frames = Self.maskFrames(for: screens())
         for (displayID, frame) in frames {
             if let mask = masks[displayID] {

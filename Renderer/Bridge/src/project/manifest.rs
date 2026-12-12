@@ -2,7 +2,7 @@ use super::{
     ComboOption, Condition, DirectoryMode, FileFilter, FileMedia, ProjectLocalization,
     PropertyKind, PropertyMetadata, PropertyValue,
 };
-use crate::{BridgeError, BridgeErrorKind};
+use crate::{BridgeError, BridgeErrorKind, config::EngineOptionsCfg, engine::lut_catalog::LutCatalog};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
@@ -20,7 +20,13 @@ pub struct ProjectModel {
     pub preview_file: Option<PathBuf>,
     pub entry_file: Option<String>,
     pub properties: Vec<ProjectProperty>,
+    /// `general.supportsaudioprocessing`: the project opts in to Wallpaper
+    /// Engine's per-wallpaper audio-processing toggle.
+    pub supports_audio_processing: bool,
     pub localization: Arc<ProjectLocalization>,
+    pub(crate) engine_option_defaults: Option<Arc<EngineOptionsCfg>>,
+    /// The parsed filter name while it is absent from the resolved defaults.
+    pub(crate) unresolved_image_filter: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,11 +35,49 @@ pub struct ProjectProperty {
     pub kind: PropertyKind,
     pub default_value: PropertyValue,
     pub default_is_host_supplied: bool,
+    pub is_user_shortcut: bool,
     pub label_html: String,
     pub order: f64,
     pub index: i64,
     pub condition: Option<String>,
     pub metadata: PropertyMetadata,
+}
+
+/// Whether `value` is an author-authored executable shortcut target (`app:` or `shortcut:`)
+/// that must never be accepted as a project default.
+fn is_executable_shortcut_scheme(value: &str) -> bool {
+    let trimmed = value.trim_start();
+    trimmed
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("app:"))
+        || trimmed
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("shortcut:"))
+}
+
+/// Validates a custom user-saved `usershortcut` action target (`app:<bundleID>` or
+/// `shortcut:<name>`) submitted through the explicit property editor.
+pub(crate) fn is_valid_custom_user_shortcut_value(value: &str) -> bool {
+    if let Some(bundle_id) = value.strip_prefix("app:") {
+        return !bundle_id.is_empty()
+            && bundle_id.len() <= 256
+            && !bundle_id.starts_with('.')
+            && !bundle_id.ends_with('.')
+            && !bundle_id.starts_with('-')
+            && !bundle_id.ends_with('-')
+            && !bundle_id.contains("..")
+            && bundle_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    }
+    if let Some(name) = value.strip_prefix("shortcut:") {
+        return !name.is_empty()
+            && name.chars().count() <= 256
+            && name.trim() == name
+            && !name.starts_with('-')
+            && name.chars().all(|c| !c.is_control());
+    }
+    false
 }
 
 fn project_error(message: String) -> BridgeError {
@@ -74,6 +118,8 @@ impl ProjectModel {
                 .total_cmp(&right.order)
                 .then_with(|| left.index.cmp(&right.index))
         });
+        let (engine_option_defaults, unresolved_image_filter) =
+            Self::parse_preset_options(project_type, root);
         Ok(Self {
             workshop_id: workshop_id.to_owned(),
             title: root
@@ -97,12 +143,51 @@ impl ProjectModel {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
             properties,
+            supports_audio_processing: general
+                .and_then(|general| general.get("supportsaudioprocessing"))
+                .and_then(Value::as_bool)
+                == Some(true),
+            engine_option_defaults,
+            unresolved_image_filter,
             localization: Arc::new(
                 general
                     .map(ProjectLocalization::from_general)
                     .unwrap_or_default(),
             ),
         })
+    }
+
+    fn parse_preset_options(
+        project_type: WallpaperProjectType,
+        root: &Map<String, Value>,
+    ) -> (Option<Arc<EngineOptionsCfg>>, String) {
+        let supports_color_options = matches!(
+            project_type,
+            WallpaperProjectType::Scene | WallpaperProjectType::Video
+        );
+        let mut defaults = supports_color_options
+            .then(|| root.get("preset").and_then(EngineOptionsCfg::from_preset))
+            .flatten();
+        let unresolved_image_filter = defaults
+            .as_mut()
+            .map(|options| std::mem::take(&mut options.image_filter))
+            .unwrap_or_default();
+        (defaults.map(Arc::new), unresolved_image_filter)
+    }
+
+    /// Keeps an unavailable authored filter out of the resolved defaults so
+    /// the renderer can still apply the other color options. Retain its name
+    /// in case shared assets arrive after the manifest was read.
+    pub(crate) fn resolve_authored_image_filter(&mut self, catalog: &LutCatalog) {
+        let Some(options) = self.engine_option_defaults.as_mut() else { return };
+        let needs_update = if options.image_filter.is_empty() {
+            !self.unresolved_image_filter.is_empty() && catalog.contains(&self.unresolved_image_filter)
+        } else {
+            !catalog.contains(&options.image_filter)
+        };
+        if needs_update {
+            std::mem::swap(&mut Arc::make_mut(options).image_filter, &mut self.unresolved_image_filter);
+        }
     }
 
     pub fn load<P: AsRef<Path>>(workshop_id: &str, project_json: P) -> Result<Self, BridgeError> {
@@ -242,23 +327,7 @@ fn parse_property(id: &str, entry: &Map<String, Value>) -> ProjectProperty {
         .and_then(Value::as_str)
         .unwrap_or_default();
     let (kind, metadata) = match raw_type.to_ascii_lowercase().as_str() {
-        "slider" => (
-            PropertyKind::Slider,
-            PropertyMetadata::Slider {
-                min: number(entry, "min", 0.0),
-                max: number(entry, "max", 1.0),
-                step: number(entry, "step", 0.01),
-                precision: entry
-                    .get("precision")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok())
-                    .unwrap_or(2),
-                fraction: entry
-                    .get("fraction")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            },
-        ),
+        "slider" => (PropertyKind::Slider, slider_metadata(entry)),
         "combo" => {
             let options = entry
                 .get("options")
@@ -334,8 +403,9 @@ fn parse_property(id: &str, entry: &Map<String, Value>) -> ProjectProperty {
             PropertyMetadata::Unknown,
         ),
     };
+    let is_user_shortcut = raw_type.eq_ignore_ascii_case("usershortcut");
     let mut host_supplied = false;
-    let default = if raw_type.eq_ignore_ascii_case("usershortcut") {
+    let default = if is_user_shortcut {
         let authored = entry
             .get("value")
             .map(PropertyValue::json_scalar_to_string)
@@ -355,6 +425,12 @@ fn parse_property(id: &str, entry: &Map<String, Value>) -> ProjectProperty {
             .unwrap_or_default();
             host_supplied = !suggestion.is_empty();
             PropertyValue::String(suggestion.to_owned())
+        } else if is_executable_shortcut_scheme(&authored) {
+            // Hard security redline: an author-supplied `app:` or `shortcut:` default in
+            // `project.json` must never execute. Strip it to empty and mark it host-supplied so
+            // `scene_property_override_json` actively overwrites the authored value in the engine.
+            host_supplied = true;
+            PropertyValue::String(String::new())
         } else {
             PropertyValue::String(authored)
         }
@@ -384,6 +460,7 @@ fn parse_property(id: &str, entry: &Map<String, Value>) -> ProjectProperty {
         metadata,
         default_value: default,
         default_is_host_supplied: host_supplied,
+        is_user_shortcut,
         label_html: entry
             .get("text")
             .and_then(Value::as_str)
@@ -400,6 +477,26 @@ fn parse_property(id: &str, entry: &Map<String, Value>) -> ProjectProperty {
 
 fn number(entry: &Map<String, Value>, key: &str, fallback: f64) -> f64 {
     entry.get(key).and_then(Value::as_f64).unwrap_or(fallback)
+}
+
+fn slider_metadata(entry: &Map<String, Value>) -> PropertyMetadata {
+    let fraction = entry.get("fraction").and_then(Value::as_bool);
+    let (default_step, default_precision) = if fraction == Some(false) {
+        (1.0, 0)
+    } else {
+        (0.01, 2)
+    };
+    PropertyMetadata::Slider {
+        min: number(entry, "min", 0.0),
+        max: number(entry, "max", 1.0),
+        step: number(entry, "step", default_step),
+        precision: entry
+            .get("precision")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(default_precision),
+        fraction: fraction.unwrap_or(false),
+    }
 }
 
 fn file_filter(entry: &Map<String, Value>) -> FileFilter {

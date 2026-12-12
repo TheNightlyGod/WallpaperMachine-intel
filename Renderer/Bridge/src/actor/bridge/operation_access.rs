@@ -72,12 +72,8 @@ impl<E: EngineFacade> BridgeActor<E> {
         self.state.presentation_unloaded
     }
 
-    pub(super) fn operation_audio_suppressed(&self) -> bool {
-        self.state.audio_suppressed
-    }
-
-    pub(super) fn operation_audio_gain(&self) -> crate::engine::AudioGain {
-        self.state.audio_gain
+    pub(super) fn operation_overlay(&self) -> crate::engine::LiveOverlay {
+        self.state.live_overlay()
     }
 
     pub(super) fn operation_owner(&self) -> &operations::OperationState {

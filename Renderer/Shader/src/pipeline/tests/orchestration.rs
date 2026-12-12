@@ -140,6 +140,61 @@ fn a_texture_switch_inside_the_branch_it_controls_follows_the_texture() {
 }
 
 #[test]
+fn an_absent_samplers_switch_is_undefined_in_the_shader() {
+    let f = r#"uniform sampler2D g_Texture1; // {"combo":"DETAIL"}
+#ifndef DETAIL
+varying vec2 v_TexCoord;
+#endif
+void main() {
+#if DETAIL
+    gl_FragColor = texSample2D(g_Texture1, vec2(0.5, 0.5));
+#else
+    gl_FragColor = vec4(v_TexCoord, 0.0, 1.0);
+#endif
+}
+"#;
+    let base = Req::new(PASS_VERTEX, f);
+    let mut missing = texture(1);
+    missing.present = false;
+    for p in [base.ok(), base.clone().texture(missing).ok()] {
+        assert!(p.reflection.active_texture_slots.is_empty());
+        assert!(p.metadata.combos.iter().any(|c| c.name == "DETAIL" && c.value == "0"));
+    }
+    let on = base.texture(texture(1)).ok();
+    assert!(on.reflection.active_texture_slots.contains(&1));
+}
+
+#[test]
+fn an_explicit_zero_switch_is_defined_even_without_its_sampler() {
+    let f = r#"uniform sampler2D g_Texture1; // {"combo":"DETAIL"}
+#ifdef DETAIL
+#if !DETAIL
+varying vec2 v_TexCoord;
+#endif
+#endif
+void main() { gl_FragColor = vec4(v_TexCoord, 0.0, 1.0); }
+"#;
+    let off = Req::new(PASS_VERTEX, f).combo("DETAIL", "0").ok();
+    assert!(off.reflection.active_texture_slots.is_empty());
+}
+
+#[test]
+fn an_absent_samplers_switch_is_undefined_in_a_newly_enabled_include() {
+    let includes = MemorySource::new().with("detail.h", r#"uniform sampler2D g_Texture2; // {"combo":"OVERLAY"}
+#ifndef OVERLAY
+varying vec2 v_TexCoord;
+#endif"#);
+    let f = r#"uniform sampler2D g_Texture1; // {"combo":"DETAIL"}
+#if DETAIL
+#include "detail.h"
+#endif
+void main() { gl_FragColor = vec4(v_TexCoord, 0.0, 1.0); }
+"#;
+    let p = Req::new(PASS_VERTEX, f).texture(texture(1)).compile_with(&includes).unwrap();
+    assert!(p.reflection.active_texture_slots.is_empty());
+}
+
+#[test]
 fn a_texture_switch_found_in_an_include_works_and_a_missing_include_in_a_dead_branch_is_no_error() {
     let includes = MemorySource::new().with("noise.h", "uniform sampler2D g_Texture4; // {\"combo\":\"DITHER\"}\n");
     let f = "varying vec2 v_TexCoord;\n#include \"noise.h\"\n#if MISSING_FEATURE\n#include \"does_not_exist.h\"\n#endif\nvoid main() { gl_FragColor = vec4(v_TexCoord, 0.0, 1.0); }\n";

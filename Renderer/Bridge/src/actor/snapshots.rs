@@ -118,6 +118,10 @@ impl BridgeActorState {
         let overrides = model
             .map(|model| model.override_values(&config.property_overrides))
             .unwrap_or_default();
+        // The saved values, decoded the same way, say which rows wait for Apply.
+        let committed_overrides = model
+            .map(|model| model.override_values(&draft.committed().property_overrides))
+            .unwrap_or_default();
         let active_enabled_displays = self.enabled_selectors(&wallpaper_id);
         let mut snapshot = super::snapshot_projection::project_options(
             entry,
@@ -125,6 +129,7 @@ impl BridgeActorState {
             &active_enabled_displays,
             model,
             &overrides,
+            &committed_overrides,
             &self.app_config,
             displays,
             |property, value| {
@@ -238,10 +243,9 @@ impl BridgeActorState {
             },
         );
         snapshot.engine_options = super::engine_options::project(
-            entry.kind,
-            &config.engine_options,
-            self.scene_traits.get(&wallpaper_id),
-            self.image_filters(),
+            entry.kind, config, draft.committed(),
+            model.and_then(|model| model.engine_option_defaults.as_deref()),
+            self.scene_traits.get(&wallpaper_id), self.image_filters(),
         );
         Ok(snapshot)
     }
@@ -492,6 +496,8 @@ impl BridgeActorState {
                 }
             })
             .collect();
+        let audio_tuning = candidate.effective_audio_response_tuning();
+        let audio_target_app = candidate.effective_audio_response_target_app();
         BridgeSettingsSnapshot {
             displays: rows,
             launch_at_login_available: !matches!(launch_at_login, LaunchAtLoginStatus::Unavailable),
@@ -562,6 +568,10 @@ impl BridgeActorState {
                     .count(),
             )
             .unwrap_or(u32::MAX),
+            audio_response_sensitivity: audio_tuning.sensitivity,
+            audio_response_noise_floor_db: audio_tuning.noise_floor_db,
+            audio_response_smoothing: audio_tuning.smoothing,
+            audio_response_target_app: audio_target_app,
         }
     }
 }

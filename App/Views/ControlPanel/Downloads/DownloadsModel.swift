@@ -63,16 +63,25 @@ final class DownloadsModel {
       // The finished downloads fold away on every opening and closing, as they always did.
       showsCompleted = false
       controller.shell.popover(.downloads).wrappedValue = newValue
+      if newValue { refreshAvailableDiskSpace() }
     }
   }
   /// The Downloads popover lists finished downloads too, until it closes.
   var showsCompleted = false
+  /// Cached available space on the library volume, refreshed asynchronously when the popover opens
+  /// so neither view bodies nor download progress ticks touch the filesystem.
+  private(set) var availableDiskSpaceBytes: Int64?
 
   /// How the timers wait; tests give it a clock they fire by hand.
   @ObservationIgnored var sleep: @Sendable (Duration) async throws -> Void = {
     try await Task.sleep(for: $0)
   }
+  /// How available disk space is measured off the main actor; tests replace it.
+  @ObservationIgnored var readAvailableDiskSpace: @Sendable (URL) -> Int64? = {
+    WorkshopDownloader.availableCapacity(at: $0)
+  }
   @ObservationIgnored private var handoffTask: Task<Void, Never>?
+  @ObservationIgnored private var diskSpaceTask: Task<Void, Never>?
   @ObservationIgnored private var loop: ObservationLoop?
 
   init(controller: PanelController) { self.controller = controller }
@@ -102,6 +111,12 @@ final class DownloadsModel {
       target: session.target, currentStage: stage, handoffTarget: handoffTarget)
   }
 
+  /// Whether the setup and account stages say what a Steam download needs (an account that owns
+  /// Wallpaper Engine) with where to get one: while no Steam account is signed in on this Mac. The
+  /// welcome guide asks for no account, so a first download is where most people meet this; the
+  /// guide's Tips page offers the same links by the same rule.
+  var showsAccountRequirement: Bool { controller.steamAccount.saved == nil }
+
   /// A change of this value is a change of what the dialog is about, which moves focus; a
   /// progress update is not, so typing is never interrupted.
   var focusKey: String {
@@ -122,7 +137,8 @@ final class DownloadsModel {
     session = Session(
       target: target, account: seed.account, remembersSession: seed.remembersSession)
     // Opening a dialog closes whatever popover is open.
-    isQueuePopoverOpen = false
+    showsCompleted = false
+    controller.shell.closePopover()
     reconcile()
   }
 
@@ -156,8 +172,7 @@ final class DownloadsModel {
       if stage != resolution.stage { stage = resolution.stage }
       if resolution.beginsHandoff { beginHandoff(resolution.subjectID) }
     } else if controller.presentation.isVisible,
-      let asking = controller.steamAuthRequestToSurface(
-        dismissed: dismissedAuth, welcomeIsOpen: controller.shell.isWelcomeOpen)
+      let asking = controller.steamAuthRequestToSurface(dismissed: dismissedAuth)
     {
       open(asking.id)
     }
@@ -193,6 +208,25 @@ final class DownloadsModel {
     loop?.stop()
     handoffTask?.cancel()
     handoffTask = nil
+    diskSpaceTask?.cancel()
+    diskSpaceTask = nil
+  }
+
+  /// Measures the library volume's available space on a background task and caches the result.
+  @discardableResult
+  func refreshAvailableDiskSpace() -> Task<Void, Never> {
+    diskSpaceTask?.cancel()
+    let libraryURL = controller.libraryLocation.current
+    let reader = readAvailableDiskSpace
+    let task = Task { @MainActor [weak self] in
+      let bytes = await Task.detached(priority: .utility) { reader(libraryURL) }.value
+      guard let self, !Task.isCancelled else { return }
+      if self.availableDiskSpaceBytes != bytes {
+        self.availableDiskSpaceBytes = bytes
+      }
+    }
+    diskSpaceTask = task
+    return task
   }
 
   /// Registers what `reconcile` reads: while closed, whether any job is waiting on the user (and
@@ -415,7 +449,25 @@ final class DownloadsModel {
 
   func prioritize(_ row: DownloadRow) {
     controller.launch(PanelActionCoordinator.key("downloadPrioritize", id: row.id)) { [controller] in
-      try await controller.prioritizeDownload(id: row.id)
+      try await controller.prioritizeDownload(row)
+    }
+  }
+
+  func resumeAll() {
+    controller.launch(PanelActionCoordinator.key("resumeAllDownloads")) { [controller] in
+      try await controller.resumeAllDownloads()
+    }
+  }
+
+  func pauseAll() {
+    controller.launch(PanelActionCoordinator.key("pauseAllDownloads")) { [controller] in
+      try await controller.pauseAllDownloads()
+    }
+  }
+
+  func cancelQueued() {
+    controller.launch(PanelActionCoordinator.key("cancelQueuedDownloads")) { [controller] in
+      try await controller.cancelQueuedDownloads()
     }
   }
 

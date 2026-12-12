@@ -34,6 +34,9 @@ use naga::{
     LocalVariable, Module, ScalarKind, Statement, TypeInner, VectorSize,
 };
 
+mod framebuffer;
+pub(crate) use framebuffer::{framebuffer_fetch, projected_outputs};
+
 use super::InputNames;
 use crate::reflection::{ColourFactor, FragmentColour, PositionSource};
 
@@ -73,6 +76,36 @@ fn block_kills(block: &naga::Block) -> bool {
         Statement::Loop { body, continuing, .. } => block_kills(body) || block_kills(continuing),
         _ => false,
     })
+}
+
+fn block_calls_kill(module: &Module, block: &naga::Block, visited: &mut Vec<Handle<Function>>) -> bool {
+    block.iter().any(|statement| match statement {
+        Statement::Kill => true,
+        Statement::Call { function, .. } => function_kills_inner(module, *function, visited),
+        Statement::Block(b) => block_calls_kill(module, b, visited),
+        Statement::If { accept, reject, .. } => {
+            block_calls_kill(module, accept, visited) || block_calls_kill(module, reject, visited)
+        }
+        Statement::Switch { cases, .. } => cases.iter().any(|c| block_calls_kill(module, &c.body, visited)),
+        Statement::Loop { body, continuing, .. } => {
+            block_calls_kill(module, body, visited) || block_calls_kill(module, continuing, visited)
+        }
+        _ => false,
+    })
+}
+
+fn function_kills_inner(module: &Module, func: Handle<Function>, visited: &mut Vec<Handle<Function>>) -> bool {
+    if visited.contains(&func) {
+        return false;
+    }
+    visited.push(func);
+    let f = &module.functions[func];
+    block_kills(&f.body) || block_calls_kill(module, &f.body, visited)
+}
+
+fn function_kills(module: &Module, func: Handle<Function>) -> bool {
+    let mut visited = Vec::new();
+    function_kills_inner(module, func, &mut visited)
 }
 
 /// The proven source of the vertex entry point's position, or `None`.
@@ -243,18 +276,31 @@ impl<'a> Prover<'a> {
                     Root::Other => return None,
                 },
                 Statement::Call { function, arguments, .. } => {
-                    self.calls.entry(*function).or_default().push(CallSite { caller: func, top });
-                    for argument in arguments {
-                        // A pointer argument lets the callee write the variable.
-                        if let Root::Variable(var) = root(f, *argument) {
-                            self.write(func, var, top, None);
-                        }
-                    }
+                    self.record_call((func, index, top), *function, arguments);
                 }
                 _ => return None,
             }
         }
         Some(())
+    }
+
+    fn record_call(
+        &mut self,
+        (func, index, top): (Func, usize, Option<usize>),
+        callee: Handle<Function>,
+        arguments: &[Handle<Expression>],
+    ) {
+        self.calls.entry(callee).or_default().push(CallSite { caller: func, top });
+        if function_kills(self.module, callee) {
+            self.exit(func, index);
+        }
+        let f = self.function(func);
+        for argument in arguments {
+            // A pointer argument lets the callee write the variable.
+            if let Root::Variable(var) = root(f, *argument) {
+                self.write(func, var, top, None);
+            }
+        }
     }
 
     fn exit(&mut self, func: Func, index: usize) {

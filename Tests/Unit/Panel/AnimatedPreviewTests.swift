@@ -176,4 +176,59 @@ final class AnimatedPreviewTests: XCTestCase {
     view.set(data: nil)
     XCTAssertFalse(view.isAnimating)
   }
+
+  func testMenuPreviewAdvancesPastItsPrefetchedFrameWhileControlsTrackThePointer() async throws {
+    try XCTSkipIf(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, "Reduce Motion is on for this Mac")
+    let bounds = NSRect(x: 0, y: 0, width: 64, height: 64)
+    let window = PreviewTrackingFixture.Window(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: true)
+    let host = NSView(frame: bounds)
+    window.contentView = host
+    let menu = AnimatedPreviewView(frame: bounds, playsDuringTracking: true)
+    let grid = AnimatedPreviewView(frame: bounds)
+    let players = [menu, grid]
+    defer {
+      for player in players { player.setPlaying(false) }
+      window.contentView = nil
+    }
+    XCTAssertFalse(window.isVisible)
+    let data = try animation(.gif, frames: 4, delay: 0.05)
+    for player in players {
+      host.addSubview(player)
+      player.set(data: data)
+      player.setPlaying(true)
+    }
+    let deadline = Date().addingTimeInterval(3)
+    while players.contains(where: { $0.currentFrameIndex == 0 }), Date() < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertTrue(players.allSatisfy { $0.currentFrameIndex != 0 }, "both previews were playing before the press")
+
+    let advances = PreviewTrackingFixture.frameChanges(in: players) { $0[0] >= 2 }
+    XCTAssertEqual(advances, [2, 0], "the menu keeps drawing past its prefetched frame; the grid yields to tracking")
+    window.covered = true
+    NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+    XCTAssertTrue(players.allSatisfy { !$0.isAnimating }, "neither player should keep a clock in an occluded window")
+  }
+}
+
+@MainActor
+enum PreviewTrackingFixture {
+  final class Window: NSWindow {
+    var covered = false
+    override var occlusionState: NSWindow.OcclusionState { covered ? [] : .visible }
+  }
+
+  static func frameChanges(in players: [AnimatedPreviewView], until reached: ([Int]) -> Bool) -> [Int] {
+    var indices = players.map(\.currentFrameIndex)
+    var counts = Array(repeating: 0, count: players.count)
+    let deadline = Date().addingTimeInterval(2)
+    while !reached(counts), Date() < deadline {
+      _ = RunLoop.main.run(mode: .eventTracking, before: Date().addingTimeInterval(0.01))
+      for (i, player) in players.enumerated() where player.currentFrameIndex != indices[i] {
+        indices[i] = player.currentFrameIndex
+        counts[i] += 1
+      }
+    }
+    return counts
+  }
 }

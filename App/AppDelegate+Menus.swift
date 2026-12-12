@@ -5,6 +5,32 @@ import AppKit
 /// `AppDelegate+StatusPanel`.
 extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
     func installStatusItem() {
+        // What a left click opens and whether the icon is shown follow Settings › General at once.
+        statusItemClickObserver = NotificationCenter.default.addObserver(
+            forName: StatusItemClick.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.configureStatusItemClick() }
+        }
+        menuBarIconVisibilityObserver = NotificationCenter.default.addObserver(
+            forName: MenuBarIconVisibility.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyMenuBarIconVisibility() }
+        }
+        installMenuBarEnergy()
+        applyMenuBarIconVisibility()
+    }
+
+    func applyMenuBarIconVisibility() {
+        if MenuBarIconVisibility.isShown() {
+            if statusItem == nil { createStatusItem() }
+        } else {
+            removeStatusItem()
+        }
+        syncMenuBarEnergyVisibility()
+        updateStatusItemEnergy()
+    }
+
+    private func createStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem = item
 
@@ -22,13 +48,17 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
         menu.delegate = self
         statusMenu = menu
         rebuildMenu(menu)
-        // What a left click opens follows Settings › General at once.
         configureStatusItemClick()
-        statusItemClickObserver = NotificationCenter.default.addObserver(
-            forName: StatusItemClick.didChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.configureStatusItemClick() }
-        }
+    }
+
+    private func removeStatusItem() {
+        statusPanel.close()
+        guard let item = statusItem else { return }
+        item.menu = nil
+        NSStatusBar.system.removeStatusItem(item)
+        statusItem = nil
+        statusMenu = nil
+        AppLog.info("menuBar: statusItem removed (hidden by preference)")
     }
 
     /// An item created while Launch Services is still starting the app can stay out of the menu
@@ -38,9 +68,11 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
         // On the next turn, not now: see above.
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.statusItem != nil else { return }
+                guard let self else { return }
                 self.leaveDockUnlessAWindowIsOpen()
-                self.rebuildMenu()
+                if self.statusItem != nil {
+                    self.rebuildMenu()
+                }
             }
         }
     }
@@ -64,7 +96,9 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
         let settings = menuItem("Settings…", action: #selector(openSettings))
         settings.keyEquivalent = ","
         applicationMenu.addItem(settings)
-        applicationMenu.addItem(menuItem("Check for Updates…", action: #selector(checkForUpdates)))
+        if updates.status.isAvailable {
+            applicationMenu.addItem(menuItem("Check for Updates…", action: #selector(checkForUpdates)))
+        }
         applicationMenu.addItem(.separator())
         let servicesItem = NSMenuItem(title: String(localized: "Services"), action: nil, keyEquivalent: "")
         let servicesMenu = NSMenu(title: String(localized: "Services"))
@@ -130,6 +164,18 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
             viewMenu.addItem(item)
         }
         viewMenu.addItem(.separator())
+        // The open panel's two side columns, in their left-to-right order, on the keys macOS gives
+        // a sidebar (Control-Command-S) and Finder and Pages an inspector (Option-Command-I).
+        // `validateMenuItem` titles them Show or Hide for what is on show.
+        let filters = menuItem("Show Filters", action: #selector(toggleFilterSidebar))
+        filters.keyEquivalent = "s"
+        filters.keyEquivalentModifierMask = [.command, .control]
+        viewMenu.addItem(filters)
+        let details = menuItem("Show Wallpaper Details", action: #selector(toggleWallpaperDetails))
+        details.keyEquivalent = "i"
+        details.keyEquivalentModifierMask = [.command, .option]
+        viewMenu.addItem(details)
+        viewMenu.addItem(.separator())
         // The tile grids' size, as Finder and Photos zoom their icons.
         let zoomIn = menuItem("Zoom In", action: #selector(zoomTilesIn))
         zoomIn.keyEquivalent = "+"
@@ -180,6 +226,10 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
         helpMenu.addItem(menuItem("Report an Issue…", action: #selector(openIssues)))
         helpMenu.addItem(.separator())
         helpMenu.addItem(menuItem("Join Discord", action: #selector(openDiscord)))
+        helpMenu.addItem(menuItem("Sponsor on Open Collective", action: #selector(openOpenCollective)))
+        if ExternalLink.offersOhMyShot() {
+            helpMenu.addItem(menuItem("OhMyShot Screenshot Tool", action: #selector(openOhMyShot)))
+        }
         helpItem.submenu = helpMenu
         main.addItem(helpItem)
         NSApp.helpMenu = helpMenu
@@ -201,6 +251,11 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
     @objc private func zoomTilesIn() { controlPanelNavigation.tileZoomTarget?.zoomTiles(.zoomIn) }
     @objc private func zoomTilesOut() { controlPanelNavigation.tileZoomTarget?.zoomTiles(.zoomOut) }
     @objc private func resetTileZoom() { controlPanelNavigation.tileZoomTarget?.zoomTiles(.actualSize) }
+
+    /// View › Show/Hide Filters and Show/Hide Wallpaper Details: the open panel's Filter and
+    /// inspector buttons, including their turn-taking in a narrow window.
+    @objc func toggleFilterSidebar() { controlPanelNavigation.tileZoomTarget?.shell.toggleFilters() }
+    @objc func toggleWallpaperDetails() { controlPanelNavigation.tileZoomTarget?.shell.toggleInspector() }
 
     /// File › Import…: the library's file picker, on Installed. For an open panel, like the zoom
     /// commands: the picker is a sheet on its window.
@@ -229,10 +284,14 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
     func rebuildMenu(_ menu: NSMenu? = nil) {
         guard let menu = menu ?? statusMenu else { return }
         menu.removeAllItems()
-        statusMenuItems(for: StatusMenuModel.entries(for: statusMenuInput())).forEach(menu.addItem)
-        if let update = updates.menuItem() {
+        if updates.status.isAvailable, let waiting = updates.status.waitingVersion {
+            menu.addItem(menuItem("WallpaperMachine \(waiting) Available…", action: #selector(checkForUpdates)))
             menu.addItem(.separator())
-            menu.addItem(update)
+        }
+        statusMenuItems(for: StatusMenuModel.entries(for: statusMenuInput())).forEach(menu.addItem)
+        if updates.status.isAvailable, updates.status.waitingVersion == nil {
+            menu.addItem(.separator())
+            menu.addItem(menuItem("Check for Updates…", action: #selector(checkForUpdates)))
         }
         if let store, !store.heldWallpaperIDs.isEmpty {
             menu.addItem(.separator())
@@ -288,7 +347,10 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
             // The menu's Random Wallpaper draws from every wallpaper that can play and is not held
             // back, so it acts on a display when something other than what it shows is among them.
             let randomPool = AutomationCommand.RandomPool.all.candidates(
-                library: Array(available), favorites: [], held: Set(store.heldWallpaperIDs))
+                library: Array(available), favorites: [], held: Set(store.heldWallpaperIDs),
+                excluded: WallpaperMetadataStore.shared.excludedIDs)
+            // The carousel shows them all, the ones left out of rotation too: picking is a choice.
+            let canBrowse = !available.isSubset(of: store.heldWallpaperIDs)
             displays = StatusMenuModel.orderedDisplays(candidates, mainDisplay: screens.first?.id).map { candidate in
                 let shown = store.shownWallpaperID(on: candidate.id)
                 return StatusMenuModel.Display(
@@ -296,6 +358,7 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
                     canPrevious: store.previousWallpaperID(displayId: candidate.id) != nil,
                     canNext: canActivateNextWallpaper(store: store, displayId: candidate.id),
                     canRandom: randomPool.contains { $0 != shown },
+                    canBrowse: canBrowse,
                     recent: store.history.recent(on: candidate.id, available: available).map {
                         StatusMenuModel.Recent(id: $0, title: wallpapers[$0] ?? $0)
                     })
@@ -400,7 +463,7 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
             toggleDesktopIcons()
         case .lockScreen:
             lockScreen()
-        case .playPause, .toggleMute, .previous, .next, .random, .apply, .remove, .startAgain:
+        case .playPause, .toggleMute, .previous, .next, .random, .carousel, .apply, .remove, .startAgain:
             break
         }
     }
@@ -455,13 +518,46 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
         if ExternalLink.open(ExternalLink.discord) { store?.supportPrompt?.recordDiscordChosen() }
     }
 
-    /// Ticks the View menu's page on show, and enables Zoom In, Zoom Out and Actual Size while a
-    /// panel is open and has a step to go that way.
+    /// MMFoundation's Open Collective, which also answers the panel's sponsor prompt.
+    @objc private func openOpenCollective() {
+        if ExternalLink.open(ExternalLink.openCollective) { store?.supportPrompt?.recordSponsorChosen() }
+    }
+
+    /// The website of OhMyShot, MMFoundation's capture app, offered only on a Mac that can run it.
+    @objc private func openOhMyShot() {
+        ExternalLink.open(ExternalLink.ohmyshot(languageTag: AppLanguageStore.shared.effective.tag))
+    }
+
+    /// Ticks the View menu's page on show; titles Show or Hide Filters and Wallpaper Details for what
+    /// the open panel shows, enabled on a page that has the column while the guide is closed; and
+    /// enables Zoom In, Zoom Out and Actual Size while a panel is open and has a step to go that way.
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(checkForUpdates) {
+            if let version = updates.status.waitingVersion, updates.status.isAvailable {
+                item.title = String(localized: "WallpaperMachine \(version) Available…")
+            } else {
+                item.title = String(localized: "Check for Updates…")
+            }
+            return !shutdownInProgress && updates.status.canCheck
+        }
         if item.action == #selector(showPage(_:)) {
             let shown = controlPanelWindow?.isVisible == true
                 && controlPanelNavigation.selection?.rawValue == item.representedObject as? String
             item.state = shown ? .on : .off
+        }
+        // A disabled item says Show, so a column the guide covers or no open panel never reads Hide.
+        let shell = controlPanelNavigation.tileZoomTarget?.shell
+        if item.action == #selector(toggleFilterSidebar) {
+            let enabled = shell?.canToggleFilters ?? false
+            item.title = enabled && shell?.areFiltersShown == true
+                ? String(localized: "Hide Filters") : String(localized: "Show Filters")
+            return enabled
+        }
+        if item.action == #selector(toggleWallpaperDetails) {
+            let enabled = shell?.canToggleInspector ?? false
+            item.title = enabled && shell?.isInspectorShown == true
+                ? String(localized: "Hide Wallpaper Details") : String(localized: "Show Wallpaper Details")
+            return enabled
         }
         let zoom: TileZoomCommand? =
             switch item.action {
@@ -485,12 +581,6 @@ extension AppDelegate: NSMenuDelegate, NSMenuItemValidation {
     }
 
     @objc func checkForUpdates() {
-        // A check clears the release the open update window shows; that window is the answer.
-        if updates.window != nil {
-            updates.showWindow()
-            return
-        }
-        showAboutSettings()
         updates.checkNow()
     }
 

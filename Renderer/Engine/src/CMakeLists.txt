@@ -56,13 +56,14 @@ add_subdirectory(Scene/MetalRender)
 # Runtime, scripting, shader bridge and scene-parsing sources of the engine library.
 set(WESCENE_CORE_SOURCES
   Runtime/SceneRuntimeContext.cpp Runtime/SceneCameraControl.cpp Runtime/SceneGeneral.cpp Runtime/SceneParticleControl.cpp Runtime/SceneModelData.cpp Runtime/SceneSettingResolver.cpp Runtime/ScriptedDynamicValue.cpp
-  Runtime/VirtualAssetRegistry.cpp Runtime/SceneScriptStorage.cpp
+  Runtime/VirtualAssetRegistry.cpp Runtime/SceneScriptStorage.cpp Runtime/SceneLayerState.cpp Runtime/SceneLayerTemplates.cpp
   Shader/FallbackProgram.cpp Shader/RustShaderBridge.cpp Shader/SceneMetalVariants.cpp
   Text/SystemFontResolver.cpp Text/TextLayer.cpp Text/TextShaper.cpp Text/TextGlyphMesh.cpp
   Scripting/ScriptEngine.cpp Scripting/ModelDataInput.cpp Scripting/ScriptModuleSyntax.cpp
   Project/ProjectManifest.cpp Project/ProjectProperties.cpp
   Scene/SceneLayerReference.cpp Scene/WPShaderValueUpdater.cpp
   Scene/Parse/WPParticleParser.cpp Scene/Parse/WPParticleRemap.cpp Scene/Parse/WPShaderParser.cpp Scene/Parse/WPSceneParser.cpp
+  Scene/Parse/WPSceneLayerAssets.cpp
   Scene/Parse/WPTexImageParser.cpp Scene/Parse/WPTextureFormats.cpp Scene/Parse/WPVideoCache.cpp Scene/Parse/WPSoundParser.cpp
   Scene/Parse/WPMdlParser.cpp Scene/Parse/WPPuppet.cpp Scene/Parse/WPPuppetPhysics.cpp Scene/Parse/WPPuppetIk.cpp
   Scene/Parse/WPPuppetMorph.cpp

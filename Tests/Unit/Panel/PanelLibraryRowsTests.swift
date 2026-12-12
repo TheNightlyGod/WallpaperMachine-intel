@@ -139,6 +139,26 @@ final class PanelLibraryRowsTests: PanelTestCase {
     XCTAssertNil(LibraryEnergyRating(snapshot: ["level": "nonsense"]))
   }
 
+  func testDetailsAddEverySteamTagAndResolutionWithoutAnUpdateBadge() {
+    let details = WorkshopItem(
+      id: "703", title: "Steam title", creator: "Creator", summary: "", previewURL: nil,
+      tags: ["Scene", "3840 x 2160", "Anime", "Customizable", " Landscape ", "ANIME"], size: 0, subscriptions: 0)
+    let metrics = LibraryMetricsService.Metrics(size: 123, addedAt: nil, tags: ["Anime", "Audio responsive"])
+    let row = LibraryRow.make(entry("703"), isActive: false, covers: [:], metrics: metrics,
+                              update: nil, details: details, energy: nil)
+    XCTAssertEqual(row.title, "703", "remote metadata does not rename the installed copy")
+    XCTAssertEqual(row.tags, ["Scene", "3840 x 2160", "Anime", "Customizable", "Landscape", "Audio responsive"])
+    XCTAssertEqual(row.resolution, "3840 x 2160")
+    XCTAssertFalse(row.isUpdateAvailable)
+    XCTAssertTrue(LibrarySearchText.contains(row.searchText, LibrarySearchText.fold("Landscape")))
+
+    var local = metrics
+    local.resolution = "1920 × 1080"
+    let actual = LibraryRow.make(entry("703"), isActive: false, covers: [:], metrics: local,
+                                 update: nil, details: details, energy: nil)
+    XCTAssertEqual(actual.resolution, "1920 × 1080", "actual installed dimensions take priority over the Steam tag")
+  }
+
   func testTypesSortByTheirEnglishNameAndPreviewsAnimateOnlyByExtension() {
     XCTAssertEqual(
       [LibraryRow.Kind.web, .video, .unknown, .scene].sorted(), [.scene, .unknown, .video, .web])
@@ -329,6 +349,34 @@ final class PanelLibraryRowsTests: PanelTestCase {
       XCTAssertTrue(try fires { try controller.appLanguage.set("zh-Hans") }, "the language")
       XCTAssertTrue(try fires { controller.revisions.bump(.libraryMetrics) }, "measured sizes and tags")
       XCTAssertTrue(try fires { controller.revisions.bump(.libraryCovers) }, "cover stamps")
+    }
+  }
+
+  func testRefreshEnergyRatingsRebuildsAndNotifiesOnlyWhenRatingsMoved() async throws {
+    try await withPanel { panel in
+      let ratings = WallpaperEnergyRatings(file: panel.root.appendingPathComponent("EnergyRatings.json"))
+      panel.store.wallpaperEnergyRatings = ratings
+      panel.store.librarySnapshot.wallpapers = [entry("first"), entry("second")]
+      let controller = panel.controller
+      let cache = controller.libraryRowsCache
+      XCTAssertNil(controller.libraryRow(id: "first")?.energy)
+      XCTAssertEqual(cache.rebuilds, 1)
+
+      let idle = Flag()
+      withObservationTracking({ MainActor.assumeIsolated { _ = controller.libraryRows } }, onChange: { idle.raise() })
+      controller.refreshEnergyRatings()
+      XCTAssertFalse(idle.raised, "no rating changed, so nothing is invalidated")
+      XCTAssertEqual(cache.rebuilds, 1)
+
+      let conditions = WallpaperEnergyConditions(displays: 1, frameRateCap: nil, renderScale: 1)
+      ratings.record(.init(wallpaperID: "first", conditions: conditions), milliwatts: 1_500, seconds: 180)
+
+      let changed = Flag()
+      withObservationTracking({ MainActor.assumeIsolated { _ = controller.libraryRows } }, onChange: { changed.raise() })
+      controller.refreshEnergyRatings()
+      XCTAssertTrue(changed.raised, "returning to the window after a background rating notifies SwiftUI")
+      XCTAssertEqual(controller.libraryRow(id: "first")?.energy?.milliwatts, 1_500)
+      XCTAssertEqual(cache.rebuilds, 2)
     }
   }
 }

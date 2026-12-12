@@ -1435,6 +1435,20 @@ std::atomic<bool>& AudioReuseSwitch()
     return enabled;
 }
 
+/// Whether a pass whose only per-frame input is camera parallax (`kParallax`) may be reused
+/// while its parallax position and model offset are unchanged. On by default;
+/// `WALLPAPER_MACHINE_PARALLAX_REUSE=0` redraws every such pass on every frame, for an A/B in
+/// one binary. Both ways draw the same bytes. Read once, like the other A/B switches; a graph
+/// takes the value it was compiled with.
+std::atomic<bool>& ParallaxReuseSwitch()
+{
+    static std::atomic<bool> enabled { [] {
+        const char* value = std::getenv("WALLPAPER_MACHINE_PARALLAX_REUSE");
+        return value == nullptr || std::string_view(value) != "0";
+    }() };
+    return enabled;
+}
+
 /// Whether a pass drawn through a layer-local or effect camera folds into its reuse sample only
 /// the transforms and cameras its program's read uniforms are derived from
 /// (`IShaderValueUpdater::TransformInputs`), so a layer that moves or a camera that shakes
@@ -1532,6 +1546,24 @@ std::atomic<bool>& CopyTradesSwitch()
     return enabled;
 }
 
+std::atomic<bool>& ProgrammableBlendingSwitch()
+{
+    static std::atomic<bool> enabled { [] {
+        const auto* value = std::getenv("WALLPAPER_MACHINE_PROGRAMMABLE_BLENDING");
+        return value == nullptr || std::string_view(value) != "0";
+    }() };
+    return enabled;
+}
+
+std::atomic<bool>& ColorDescriptorReuseSwitch()
+{
+    static std::atomic<bool> enabled { [] {
+        const char* value = std::getenv("WALLPAPER_MACHINE_COLOR_DESCRIPTOR_REUSE");
+        return value == nullptr || std::string_view(value) != "0";
+    }() };
+    return enabled;
+}
+
 /// Whether a depth or multisampled colour attachment is left unstored when no later pass of the
 /// frame, nor the next frame, reads what it holds. On by default;
 /// `WALLPAPER_MACHINE_ATTACHMENT_STORE_ELISION=0` stores them all, for an A/B in one binary.
@@ -1552,6 +1584,24 @@ std::atomic<bool>& NoopDrawSkipSwitch()
 {
     static std::atomic<bool> enabled { [] {
         const char* value = std::getenv("WALLPAPER_MACHINE_SKIP_NOOP_DRAWS");
+        return value == nullptr || std::string_view(value) != "0";
+    }() };
+    return enabled;
+}
+
+std::atomic<bool>& SceneOpeningReuseSwitch()
+{
+    static std::atomic<bool> enabled { [] {
+        const char* value = std::getenv("WALLPAPER_MACHINE_SCENE_OPENING_REUSE");
+        return value == nullptr || std::string_view(value) != "0";
+    }() };
+    return enabled;
+}
+
+std::atomic<bool>& EmptyDrawSkipSwitch()
+{
+    static std::atomic<bool> enabled { [] {
+        const char* value = std::getenv("WALLPAPER_MACHINE_SKIP_EMPTY_DRAWS");
         return value == nullptr || std::string_view(value) != "0";
     }() };
     return enabled;
@@ -1903,6 +1953,16 @@ struct MetalRender::Impl
     bool                 video_paused { false };
     float                video_rate { 1.0f };
     RendererCounters*    counters { nullptr };
+    /// Lock-free allocation and output gauges updated only on structural
+    /// transitions (graph compile, target resize, dynamic buffer growth,
+    /// backdrop/upscaler allocation change, display output change).
+    std::atomic<uint64_t>              render_target_bytes_gauge { 0 };
+    std::atomic<uint64_t>              geometry_buffer_bytes_gauge { 0 };
+    std::shared_ptr<std::atomic<bool>> edr_active_gauge {
+        std::make_shared<std::atomic<bool>>(false)
+    };
+    uint64_t core_target_bytes { 0 };
+    uint64_t aux_target_bytes { 0 };
     /// Counts what the display did with the frames presented while counting is
     /// on. Shared with every drawable's report, which can arrive after this
     /// renderer is gone; `armed` and `feedback_display` belong to the render thread.
@@ -2078,6 +2138,10 @@ struct MetalRender::Impl
         std::size_t   description_index { 0 };
 
         // draw state
+        id<MTLRenderPipelineState>         fetch_pipeline { nil };
+        std::optional<std::size_t>         fetch_reader;
+        bool                               fetch_active { false };
+        bool                               fetch_quad { false };
         id<MTLRenderPipelineState>         pipeline { nil };
         std::map<uint32_t, id<MTLRenderPipelineState>> sample_pipelines;
         MetalShaderReflection              reflection;
@@ -2299,6 +2363,8 @@ struct MetalRender::Impl
     uint32_t                   demand_reasons {
         static_cast<uint32_t>(render::DynamicReason::UnknownInput)
     };
+    /// Whether any pass in the compiled graph consumes camera parallax (`kParallax`).
+    bool                       has_parallax_pass { false };
 
     // ---- direct NV12 plane sampling
     /// Where a finished optional pipeline build leaves its result.
@@ -2355,6 +2421,10 @@ struct MetalRender::Impl
     /// (`AudioReuseSwitch` as the reuse table was built) instead of the pass counting as
     /// changing on every frame.
     std::vector<uint8_t>       audio_sampled;
+    /// Per description, whether its sample folds the parallax state its uniforms carry
+    /// (`ParallaxReuseSwitch` as the reuse table was built) instead of the pass counting as
+    /// changing on every frame.
+    std::vector<uint8_t>       parallax_sampled;
     /// Advanced once per reuse plan. Folded into the sample of an audio pass whose spectrum
     /// cannot be told this frame, so that pass is redrawn rather than reused.
     uint64_t                   audio_unknown_serial { 0 };
@@ -2364,6 +2434,7 @@ struct MetalRender::Impl
     /// class of its own so "which target may be reused" is one rule with one
     /// set of tests; only the resources it governs are Metal's.
     render::StaticSubgraphCache           static_cache;
+    std::optional<SceneOpening>            scene_opening;
     std::vector<render::StaticPassSample> static_samples;
     std::vector<uint8_t>                  static_skip;
     /// Each camera's sample digest, taken once per reuse plan: nearly every pass
@@ -2505,6 +2576,13 @@ struct MetalRender::Impl
     };
     /// One entry per description; meaningful only for copies.
     std::vector<FeedbackSwap>   feedback_swaps;
+    bool snapshotBindingsAllowFetch(std::size_t copy_index, std::size_t reader) const;
+    bool snapshotGeometryAllowsFetch(const Scene& scene, std::size_t copy_index, std::size_t reader) const;
+    bool snapshotIsPrivateToReader(std::size_t copy_index, std::size_t reader, std::size_t slot) const;
+    bool prepareFramebufferFetch(const Scene& scene, std::size_t copy, std::size_t reader);
+    void tryAttachFramebufferFetch(const Scene& scene, std::size_t copy, std::size_t reader, bool eligible);
+    bool activateFramebufferFetch(std::size_t copy_index, id<MTLTexture> target, const uint8_t* uniform_base);
+    void markEmptyDynamicDrawNoop(std::size_t index, bool skip_empty_draws);
     /// Copy trades whose copy step has run in this frame and whose names trade
     /// once their `trade_after` position has been encoded.
     std::vector<std::size_t>    pending_copy_trades;
@@ -2568,6 +2646,11 @@ struct MetalRender::Impl
     void releaseGraph();
     void drainQueue();
     void releasePresentation();
+    void publishRenderTargetBytesGauge() noexcept;
+    void refreshRenderTargetBytesGauge();
+    void syncAuxRenderTargetBytes() noexcept;
+    void refreshGeometryBufferBytesGauge();
+    void publishEdrActiveGauge(bool active) noexcept;
 
     bool buildPresentation();
     id<MTLRenderPipelineState> presentPipelineFor(MTLPixelFormat format, PresentTransfer transfer = PresentTransfer::Identity);
@@ -2580,7 +2663,7 @@ struct MetalRender::Impl
     /// original-size or scaled-down picture show: the scene's scheme colour, except under
     /// the blurred backdrop, which keeps black.
     std::array<float, 3> BorderColorFor(const Scene& scene) const {
-        if (scaling_mode == WallpaperScalingMode::FIT_BLURRED) return { 0.0f, 0.0f, 0.0f };
+        if (WallpaperScalingModeHasBlurredBackdrop(scaling_mode)) return { 0.0f, 0.0f, 0.0f };
         return scene.border_color;
     }
     /// Builds what the scaling mode needs for the blurred backdrop, or lets go of it when the
@@ -2689,7 +2772,7 @@ struct MetalRender::Impl
     void settleHiddenClears(id<MTLCommandBuffer> command);
     /// Decides which copies are replaced by a trade of textures. Called after
     /// the reuse table is built, because a reused image must keep its texture.
-    void planFeedbackSwaps();
+    void planFeedbackSwaps(const Scene& scene);
     /// Lets targets whose lifetimes in the frame do not overlap share one
     /// image. Called after the reuse table is built, because a pinned target
     /// must keep its own.
@@ -2726,6 +2809,9 @@ struct MetalRender::Impl
     /// Trades the textures of copy `index`'s two names, everywhere this backend
     /// looks them up. Its own inverse.
     void tradeFeedbackTextures(std::size_t index);
+    void collapsePrivateEffectChains(const Scene& scene, std::vector<render::StaticPassDesc>& descs) const;
+    void configureSceneOpeningReuse(std::vector<render::StaticPassDesc>& descs);
+    void foldSceneOpeningSamples(const uint8_t* uniform_base);
     void compileStaticCache(Scene& scene);
     void releaseSceneOptimization();
     /// Rebuilds the copy plan, the target table and the reuse table for the
@@ -2734,7 +2820,7 @@ struct MetalRender::Impl
     bool applySceneOptimizationSetting(Scene& scene, id<MTLCommandBuffer> command);
     render::StaticPassSample frameSample(Scene& scene, std::size_t index) const;
     /// Fills `static_skip` for this frame. False means nothing may be skipped.
-    bool planStaticSkips(Scene& scene);
+    bool planStaticSkips(Scene& scene, const uint8_t* uniform_base);
     bool clearTargetsOnce(const Scene& scene);
     void holdTargetsForRebuild();
     /// Targets held across a graph rebuild of the same scene, keyed by target name.
@@ -2753,7 +2839,7 @@ struct MetalRender::Impl
     /// Runs at a frame boundary and never blocks: everything expensive happens
     /// on the variant queue, and a pass whose variant is not ready draws with
     /// the ordinary program exactly as it did before the variant existed.
-    void pumpVideoPlaneVariants(Scene& scene, bool planes_enabled);
+    bool pumpVideoPlaneVariants(Scene& scene, bool planes_enabled);
     /// Turns a compiled variant and its pipeline into a draw this pass can
     /// switch to. Never fails the pass: a variant that cannot be used is
     /// refused and the ordinary program keeps the material.
@@ -2791,16 +2877,6 @@ struct MetalRender::Impl
         return path;
     }
 
-    /// How many passes currently hold a usable variant. Used to notice that one
-    /// was adopted, which changes what its video's consumers need.
-    [[nodiscard]] std::size_t readyVariantCount() const
-    {
-        std::size_t count = 0;
-        for (const auto& pass : prepared) {
-            if (pass.video_planes.ready) ++count;
-        }
-        return count;
-    }
     /// Copies this frame's simulated geometry into the slot the frame owns.
     /// False means the mesh no longer matches what the pipeline was built for,
     /// which fails the frame rather than drawing it against a stale layout.
@@ -2846,8 +2922,11 @@ void MetalRender::Impl::releaseSceneOptimization()
         static_pinned_bytes = 0;
     }
     static_cache.Reset();
+    scene_opening.reset();
     static_samples.clear();
     static_skip.clear();
+    audio_sampled.clear();
+    parallax_sampled.clear();
     copy_elision.clear();
     target_aliases.clear();
     elided_copies         = 0;
@@ -2933,6 +3012,71 @@ void MetalRender::Impl::releaseGraph()
     uniform_ring_size = 0;
     graph_ready       = false;
     demand_reasons    = static_cast<uint32_t>(render::DynamicReason::UnknownInput);
+    has_parallax_pass = false;
+    core_target_bytes = 0;
+    aux_target_bytes  = backdrop.allocatedBytes() + upscaler.allocatedBytes();
+    publishRenderTargetBytesGauge();
+    geometry_buffer_bytes_gauge.store(0, std::memory_order_relaxed);
+    if (counters != nullptr) counters->SetGauge(OWE_RC_GEOMETRY_BUFFER_BYTES, 0);
+}
+
+void MetalRender::Impl::publishRenderTargetBytesGauge() noexcept
+{
+    const uint64_t total = core_target_bytes + aux_target_bytes;
+    render_target_bytes_gauge.store(total, std::memory_order_relaxed);
+    if (counters != nullptr) counters->SetGauge(OWE_RC_RENDER_TARGET_BYTES, total);
+}
+
+void MetalRender::Impl::refreshRenderTargetBytesGauge()
+{
+    std::unordered_set<const void*> counted;
+    uint64_t                        bytes = 0;
+    for (const auto* table : { &targets, &depth_targets, &ms_targets, &ms_depth_targets }) {
+        for (const auto& [key, texture] : *table) {
+            (void)key;
+            if (texture == nil || ! counted.insert((__bridge const void*)texture).second) continue;
+            bytes += texture.allocatedSize;
+        }
+    }
+    core_target_bytes = bytes;
+    aux_target_bytes  = backdrop.allocatedBytes() + upscaler.allocatedBytes();
+    publishRenderTargetBytesGauge();
+}
+
+void MetalRender::Impl::syncAuxRenderTargetBytes() noexcept
+{
+    const uint64_t aux = backdrop.allocatedBytes() + upscaler.allocatedBytes();
+    if (aux != aux_target_bytes) {
+        aux_target_bytes = aux;
+        publishRenderTargetBytesGauge();
+    }
+}
+
+void MetalRender::Impl::refreshGeometryBufferBytesGauge()
+{
+    std::unordered_set<const void*> seen;
+    uint64_t                        bytes = 0;
+    const auto add = [&](id<MTLBuffer> buffer) {
+        if (buffer != nil && seen.insert((__bridge const void*)buffer).second) {
+            bytes += buffer.length;
+        }
+    };
+    for (const auto& pass : prepared) {
+        for (const auto buffer : pass.vertex_buffers) add(buffer);
+        add(pass.index_buffer);
+        for (const auto& ring : pass.dynamic_vertex_rings) {
+            for (const auto buffer : ring) add(buffer);
+        }
+        for (const auto buffer : pass.dynamic_index_ring) add(buffer);
+    }
+    geometry_buffer_bytes_gauge.store(bytes, std::memory_order_relaxed);
+    if (counters != nullptr) counters->SetGauge(OWE_RC_GEOMETRY_BUFFER_BYTES, bytes);
+}
+
+void MetalRender::Impl::publishEdrActiveGauge(bool active) noexcept
+{
+    if (edr_active_gauge) edr_active_gauge->store(active, std::memory_order_relaxed);
+    if (counters != nullptr) counters->SetGauge(OWE_RC_EDR_ACTIVE, active ? 1u : 0u);
 }
 
 void MetalRender::Impl::drainQueue()
@@ -2959,12 +3103,14 @@ void MetalRender::Impl::releasePresentation()
     present_vertices_flipped = nil;
     present_sampler          = nil;
     layer                    = nil;
+    publishEdrActiveGauge(false);
 }
 
 void MetalRender::Impl::prepareBackdrop()
 {
-    if (scaling_mode != WallpaperScalingMode::FIT_BLURRED) {
+    if (! WallpaperScalingModeHasBlurredBackdrop(scaling_mode)) {
         backdrop.release();
+        syncAuxRenderTargetBytes();
         return;
     }
     // Before the renderer has a device the pipelines wait for `buildPresentation`.
@@ -2972,6 +3118,7 @@ void MetalRender::Impl::prepareBackdrop()
     if (! backdrop.buildPipelines(device, drawable_format, composition_linear)) {
         LOG_ERROR("metal render: the blurred backdrop is off: %s", backdrop.error().c_str());
     }
+    syncAuxRenderTargetBytes();
 }
 
 std::array<float,3> MetalRender::Impl::linearBorder(const std::array<float,3>& encoded) {
@@ -2991,7 +3138,8 @@ void MetalRender::Impl::refreshDisplayOutput(Scene& scene) {
     composition_linear = scene.output_linear;
     if (scene.output_linear) {
         if (!display_output && layer != nil)
-            display_output = std::make_unique<MetalDisplayOutput>(layer, display_characteristics, display_changed,display_id);
+            display_output = std::make_unique<MetalDisplayOutput>(
+                layer, display_characteristics, display_changed, display_id, edr_active_gauge);
         if (display_output) {
             display_output->Request(scene.display_hdr && display_hdr_output_allowed);
             const float headroom = display_output->Headroom();
@@ -3008,6 +3156,7 @@ void MetalRender::Impl::refreshDisplayOutput(Scene& scene) {
     } else {
         display_output.reset();
     }
+    publishEdrActiveGauge(display_output && display_output->Extended());
     if (layer != nil && layer.pixelFormat != MTLPixelFormatInvalid) drawable_format = layer.pixelFormat;
     if (present_library != nil)
         (void)ensurePresentPipeline(drawable_format, TransferFor(drawable_format, scene.output_linear));
@@ -3181,7 +3330,7 @@ bool MetalRender::Impl::encodeComposition(id<MTLCommandBuffer> command,
     // The copy for the bars is made first, so the composition below can read it. It exists
     // while a composition has room to fill: the first frame that has none lets it go.
     bool draw_backdrop = false;
-    if (scaling_mode == WallpaperScalingMode::FIT_BLURRED) {
+    if (WallpaperScalingModeHasBlurredBackdrop(scaling_mode)) {
         if (layout.backdrop) {
             draw_backdrop = backdrop.buildPipelines(device, destination.pixelFormat, scene.output_linear) &&
                             backdrop.encodeMaking(command, output->second);
@@ -3189,6 +3338,7 @@ bool MetalRender::Impl::encodeComposition(id<MTLCommandBuffer> command,
             backdrop.releaseImages();
         }
     }
+    syncAuxRenderTargetBytes();
 
     MTLRenderPassDescriptor* present = [MTLRenderPassDescriptor renderPassDescriptor];
     present.colorAttachments[0].texture     = destination;
@@ -3759,6 +3909,7 @@ void MetalRender::Impl::resolveTargetSizes(Scene& scene)
     for (auto& [name, target] : scene.renderTargets) resolve(resolve, name, target);
     for (const auto& [target, resolved] : sizes) {
         if (resolved.state != TargetExtent::State::Ready) continue;
+        target->use_authored_resolution = !resolved.physical;
         if (resolved.physical) {
             target->width = int32_t(resolved.size.width);
             target->height = int32_t(resolved.size.height);
@@ -3766,6 +3917,16 @@ void MetalRender::Impl::resolveTargetSizes(Scene& scene)
             target->authored_width = int32_t(resolved.size.width);
             target->authored_height = int32_t(resolved.size.height);
             render::ResolveRenderScaledSize(*target, render_scale);
+        }
+        if (surface.max_dimension > 0 &&
+            (static_cast<uint32_t>(std::max(1, target->width)) > surface.max_dimension ||
+             static_cast<uint32_t>(std::max(1, target->height)) > surface.max_dimension)) {
+            const auto capped = render::CapRasterExtent(
+                { static_cast<uint32_t>(std::max(1, target->width)),
+                  static_cast<uint32_t>(std::max(1, target->height)) },
+                surface.max_dimension);
+            target->width  = static_cast<int32_t>(capped.width);
+            target->height = static_cast<int32_t>(capped.height);
         }
     }
 
@@ -4147,18 +4308,15 @@ void MetalRender::Impl::prepareOverwriteProof(const ScenePassDescription& desc, 
                                               const PositionAttribute& position) const
 {
     auto& proof = out.overwrite;
-    proof       = {};
+    proof = {};
     const auto& reflection = out.reflection;
-    if (! reflection.fragment_always_writes || ! reflection.vertex_position.has_value()) return;
-    // Nothing but the draw's own geometry may decide which texels it writes, and every channel
-    // of each one it writes is its fragment's.
-    if (desc.depth_only || desc.depth_test || desc.depth_write || desc.scene_depth_attachment ||
-        ! desc.write_alpha || desc.cull_mode != MetalCullMode::None ||
-        desc.viewport != std::array<float, 4> { 0.0f, 0.0f, 1.0f, 1.0f }) {
-        return;
-    }
+    if (!reflection.vertex_position) return;
     const auto blend = ToMetalBlendState(desc.blend, desc.alpha_rule, 1);
-    if (! BlendReplacesDestination(blend)) return;
+    const bool overwrite = reflection.fragment_always_writes && !desc.depth_only && !desc.depth_test &&
+        !desc.depth_write && !desc.scene_depth_attachment && desc.write_alpha &&
+        desc.cull_mode == MetalCullMode::None && desc.viewport == std::array<float, 4> {0, 0, 1, 1} &&
+        BlendReplacesDestination(blend);
+    if (!overwrite && reflection.framebuffer_slot < 0) return;
     if (out.dynamic_mesh || ! position.provided || position.stride == 0) return;
     if (position.format != "r32g32b32_sfloat" && position.format != "r32g32b32a32_sfloat") return;
     if (const auto& matrix = reflection.vertex_position->matrix; ! matrix.empty()) {
@@ -4216,7 +4374,8 @@ void MetalRender::Impl::prepareOverwriteProof(const ScenePassDescription& desc, 
         std::memcpy(proof.quad.corners[c].data(), bytes + at, 3 * sizeof(float));
     }
     proof.blends    = blend.blending_enabled;
-    proof.candidate = true;
+    proof.candidate = overwrite;
+    out.fetch_quad = reflection.framebuffer_slot >= 0 && IsRectangleSplitOnDiagonal(proof.quad);
 }
 
 bool MetalRender::Impl::passOverwritesTarget(std::size_t index, id<MTLTexture> attachment,
@@ -4233,6 +4392,7 @@ bool MetalRender::Impl::passOverwritesTarget(std::size_t index, id<MTLTexture> a
     // A draw that only shares its target's depth attachment tests nothing against it.
     if (index < pass_depths.size() && pass_depths[index] != nil && ! desc.shares_depth_attachment) return false;
     if (index < pass_reads_own_target.size() && pass_reads_own_target[index] != 0) return false;
+    if (pass.fetch_active) return false;
     if (index < video_plane_active.size() && video_plane_active[index] != 0) return false;
     if (proof.blends && ! HoldsOnlyFiniteValues(attachment.pixelFormat)) return false;
     // The viewport the encode loop sets is the whole image.
@@ -4754,8 +4914,180 @@ void MetalRender::Impl::abandonPooledTrades(Scene& scene)
     if (! pooled_trades.empty()) refreshPassTargets(scene);
 }
 
-void MetalRender::Impl::planFeedbackSwaps()
+namespace {
+
+bool FormatSupportsFramebufferFetch(MTLPixelFormat format)
 {
+    switch (format) {
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatRGBA16Float: return true;
+    default: return false;
+    }
+}
+
+MTLRenderPassDescriptor* AcquireRenderPassDescriptor(bool reuse_color_descriptor,
+                                                     MTLRenderPassDescriptor* __strong* color_descriptor,
+                                                     const ScenePassDescription& desc,
+                                                     id<MTLTexture> depth)
+{
+    const bool single_color = !desc.depth_only && desc.samples == 1;
+    if (!reuse_color_descriptor || !single_color) return [MTLRenderPassDescriptor renderPassDescriptor];
+    if (depth != nil) return [MTLRenderPassDescriptor renderPassDescriptor];
+    if (*color_descriptor == nil) *color_descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
+    return *color_descriptor;
+}
+
+} // namespace
+
+bool MetalRender::Impl::snapshotBindingsAllowFetch(std::size_t copy_index, std::size_t reader) const
+{
+    const auto& copy = descriptions[copy_index];
+    const auto& draw = descriptions[reader];
+    const auto& pass = prepared[reader];
+    if (!copy.draw_snapshot || !copy.enabled) return false;
+    if (copy.generate_mipmaps || !draw.enabled) return false;
+    if (!sorted_draws.empty() || draw.load_action != MetalLoadAction::Load) return false;
+    if (draw.samples != 1 || draw.depth_only) return false;
+    if (pass.dynamic_mesh || pass.program == nullptr) return false;
+    if (pass.program->hasVideoPlaneCandidate()) return false;
+    const int slot = pass.reflection.framebuffer_slot;
+    if (slot < 0 || pass.reflection.framebuffer_fragment.empty()) return false;
+    const auto slot_index = static_cast<std::size_t>(slot);
+    if (slot_index >= pass.texture_slots.size() || slot_index >= draw.texture_keys.size()) return false;
+    if (draw.texture_keys[slot_index] != copy.target_key) return false;
+    const auto& binding = pass.texture_slots[slot_index];
+    if (binding.vertex_texture >= 0 || binding.vertex_sampler >= 0) return false;
+    if (binding.fragment_texture < 0) return false;
+    if (slot_index < draw.cover_keys.size() && !draw.cover_keys[slot_index].empty()) return false;
+    return (draw.light_cookie_slots & (1u << slot)) == 0;
+}
+
+bool MetalRender::Impl::snapshotGeometryAllowsFetch(const Scene& scene, std::size_t copy_index, std::size_t reader) const
+{
+    const auto& copy = descriptions[copy_index];
+    const auto& draw = descriptions[reader];
+    const auto& pass = prepared[reader];
+    const auto slot_index = static_cast<std::size_t>(pass.reflection.framebuffer_slot);
+    if (pass.reflection.framebuffer_extent || pass.reflection.framebuffer_projected) {
+        const auto* spec = scene.FindRenderTarget(copy.target_key);
+        // Interpolating a projected UV can move a linear sample a fraction of a
+        // texel. Even on UNORM8 a threshold in the fragment can amplify that to 255.
+        if (!spec || !FramebufferPointSampler(spec->sample)) return false;
+        if (pass.texture_slots[slot_index].comparison) return false;
+    }
+    if (const auto& extent = pass.reflection.framebuffer_extent) {
+        const auto target = pass_targets[reader];
+        if (target.width != (*extent)[0] || target.height != (*extent)[1]) return false;
+    }
+    // Match the encoder's choice of indexed triangles or a non-indexed strip.
+    auto count = pass.vertex_count;
+    if (pass.index_buffer != nil && pass.index_count > 0) {
+        if (pass.draw_ranges.size() > 1) return false;
+        count = pass.draw_ranges.empty() ? pass.index_count : pass.draw_ranges.front().indexCount;
+    }
+    if (count != 3 && !pass.fetch_quad) return false;
+    if (!pass.reflection.framebuffer_projected) return true;
+    if (!pass.fetch_quad || draw.viewport != std::array<float, 4>{0, 0, 1, 1}) return false;
+    return draw.target_width == pass_targets[reader].width && draw.target_height == pass_targets[reader].height;
+}
+
+bool MetalRender::Impl::snapshotIsPrivateToReader(std::size_t copy_index, std::size_t reader, std::size_t slot) const
+{
+    const auto& key = descriptions[copy_index].target_key;
+    for (std::size_t j = 0; j < descriptions.size(); ++j) {
+        const auto& other = descriptions[j];
+        if (j != copy_index && other.target_key == key) return false;
+        if (other.source_key == key) return false;
+        for (std::size_t k = 0; k < other.texture_keys.size(); ++k) {
+            if (other.texture_keys[k] != key) continue;
+            if (j != reader || k != slot) return false;
+        }
+    }
+    return true;
+}
+
+// The reader must shade each covered sample at most once, or it might read a pixel
+// an earlier primitive of its own draw replaced.
+bool MetalRender::Impl::prepareFramebufferFetch(const Scene& scene, std::size_t copy_index, std::size_t reader)
+{
+    if (!snapshotBindingsAllowFetch(copy_index, reader) || !snapshotGeometryAllowsFetch(scene, copy_index, reader))
+        return false;
+    const auto slot_index = static_cast<std::size_t>(prepared[reader].reflection.framebuffer_slot);
+    if (!snapshotIsPrivateToReader(copy_index, reader, slot_index)) return false;
+    if (![device supportsFamily:MTLGPUFamilyApple1]) return false;
+    const auto format = pass_targets[reader].pixelFormat;
+    if (!FormatSupportsFramebufferFetch(format)) return false;
+
+    const auto& draw = descriptions[reader];
+    auto& pass = prepared[reader];
+    auto stages = pass.program->stages;
+    for (auto& stage : stages)
+        if (stage.kind == SceneMetalStageKind::Fragment) stage.source = pass.reflection.framebuffer_fragment;
+    MetalPipelineKey key {
+        .program_id = ProgramContentId(stages),
+        .vertex_layout_id = pass.vertex_layout_id,
+        .blend = ToMetalBlendState(draw.blend, draw.alpha_rule, 1),
+        .color_format = static_cast<MetalPixelFormat>(format),
+        .depth_format = pass_depths[reader] == nil ? MetalPixelFormat::Invalid : MetalPixelFormat::Depth32Float,
+        .depth_compare = draw.depth_test ? draw.depth_compare : MetalDepthCompare::Never,
+        .sample_count = 1, .write_alpha = draw.write_alpha, .depth_test = draw.depth_test, .depth_write = draw.depth_write,
+    };
+    std::string error;
+    pass.fetch_pipeline = MetalProgramCache::shared().pipelineFor(device, key, stages, pass.vertex_descriptor,
+                                                                  pipeline_archive_root, &error);
+    return pass.fetch_pipeline != nil;
+}
+
+void MetalRender::Impl::tryAttachFramebufferFetch(const Scene& scene, std::size_t copy,
+                                                  std::size_t reader, bool eligible)
+{
+    if (eligible && prepareFramebufferFetch(scene, copy, reader)) prepared[copy].fetch_reader = reader;
+}
+
+void MetalRender::Impl::markEmptyDynamicDrawNoop(std::size_t index, bool skip_empty_draws)
+{
+    if (!skip_empty_draws) return;
+    const auto& pass = prepared[index];
+    if (pass.index_count != 0 || pass.vertex_count != 0) return;
+    if (CanSkipEmptyDraw(descriptions[index], pass_depths[index] != nil)) noop_draws[index] = 1;
+}
+
+bool MetalRender::Impl::activateFramebufferFetch(std::size_t copy_index, id<MTLTexture> target,
+                                                 const uint8_t* uniform_base)
+{
+    const auto& pass = prepared[copy_index];
+    if (!pass.fetch_reader) return false;
+    auto& reader = prepared[*pass.fetch_reader];
+    reader.fetch_active = true;
+    if (reader.fetch_quad) {
+        const auto& proof = reader.overwrite;
+        std::array<float, 16> matrix { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+        if (proof.matrix_offset >= 0) {
+            reader.fetch_active = uniform_base != nullptr;
+            if (uniform_base)
+                std::memcpy(matrix.data(), uniform_base + reader.uniform_offset + proof.matrix_offset,
+                            sizeof(matrix));
+        }
+        reader.fetch_active = reader.fetch_active &&
+            QuadKeepsScreenCoordinates(proof.quad, matrix, target.width, target.height);
+    }
+    if (!reader.fetch_active) return false;
+    if (copy_index < pooled_copy_at.size() && pooled_copy_at[copy_index].first >= 0)
+        pooled_skipped.push_back(pooled_copy_at[copy_index]);
+    return true;
+}
+
+void MetalRender::Impl::planFeedbackSwaps(const Scene& scene)
+{
+    for (auto& pass : prepared) {
+        pass.fetch_pipeline = nil;
+        pass.fetch_reader.reset();
+        pass.fetch_active = false;
+    }
+    const bool tile_reads = ProgrammableBlendingSwitch().load(std::memory_order_relaxed);
+    const char* pin_override = std::getenv("WALLPAPER_MACHINE_FEEDBACK_PIN_CHECK");
+    const bool use_pins = pin_override == nullptr || std::string_view(pin_override) != "0";
     feedback_swaps.assign(descriptions.size(), FeedbackSwap {});
     frame_swaps.clear();
     opening_copies.clear();
@@ -4824,8 +5156,12 @@ void MetalRender::Impl::planFeedbackSwaps()
             continue;
         }
         // An image the reuse table keeps across frames keeps its texture too.
-        if (static_cache.PassSampled(i) || static_cache.PassSampled(reader)) continue;
+        // A delayed input can need the signature of an unpinned target. Its pixels are
+        // still redrawn each frame and its exclusive texture can safely change names.
+        const bool pinned = pinned_target_keys.contains(copy.source_key) || pinned_target_keys.contains(copy.target_key);
         if (reader < pass_reads_own_target.size() && pass_reads_own_target[reader] != 0) continue;
+        tryAttachFramebufferFetch(scene, i, reader, !pinned && tile_reads);
+        if (use_pins ? pinned : static_cache.PassSampled(i) || static_cache.PassSampled(reader)) continue;
 
         FeedbackSwap swap;
         for (std::size_t k = 0; k < descriptions.size(); ++k) {
@@ -4957,6 +5293,7 @@ void MetalRender::Impl::planCopyTrades(Scene& scene)
             copy.source_key.empty() || copy.source_key == copy.target_key || feedback_swaps[i].valid) {
             continue;
         }
+        if (prepared[i].fetch_reader.has_value()) continue;
         if (i < copy_elision.size() && copy_elision[i] != render::CopyElision::None) continue;
         const auto& source_key = copy.source_key;
         const auto& copy_key   = copy.target_key;
@@ -5180,7 +5517,10 @@ bool MetalRender::Impl::prepareDraw(Scene& scene, std::size_t index, PreparedPas
     if (desc.submesh_index >= mesh->Submeshes().size()) {
         return fail("a draw step names a submesh that does not exist");
     }
-    const auto& submesh  = mesh->Submeshes()[desc.submesh_index];
+    const auto& draw = mesh->Submeshes()[desc.submesh_index];
+    const auto* geometry = mesh->GeometryFor(draw);
+    if (geometry == nullptr) return fail("a draw step names an invalid geometry source");
+    const auto& submesh = *geometry;
     const auto* material = mesh->MaterialForSlot(desc.material_slot);
     if (material == nullptr || material->customShader.shader == nullptr) {
         return fail("a draw step lost its material");
@@ -5361,12 +5701,13 @@ bool MetalRender::Impl::prepareDraw(Scene& scene, std::size_t index, PreparedPas
     const bool dynamic_indices = mesh->Dynamic() && submesh.IndexCount() != 0 &&
         submesh.dynamic_indices.value_or(true);
     out.dynamic_mesh = dynamic_vertices || dynamic_indices;
-    const auto geometry_owner = mesh->SharesGeometryUpdates() ? mesh->GeometryStorage()
+    const bool shared_streams = mesh->SharesGeometryUpdates() || draw.geometry_source.has_value();
+    const auto geometry_owner = shared_streams ? mesh->GeometryStorage()
         : scene.reflection.requested && scene.reflection_enabled
             ? std::shared_ptr<const void>(scene.sceneGraph, mesh)
                                      : std::shared_ptr<const void>{};
     const GeometryKey geometry_key {reinterpret_cast<uintptr_t>(geometry_owner.get()),
-        desc.submesh_index, dynamic_vertices, dynamic_indices};
+        draw.geometry_source.value_or(desc.submesh_index), dynamic_vertices, dynamic_indices};
     std::shared_ptr<SharedGeometry> cached_geometry;
     if (geometry_owner) {
         if (const auto found = shared_geometry.find(geometry_key); found != shared_geometry.end())
@@ -5519,7 +5860,7 @@ bool MetalRender::Impl::prepareDraw(Scene& scene, std::size_t index, PreparedPas
                 return fail("index byte capacity overflowed");
             }
             out.index_count = static_cast<uint32_t>(count);
-            out.draw_ranges = submesh.DrawRanges();
+            out.draw_ranges = draw.DrawRanges();
             if (out.index_count > 0) {
                 out.index_buffer = cached_geometry ? cached_geometry->index :
                                    [device newBufferWithBytes:indices.Data()
@@ -5720,8 +6061,9 @@ bool MetalRender::Impl::installVideoPlaneDraw(Scene& scene, std::size_t index, P
     return true;
 }
 
-void MetalRender::Impl::pumpVideoPlaneVariants(Scene& scene, bool planes_enabled)
+bool MetalRender::Impl::pumpVideoPlaneVariants(Scene& scene, bool planes_enabled)
 {
+    bool changed = false;
     // ---- results that arrived since the last frame
     std::vector<VariantPipelineMailbox::Entry> arrived;
     if (variant_mailbox != nullptr) {
@@ -5743,10 +6085,12 @@ void MetalRender::Impl::pumpVideoPlaneVariants(Scene& scene, bool planes_enabled
         }
         // Adopted at a frame boundary, before anything in this frame is
         // encoded, so the switch happens between frames and never inside one.
+        const bool was_ready = pass.video_planes.ready;
         pass.variant_build = installVideoPlaneDraw(scene, entry.description_index, pass, *variant,
                                                    std::move(entry.pipelines))
                                  ? VariantBuild::Ready
                                  : VariantBuild::Refused;
+        changed |= pass.video_planes.ready != was_ready;
     }
 
     // ---- builds worth starting now
@@ -5754,7 +6098,7 @@ void MetalRender::Impl::pumpVideoPlaneVariants(Scene& scene, bool planes_enabled
     // Nothing at all while the feature is off: an optional pipeline that
     // nothing would select is pure cost, and creating it anyway is exactly the
     // "it is already compiled, so it is free" mistake.
-    if (! planes_enabled) return;
+    if (! planes_enabled) return changed;
 
     for (std::size_t i = 0; i < prepared.size() && i < descriptions.size(); ++i) {
         auto& pass = prepared[i];
@@ -5860,6 +6204,7 @@ void MetalRender::Impl::pumpVideoPlaneVariants(Scene& scene, bool planes_enabled
             });
         });
     }
+    return changed;
 }
 
 void MetalRender::Impl::updateVideoDemand(bool planes_enabled)
@@ -5924,7 +6269,10 @@ bool MetalRender::Impl::uploadDynamicMesh(PreparedPass& pass, const ScenePassDes
     if (desc.submesh_index >= mesh->Submeshes().size()) {
         return set_error("a draw step names a submesh that does not exist");
     }
-    auto& submesh = mesh->Submeshes()[desc.submesh_index];
+    const auto& draw = mesh->Submeshes()[desc.submesh_index];
+    const auto* geometry = mesh->GeometryFor(draw);
+    if (geometry == nullptr) return set_error("a draw step names an invalid geometry source");
+    const auto& submesh = *geometry;
     // Indexed or not is a property of the shape prepared, so both have to still
     // agree: a mesh that grew or lost an index stream would otherwise be
     // reinterpreted against storage built for the other shape.
@@ -5951,7 +6299,7 @@ bool MetalRender::Impl::uploadDynamicMesh(PreparedPass& pass, const ScenePassDes
             return set_error("a dynamic mesh's index count is not addressable");
         }
         pass.index_count = static_cast<uint32_t>(count);
-        pass.draw_ranges = submesh.DrawRanges();
+        pass.draw_ranges = draw.DrawRanges();
     } else {
         pass.vertex_count = static_cast<uint32_t>(submesh.GetVertexArray(0).VertexCount());
     }
@@ -5991,6 +6339,7 @@ bool MetalRender::Impl::uploadDynamicMesh(PreparedPass& pass, const ScenePassDes
             }
             pass.dynamic_vertex_capacities[i] = capacity;
             std::fill(uploaded_generation.begin(), uploaded_generation.end(), 0);
+            refreshGeometryBufferBytesGauge();
         }
         const auto& attributes = vertex.Attributes();
         if (! std::equal(attributes.begin(), attributes.end(),
@@ -6005,7 +6354,8 @@ bool MetalRender::Impl::uploadDynamicMesh(PreparedPass& pass, const ScenePassDes
         if (pass.dynamic_vertex_rings[i].empty()) continue;
         const std::size_t vertex_bytes = delta && indexed ? vertex.DrawnSizeOf() : vertex.DataSizeOf();
         if (vertex_bytes == 0) continue;
-        std::memcpy(pass.dynamic_vertex_rings[i][slot].contents, vertex.Data(), vertex_bytes);
+        auto* destination = static_cast<float*>(pass.dynamic_vertex_rings[i][slot].contents);
+        vertex.CopyTo({destination, vertex_bytes / sizeof(float)});
         dynamic_vertex_upload_bytes += vertex_bytes;
         if (mesh->SharesGeometryUpdates()) model_data_upload_bytes += vertex_bytes;
     }
@@ -6026,6 +6376,7 @@ bool MetalRender::Impl::uploadDynamicMesh(PreparedPass& pass, const ScenePassDes
             }
             pass.dynamic_index_capacity = capacity;
             std::fill(index_content.begin(), index_content.end(), IndexSlotContent {});
+            refreshGeometryBufferBytesGauge();
         }
         if (pass.index_count > 0 && index_bytes == 0) {
             return set_error("a dynamic mesh's index byte capacity overflowed");
@@ -6065,7 +6416,7 @@ void MetalRender::Impl::writeUniforms(Scene& scene, const ScenePassDescription& 
 
     auto&       writes = planes_active ? pass.video_planes.uniform_writes : pass.uniform_writes;
     std::size_t cursor = 0;
-    const auto  write  = [&](std::string_view name, const ShaderValue& value) {
+    const auto  write  = [&](std::string_view name, std::span<const float> value) {
         if (cursor == writes.size()) writes.emplace_back();
         auto& slot = writes[cursor++];
         if (slot.name != name) {
@@ -6161,14 +6512,12 @@ void MetalRender::Impl::writeUniforms(Scene& scene, const ScenePassDescription& 
                 planes.params.g_cr,
                 planes.params.b_cb,
             };
-            write(pass.video_planes.range_uniform,
-                  ShaderValue(std::span<const float>(range.data(), range.size())));
-            write(pass.video_planes.matrix_uniform,
-                  ShaderValue(std::span<const float>(matrix.data(), matrix.size())));
+            write(pass.video_planes.range_uniform, range);
+            write(pass.video_planes.matrix_uniform, matrix);
             const auto& uv_transform = planes.display_transform.matrix;
             const auto& uv_offset = planes.display_transform.offset;
-            write(pass.video_planes.uv_transform_uniform, ShaderValue(std::span<const float>(uv_transform)));
-            write(pass.video_planes.uv_offset_uniform, ShaderValue(std::span<const float>(uv_offset)));
+            write(pass.video_planes.uv_transform_uniform, uv_transform);
+            write(pass.video_planes.uv_offset_uniform, uv_offset);
         }
     }
 
@@ -6211,15 +6560,13 @@ void MetalRender::Impl::writeUniforms(Scene& scene, const ScenePassDescription& 
             static_cast<float>(width), static_cast<float>(height),
             static_cast<float>(width), static_cast<float>(height),
         };
-        write(WE_GLTEX_RESOLUTION_NAMES[i],
-              ShaderValue(std::span<const float>(resolution.data(), resolution.size())));
+        write(WE_GLTEX_RESOLUTION_NAMES[i], resolution);
         if (width > 0 && height > 0) {
             const std::array<float, 4> texel {
                 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height),
                 static_cast<float>(width), static_cast<float>(height),
             };
-            write(WE_GLTEX_TEXEL_NAMES[i],
-                  ShaderValue(std::span<const float>(texel.data(), texel.size())));
+            write(WE_GLTEX_TEXEL_NAMES[i], texel);
         }
     }
 
@@ -6237,6 +6584,7 @@ void MetalRender::Impl::computeDemandReasons(Scene& scene, rg::RenderGraph& grap
     // `UnknownInput` instead of contributing silence.
     uint32_t reasons              = 0;
     bool     saw_shader_pass      = false;
+    bool     saw_parallax_pass    = false;
     bool     understood_every_pass = true;
 
     const auto* updater       = scene.shaderValueUpdater.get();
@@ -6260,6 +6608,8 @@ void MetalRender::Impl::computeDemandReasons(Scene& scene, rg::RenderGraph& grap
                 reasons |= render::DynamicReason::TimeUniform;
             if ((varying & frame_varying_uniform::kAudio) != 0)
                 reasons |= render::DynamicReason::AudioUniform;
+            if ((varying & frame_varying_uniform::kParallax) != 0)
+                saw_parallax_pass = true;
             if ((varying & (frame_varying_uniform::kPointer | frame_varying_uniform::kParallax)) !=
                 0)
                 reasons |= render::DynamicReason::PointerUniform;
@@ -6325,7 +6675,8 @@ void MetalRender::Impl::computeDemandReasons(Scene& scene, rg::RenderGraph& grap
     if ((!saw_shader_pass && !only_clear) || !understood_every_pass) {
         reasons |= render::DynamicReason::UnknownInput;
     }
-    demand_reasons = reasons;
+    demand_reasons    = reasons;
+    has_parallax_pass = saw_parallax_pass;
 }
 
 /// Decides which copies this backend can reduce, by the shared
@@ -6442,6 +6793,7 @@ bool MetalRender::Impl::applySceneOptimizationSetting(Scene& scene, id<MTLComman
         optimization_applied = enabled;
         return true;
     }
+    AUTO_DELETER(vram_gauge, [this]() { refreshRenderTargetBytesGauge(); });
 
     // The whole plan, not just the flag: the copy plan decides which targets
     // exist at all, so turning the setting back on with only `enabled = true`
@@ -6498,7 +6850,7 @@ bool MetalRender::Impl::applySceneOptimizationSetting(Scene& scene, id<MTLComman
     if (! prepareDepthTargets()) return false;
     refreshPassTargets(scene);
     compileStaticCache(scene);
-    planFeedbackSwaps();
+    planFeedbackSwaps(scene);
     planPooledTrades(scene);
     planCopyTrades(scene);
     refreshPassTargets(scene);
@@ -6506,9 +6858,91 @@ bool MetalRender::Impl::applySceneOptimizationSetting(Scene& scene, id<MTLComman
     return true;
 }
 
+void MetalRender::Impl::collapsePrivateEffectChains(
+    const Scene& scene, std::vector<render::StaticPassDesc>& descs) const
+{
+    static const bool reuse_private_chains = [] {
+        const char* value = std::getenv("WALLPAPER_MACHINE_PRIVATE_CHAIN_REUSE");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    if (!reuse_private_chains) return;
+    const auto eligible = [&](std::size_t i) {
+        const auto& pass = descriptions[i];
+        const auto* target = scene.FindRenderTarget(pass.target_key);
+        if (target == nullptr || !target->allowReuse) return false;
+        if (target->carriesPreviousFrame || pass.target_key == scene_output_key) return false;
+        if (prepared[i].unproduced_input || descs[i].dynamic_reasons != 0) return false;
+        if (pass.samples != 1 || pass.depth_only) return false;
+        return !pass.reads_scene_depth && pass_depths[i] == nil;
+    };
+    for (const auto& [first, last] : PrivateEffectChains(descriptions, eligible)) {
+        const auto& a = descriptions[first].target_key;
+        const auto& b = descriptions[first + 1].target_key;
+        // Only the cache sees one logical target. Actual draws keep their attachments,
+        // inputs and order. Every writer still contributes its full per-frame sample.
+        for (std::size_t j = first; j <= last; ++j) {
+            descs[j].target = descriptions[last].target_key;
+            std::erase_if(descs[j].inputs, [&](const auto& input) { return input == a || input == b; });
+        }
+    }
+}
+
+void MetalRender::Impl::configureSceneOpeningReuse(std::vector<render::StaticPassDesc>& descs)
+{
+    if (!SceneOpeningReuseSwitch().load(std::memory_order_relaxed)) return;
+    auto opening = SceneOpeningReaders(descriptions, scene_output_key);
+    if (!opening) return;
+    // A dynamic scene must replay its opening each frame. If the whole scene can be
+    // retained, an independently invalidated reader would instead see the final image.
+    const bool dynamic_scene = std::any_of(
+        descs.begin() + opening->writer + 1, descs.end(), [&](const auto& pass) {
+            return pass.target == scene_output_key && pass.dynamic_reasons != 0;
+        });
+    const auto writer = opening->writer;
+    if (!dynamic_scene || !passClears(writer)) return;
+    if (descs[writer].dynamic_reasons != 0 || prepared[writer].dynamic_mesh) return;
+    if (!prepared[writer].reflection.active_texture_slots.empty() || pass_depths[writer] != nil) return;
+    const auto reject_reader = [&](std::size_t i) {
+        const auto& pass = descriptions[i];
+        // Layer composites already have exclusive storage for graph rebuilds.
+        // Restrict reuse to a fully initialized, single-sample colour image.
+        if (!std::string_view(pass.target_key).starts_with(WE_IMAGE_LAYER_COMPOSITE_PREFIX)) return true;
+        if (descs[i].dynamic_reasons != 0 || !passClears(i)) return true;
+        if (pass.samples != 1 || pass.depth_only) return true;
+        if (pass.reads_scene_depth || pass_depths[i] != nil) return true;
+        const auto writers = std::count_if(descs.begin(), descs.end(), [&](const auto& w) {
+            return w.target == pass.target_key;
+        });
+        return writers != 1 || std::erase(descs[i].inputs, scene_output_key) == 0;
+    };
+    std::erase_if(opening->readers, reject_reader);
+    if (!opening->readers.empty()) scene_opening = std::move(opening);
+}
+
+void MetalRender::Impl::foldSceneOpeningSamples(const uint8_t* uniform_base)
+{
+    if (!scene_opening) return;
+    const auto writer = scene_opening->writer;
+    const auto& pass = prepared[writer];
+    const auto& clear = descriptions[writer].clear_color;
+    const bool draws = passDraws(writer);
+    uint64_t opening_hash = render::StaticHashBytes(0xcbf29ce484222325ULL, clear.data(), sizeof(clear));
+    opening_hash = render::StaticHashMix(opening_hash, draws);
+    // Geometry is static for this graph. The clear, visibility and bytes bound to
+    // the textureless draw describe the pixels its readers actually sampled.
+    if (draws && pass.uniform_size != 0) {
+        opening_hash = render::StaticHashBytes(opening_hash, uniform_base + pass.uniform_offset, pass.uniform_size);
+    }
+    for (auto reader : scene_opening->readers) {
+        auto& sample = static_samples[reader];
+        sample.hash = render::StaticHashMix(sample.hash, opening_hash);
+    }
+}
+
 void MetalRender::Impl::compileStaticCache(Scene& scene)
 {
     static_cache.Reset();
+    scene_opening.reset();
     static_samples.clear();
     static_skip.assign(descriptions.size(), uint8_t { 0 });
     // Given back rather than forgotten: this runs again whenever the setting
@@ -6520,8 +6954,10 @@ void MetalRender::Impl::compileStaticCache(Scene& scene)
     }
     optimization_compiled = false;
     video_reuse = VideoReuseSwitch().load(std::memory_order_relaxed);
-    const bool audio_reuse = AudioReuseSwitch().load(std::memory_order_relaxed);
+    const bool audio_reuse    = AudioReuseSwitch().load(std::memory_order_relaxed);
+    const bool parallax_reuse = ParallaxReuseSwitch().load(std::memory_order_relaxed);
     audio_sampled.assign(descriptions.size(), uint8_t { 0 });
+    parallax_sampled.assign(descriptions.size(), uint8_t { 0 });
     if (! render::SceneOptimizationEnabled() && execution_order.empty()) return;
 
     const auto* updater = scene.shaderValueUpdater.get();
@@ -6578,9 +7014,19 @@ void MetalRender::Impl::compileStaticCache(Scene& scene)
                 else
                     reasons |= render::DynamicReason::AudioUniform;
             }
-            if ((varying & (frame_varying_uniform::kPointer | frame_varying_uniform::kParallax)) !=
-                0)
+            if ((varying & frame_varying_uniform::kPointer) != 0)
                 reasons |= render::DynamicReason::PointerUniform;
+            if ((varying & frame_varying_uniform::kParallax) != 0) {
+                // The parallax offset and `g_ParallaxPosition` this frame's uniforms
+                // carry are folded into the sample instead (`frameSample`), so the
+                // pass is redrawn exactly when its parallax state changed. The scene
+                // clock does not depend on this: `computeDemandReasons` still reports
+                // `PointerUniform` so pointer events wake an idle scene.
+                if (parallax_reuse && updater != nullptr)
+                    parallax_sampled[i] = 1;
+                else
+                    reasons |= render::DynamicReason::PointerUniform;
+            }
             if ((varying & frame_varying_uniform::kBones) != 0)
                 reasons |= render::DynamicReason::BoneUniform;
             for (const auto& key : desc.texture_keys) {
@@ -6632,6 +7078,10 @@ void MetalRender::Impl::compileStaticCache(Scene& scene)
         descs.push_back(std::move(out));
     }
 
+    if (render::SceneOptimizationEnabled() && !scene.transparent_sorting) {
+        collapsePrivateEffectChains(scene, descs);
+        configureSceneOpeningReuse(descs);
+    }
     static_cache.Compile(descs);
     if (!execution_order.empty()) static_cache.SetExecutionOrder(execution_order);
     static_samples.assign(descriptions.size(), render::StaticPassSample {});
@@ -6769,6 +7219,18 @@ render::StaticPassSample MetalRender::Impl::frameSample(Scene& scene, std::size_
                 hash = render::StaticHashMix(hash, audio.has_value() ? 1u : 2u);
                 hash = render::StaticHashMix(hash, audio.value_or(audio_unknown_serial));
             }
+            if (index < parallax_sampled.size() && parallax_sampled[index] != 0) {
+                // The parallax position and model displacement its uniforms were given
+                // this frame. A state the updater cannot vouch for is a new one every frame.
+                SceneCamera* original_active = scene.activeCamera;
+                if (desc.reflection_pass && scene.reflection.camera)
+                    scene.activeCamera = scene.reflection.camera.get();
+                const auto parallax = updater->ParallaxStateHash(
+                    desc.node, desc.material_slot, desc.camera_override);
+                scene.activeCamera = original_active;
+                hash = render::StaticHashMix(hash, parallax.has_value() ? 1u : 2u);
+                hash = render::StaticHashMix(hash, parallax.value_or(audio_unknown_serial));
+            }
         }
     }
 
@@ -6853,7 +7315,7 @@ render::StaticPassSample MetalRender::Impl::frameSample(Scene& scene, std::size_
     return sample;
 }
 
-bool MetalRender::Impl::planStaticSkips(Scene& scene)
+bool MetalRender::Impl::planStaticSkips(Scene& scene, const uint8_t* uniform_base)
 {
     if (static_skip.size() != descriptions.size()) {
         static_skip.assign(descriptions.size(), uint8_t { 0 });
@@ -6906,6 +7368,7 @@ bool MetalRender::Impl::planStaticSkips(Scene& scene)
         if (desc.reads_scene_depth) sample.hash = render::StaticHashMix(sample.hash, scene_depth_hash);
         static_samples[i] = sample;
     }
+    foldSceneOpeningSamples(uniform_base);
     static_cache.Plan(static_samples, static_skip);
 
     uint64_t skipped  = 0;
@@ -6924,6 +7387,10 @@ bool MetalRender::Impl::planStaticSkips(Scene& scene)
 bool MetalRender::Impl::compile(Scene& scene, rg::RenderGraph& graph)
 {
     releaseGraph();
+    AUTO_DELETER(vram_gauges, [this]() {
+        refreshRenderTargetBytesGauge();
+        refreshGeometryBufferBytesGauge();
+    });
     // The videos and carried targets a rebuild set aside and this graph does not
     // take back are the ones it no longer uses: closed with the compile, however it ends.
     AUTO_DELETER(held_videos, [this]() {
@@ -6968,7 +7435,13 @@ bool MetalRender::Impl::compile(Scene& scene, rg::RenderGraph& graph)
     // Lowered before the targets are allocated: a copy's destination may be a
     // name only the graph knows, and lowering is what declares it.
     std::string error;
-    if (! BuildScenePassDescriptions(scene, graph, descriptions, &error)) {
+    if (! BuildScenePassDescriptions(
+            scene, graph, descriptions,
+            ScenePassBuildOptions {
+                .error      = &error,
+                .tile_reads = render::SceneOptimizationEnabled() &&
+                              ProgrammableBlendingSwitch().load(std::memory_order_relaxed),
+            })) {
         return fail(std::move(error));
     }
 
@@ -7076,7 +7549,7 @@ bool MetalRender::Impl::compile(Scene& scene, rg::RenderGraph& graph)
     compileStaticCache(scene);
     shareTargetImages(scene);
     refreshPassTargets(scene);
-    planFeedbackSwaps();
+    planFeedbackSwaps(scene);
     planPooledTrades(scene);
     planCopyTrades(scene);
     refreshPassTargets(scene);
@@ -7324,6 +7797,7 @@ void MetalRender::Impl::refreshDrawOrder(Scene& scene)
 bool MetalRender::Impl::resizeTargets(Scene& scene)
 {
     if (! inited || ! graph_ready) return fail("there is no compiled graph to resize");
+    AUTO_DELETER(vram_gauge, [this]() { refreshRenderTargetBytesGauge(); });
 
     // What belongs to the targets, as `releaseGraph` drops it. Nothing that the passes own
     // goes: those are the cost a rebuild repeats.
@@ -7401,7 +7875,7 @@ bool MetalRender::Impl::resizeTargets(Scene& scene)
     compileStaticCache(scene);
     shareTargetImages(scene);
     refreshPassTargets(scene);
-    planFeedbackSwaps();
+    planFeedbackSwaps(scene);
     planPooledTrades(scene);
     planCopyTrades(scene);
     refreshPassTargets(scene);
@@ -7437,19 +7911,19 @@ WallpaperScalingLayout MetalRender::Impl::scalingLayout(const Scene& scene, uint
 bool MetalRender::Impl::usesDisplayFraming(const Scene& scene) const
 {
     return scene.hdr && !scene.display_sized && scene.resolution == SceneResolution::Display &&
-           scaling_mode != WallpaperScalingMode::FIT_BLURRED;
+           ! WallpaperScalingModeHasBlurredBackdrop(scaling_mode);
 }
 
 bool MetalRender::Impl::sdrRasterWindowApplies(const Scene& scene) const
 {
-    // Fit with the blurred backdrop samples the whole raster for its bands. A zoom below 1
+    // A blurred backdrop samples the whole raster for its bands. A zoom below 1
     // shows more of the canvas with every step, so it keeps the whole raster rather than
     // sizing the targets again on each one. MetalFX would upscale the window on another grid
     // than the whole raster's, and its filter reads across the window's edge: an upscaled
     // scene keeps the whole raster too.
     return sdr_window_enabled && ! scene.hdr && ! scene.display_sized &&
            scene.resolution == SceneResolution::Display &&
-           scaling_mode != WallpaperScalingMode::FIT_BLURRED && scaling_factor >= 1.0 &&
+           ! WallpaperScalingModeHasBlurredBackdrop(scaling_mode) && scaling_factor >= 1.0 &&
            ! (MetalUpscalingEnabled() && render::ResolveSceneRenderScale(scene) < 1.0) &&
            output_width > 0 && output_height > 0;
 }
@@ -7613,6 +8087,7 @@ bool MetalRender::init(const MetalRenderInitInfo& info)
         }
         if (! pImpl->buildPresentation()) return false;
         pImpl->poster.configure(device, info.wants_poster, info.poster_ready);
+        pImpl->publishEdrActiveGauge(layer.wantsExtendedDynamicRangeContent ? true : false);
         pImpl->inited = true;
         pImpl->last_error.clear();
         return true;
@@ -7630,6 +8105,7 @@ void MetalRender::destroy()
         pImpl->releasePresentation();
         pImpl->backdrop.release();
         pImpl->upscaler.release();
+        pImpl->syncAuxRenderTargetBytes();
         pImpl->present_pipelines.clear();
         pImpl->queue  = nil;
         pImpl->device = nil;
@@ -7683,6 +8159,7 @@ bool MetalRender::resetSurface(const MetalRenderInitInfo& info)
         pImpl->display_scale_factor = NormalizeScaleFactor(info.display_scale_factor);
         if (! pImpl->buildPresentation()) return false;
         pImpl->poster.configure(pImpl->device, info.wants_poster, info.poster_ready);
+        pImpl->publishEdrActiveGauge(layer.wantsExtendedDynamicRangeContent ? true : false);
         pImpl->static_cache.InvalidateAll();
         pImpl->inited     = true;
         pImpl->graph_ready = had_graph;
@@ -7848,6 +8325,8 @@ uint32_t MetalRender::ShaderUpdateDemandReasons() const
     return reasons;
 }
 
+bool MetalRender::HasParallaxPasses() const { return pImpl->has_parallax_pass; }
+
 void MetalRender::SetCounters(RendererCounters* counters)
 {
     // A report still in flight must not reach the counters being replaced.
@@ -7855,6 +8334,31 @@ void MetalRender::SetCounters(RendererCounters* counters)
     pImpl->present_feedback_armed = false;
     pImpl->counters = counters;
     pImpl->video.setCounters(counters);
+    if (counters != nullptr) {
+        counters->SetGauge(OWE_RC_RENDER_TARGET_BYTES,
+                           pImpl->render_target_bytes_gauge.load(std::memory_order_relaxed));
+        counters->SetGauge(OWE_RC_GEOMETRY_BUFFER_BYTES,
+                           pImpl->geometry_buffer_bytes_gauge.load(std::memory_order_relaxed));
+        const bool edr = pImpl->edr_active_gauge &&
+                         pImpl->edr_active_gauge->load(std::memory_order_relaxed);
+        counters->SetGauge(OWE_RC_EDR_ACTIVE, edr ? 1u : 0u);
+    }
+}
+
+uint64_t MetalRender::RenderTargetBytes() const noexcept
+{
+    return pImpl != nullptr ? pImpl->render_target_bytes_gauge.load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t MetalRender::GeometryBufferBytes() const noexcept
+{
+    return pImpl != nullptr ? pImpl->geometry_buffer_bytes_gauge.load(std::memory_order_relaxed) : 0;
+}
+
+bool MetalRender::SurfaceEDRActive() const noexcept
+{
+    return pImpl != nullptr && pImpl->edr_active_gauge &&
+           pImpl->edr_active_gauge->load(std::memory_order_relaxed);
 }
 
 WallpaperCursorMapping MetalRender::CursorMapping(const Scene& scene) const
@@ -8002,10 +8506,8 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
         // changes what its pass can consume. Nothing here compiles anything or
         // waits for a compile: it collects what finished and starts what is
         // now worth starting.
-        const std::size_t variants_before = impl.readyVariantCount();
-        impl.pumpVideoPlaneVariants(scene, planes_enabled);
-        if (planes_enabled != impl.video_planes_applied ||
-            impl.readyVariantCount() != variants_before) {
+        const bool variants_changed = impl.pumpVideoPlaneVariants(scene, planes_enabled);
+        if (planes_enabled != impl.video_planes_applied || variants_changed) {
             impl.updateVideoDemand(planes_enabled);
         }
 
@@ -8080,7 +8582,7 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
                 desc.clear_color = { scene.clearColor[0], scene.clearColor[1], scene.clearColor[2], 1.0f };
             }
         }
-        impl.planStaticSkips(scene);
+        impl.planStaticSkips(scene, uniform_base);
         // A frame that fails after the plan has already recorded this frame's
         // signatures must not leave those signatures behind: the next frame
         // would reuse a target the GPU never wrote.
@@ -8124,6 +8626,7 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
             return impl.fail(std::move(message));
         };
 
+        const bool skip_empty_draws = EmptyDrawSkipSwitch().load(std::memory_order_relaxed);
         // This frame's simulated geometry, into the storage this frame owns.
         // The simulation itself belongs to the shared runtime and has already
         // run; nothing here emits, ages or kills a particle, and a pass whose
@@ -8140,6 +8643,9 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
             if (! impl.uploadDynamicMesh(pass, impl.descriptions[i], &upload_error)) {
                 return abandon_frame(std::move(upload_error));
             }
+            // The counts have just been refreshed from the simulation, even on a ring-slot
+            // cache hit. An empty reader needs neither its draw nor its framebuffer snapshot.
+            impl.markEmptyDynamicDrawNoop(i, skip_empty_draws);
         }
 
         // Encodes the smaller levels of a mip-mapped target, once its last
@@ -8193,6 +8699,8 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
             std::vector<std::size_t>    joined;
         };
         OpenRenderPass open;
+        const bool reuse_color_descriptor = ColorDescriptorReuseSwitch().load(std::memory_order_relaxed);
+        MTLRenderPassDescriptor* color_descriptor = nil;
         const auto close_pass = [&open, &impl, gpu_labels]() {
             if (open.encoder != nil) {
                 if (gpu_labels) {
@@ -8291,6 +8799,7 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
             const auto& desc = impl.descriptions[i];
             if (! impl.pending_copy_trades.empty()) trade_copies_before(position);
             if (! impl.copy_restores.empty()) restore_sources_at(position);
+            if (pass.fetch_reader) impl.prepared[*pass.fetch_reader].fetch_active = false;
             if (!desc.enabled) continue;
             // A pooled copy whose last reader has been encoded gives its image
             // back. Any later use of it is a copy step, which ends the open
@@ -8317,6 +8826,7 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
             if (target == nil) continue;
 
             if (pass.kind == MetalPassKind::Copy) {
+                if (impl.activateFramebufferFetch(i, target, uniform_base)) continue;
                 // A copy the plan removed produces nothing: either its result
                 // has no consumer, or the destination now shares the source's
                 // texture and a byte-for-byte duplicate would change nothing.
@@ -8502,7 +9012,11 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
                                         desc.load_action == MetalLoadAction::Load &&
                                         impl.passOverwritesTarget(i, attachment, uniform_base);
                 const bool defer_stores = AttachmentStoreElisionSwitch().load(std::memory_order_relaxed);
-                MTLRenderPassDescriptor* descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
+                // Metal snapshots the descriptor when the encoder is created. A single
+                // color attachment has no resolve/depth state to carry between uses.
+                MTLRenderPassDescriptor* descriptor =
+                    AcquireRenderPassDescriptor(reuse_color_descriptor, &color_descriptor, desc, depth);
+                auto* color = descriptor.colorAttachments[0];
                 if (desc.depth_only) {
                     // A shadow caster: its target is the depth attachment, no colour.
                     descriptor.depthAttachment.texture     = target;
@@ -8510,8 +9024,8 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
                     descriptor.depthAttachment.storeAction = MTLStoreActionStore;
                     descriptor.depthAttachment.clearDepth  = desc.clear_depth;
                 } else {
-                    descriptor.colorAttachments[0].texture    = attachment;
-                    descriptor.colorAttachments[0].loadAction =
+                    color.texture    = attachment;
+                    color.loadAction =
                         opens_with_copy ? MTLLoadActionDontCare
                         : overwrites    ? MTLLoadActionClear
                                         : static_cast<MTLLoadAction>(desc.load_action);
@@ -8520,19 +9034,19 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
                     // of a multisampled one only while something reads them again, which is
                     // known when the render pass ends.
                     if (desc.samples > 1) {
-                        descriptor.colorAttachments[0].storeAction =
+                        color.storeAction =
                             defer_stores ? MTLStoreActionUnknown : MTLStoreActionStoreAndMultisampleResolve;
-                        descriptor.colorAttachments[0].resolveTexture = target;
+                        color.resolveTexture = target;
                         open.multisample_store_open = defer_stores;
                         if (! defer_stores) ++impl.frame_encodes.stored_multisample_attachments;
                     } else {
-                        descriptor.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        color.storeAction = MTLStoreActionStore;
                     }
                     const auto& clear = overwrites ? std::array<float, 4> {} : desc.clear_color;
-                    descriptor.colorAttachments[0].clearColor =
+                    color.clearColor =
                         MTLClearColorMake(clear[0], clear[1], clear[2], clear[3]);
                 }
-                if (descriptor.colorAttachments[0].loadAction == MTLLoadActionLoad ||
+                if (color.loadAction == MTLLoadActionLoad ||
                     (desc.depth_only && descriptor.depthAttachment.loadAction == MTLLoadActionLoad)) {
                     id<MTLTexture> loaded = desc.depth_only ? target : attachment;
                     ++impl.frame_encodes.loaded_passes;
@@ -8641,7 +9155,7 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
                 const bool planes_active =
                     i < impl.video_plane_active.size() && impl.video_plane_active[i] != 0;
                 id<MTLRenderPipelineState> pipeline =
-                    planes_active ? pass.video_planes.pipeline : pass.pipeline;
+                    pass.fetch_active ? pass.fetch_pipeline : planes_active ? pass.video_planes.pipeline : pass.pipeline;
                 if (pipeline != open.pipeline) {
                     [encoder setRenderPipelineState:pipeline];
                     open.pipeline = pipeline;
@@ -8740,6 +9254,8 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
                 for (std::size_t t = 0; t < active_slots.size(); ++t) {
                     const auto& slot = active_slots[t];
                     if (! slot.bound()) continue;
+                    if (pass.fetch_active && t == static_cast<std::size_t>(pass.reflection.framebuffer_slot))
+                        continue;
                     // The video slot on the direct path binds the decoder's own
                     // two planes, through the same binding plan reflection
                     // produced, in place of the one image the other program
@@ -9161,6 +9677,11 @@ MetalRender::FrameEncodeCountsForTests MetalRender::LastFrameEncodeCountsForTest
 
 void MetalRender::SetTargetSharingForTests(bool enabled) { TargetSharingSwitch().store(enabled); }
 
+bool MetalRender::SetColorDescriptorReuseForTests(bool enabled)
+{
+    return ColorDescriptorReuseSwitch().exchange(enabled);
+}
+
 void MetalRender::SetOverwriteLoadElisionForTests(bool enabled)
 {
     OverwriteLoadElisionSwitch().store(enabled);
@@ -9182,7 +9703,11 @@ std::vector<std::string> MetalRender::GpuPassLabelsForTests() const
 {
     return pImpl != nullptr ? pImpl->pass_labels : std::vector<std::string> {};
 }
+bool MetalRender::SetProgrammableBlendingForTests(bool enabled) { return ProgrammableBlendingSwitch().exchange(enabled); }
+
 void MetalRender::SetCopyTradesForTests(bool enabled) { CopyTradesSwitch().store(enabled); }
+bool MetalRender::SetSceneOpeningReuseForTests(bool enabled) { return SceneOpeningReuseSwitch().exchange(enabled); }
+bool MetalRender::SetSkipEmptyDrawsForTests(bool enabled) { return EmptyDrawSkipSwitch().exchange(enabled); }
 void MetalRender::SetSkipNoopDrawsForTests(bool enabled) { NoopDrawSkipSwitch().store(enabled); }
 void MetalRender::SetHiddenLayerWorkForTests(bool enabled) { HiddenLayerWorkSwitch().store(enabled); }
 void MetalRender::SetVideoReuseForTests(bool enabled) { VideoReuseSwitch().store(enabled); }
@@ -9192,6 +9717,7 @@ bool MetalRender::SetLayerLocalSignaturesForTests(bool enabled)
 }
 
 void MetalRender::SetAudioReuseForTests(bool enabled) { AudioReuseSwitch().store(enabled); }
+void MetalRender::SetParallaxReuseForTests(bool enabled) { ParallaxReuseSwitch().store(enabled); }
 
 int MetalRender::SetSdrFramingOverrideForTests(int forced)
 {
@@ -9208,18 +9734,7 @@ MetalRender::RasterWindowForTests MetalRender::RasterWindowStateForTests() const
 
 uint64_t MetalRender::RenderTargetBytesForTests() const
 {
-    if (pImpl == nullptr) return 0;
-    std::unordered_set<const void*> counted;
-    uint64_t                        bytes = 0;
-    for (const auto* table : { &pImpl->targets, &pImpl->depth_targets,
-                              &pImpl->ms_targets, &pImpl->ms_depth_targets }) {
-        for (const auto& [key, texture] : *table) {
-            (void)key;
-            if (texture == nil || ! counted.insert((__bridge const void*)texture).second) continue;
-            bytes += texture.allocatedSize;
-        }
-    }
-    return bytes + pImpl->backdrop.allocatedBytes() + pImpl->upscaler.allocatedBytes();
+    return RenderTargetBytes();
 }
 
 MetalLoadAction MetalRender::FirstSceneOutputLoadForTests() const {
@@ -9232,19 +9747,7 @@ MetalLoadAction MetalRender::FirstSceneOutputLoadForTests() const {
 }
 
 uint64_t MetalRender::GeometryBufferBytesForTests() const {
-    if (pImpl == nullptr) return 0;
-    std::unordered_set<const void*> seen;
-    uint64_t bytes = 0;
-    const auto add = [&](id<MTLBuffer> buffer) {
-        if (buffer != nil && seen.insert((__bridge const void*)buffer).second) bytes += buffer.length;
-    };
-    for (const auto& pass : pImpl->prepared) {
-        for (const auto buffer : pass.vertex_buffers) add(buffer);
-        add(pass.index_buffer);
-        for (const auto& ring : pass.dynamic_vertex_rings) for (const auto buffer : ring) add(buffer);
-        for (const auto buffer : pass.dynamic_index_ring) add(buffer);
-    }
-    return bytes;
+    return GeometryBufferBytes();
 }
 
 uint64_t MetalRender::ModelDataUploadBytesForTests() const {

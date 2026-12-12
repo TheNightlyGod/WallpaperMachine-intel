@@ -64,8 +64,10 @@ public:
     // that need its result allow and its buffer is not kept alive across unrelated
     // work; passes free to run in either order stay together by the target they write
     // (fewer render passes for a backend) and otherwise keep the order they were added
-    // in. The order is the same on every call and every run.
-    std::vector<NodeID>                topologicalOrder() const;
+    // in. Passing `in_place_copies` hints may change target grouping and therefore return
+    // a different valid dependency order than an unhinted call on the same graph; for the
+    // same hints, the order is identical on every call and every run.
+    std::vector<NodeID>                topologicalOrder(std::span<const NodeID> in_place_copies = {}) const;
     std::vector<std::vector<TexNode*>> getLastReadTexs(std::span<const NodeID>) const;
     std::vector<std::string>           getCarriedOverKeys(std::span<const NodeID>) const;
 
@@ -112,6 +114,11 @@ private:
     void      attachPayload(NodeID, std::unique_ptr<Pass>);
     void      connect(NodeID from, NodeID to);
     PassNode* createBookkeepingWriter();
+    DependencyGraph     buildPassDependencyGraph() const;
+    std::vector<NodeID> computeTopologicalOrder(std::span<const NodeID> in_place_copies) const;
+    void                applyInPlaceCopyTargetHints(std::span<const NodeID> in_place_copies,
+                                                    const std::unordered_map<std::string_view, size_t>& target_index,
+                                                    std::vector<size_t>& target_of) const;
 
     DependencyGraph                    m_dg;
     // Indexed by node id: the pass node / texture node / payload of that id, or null.

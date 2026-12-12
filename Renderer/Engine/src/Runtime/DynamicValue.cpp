@@ -343,6 +343,11 @@ std::function<void()> DynamicValue::listen(const std::function<void(const Dynami
     };
 }
 
+std::size_t DynamicValue::SubscriberCount() const {
+    if (!m_hub) return 0;
+    return std::ranges::count_if(m_hub->slots, [](const Hub::Slot& slot) { return slot.callback != nullptr; });
+}
+
 void DynamicValue::propagate() const {
     if (m_hub == nullptr || m_hub->slots.empty()) return;
     // Keep the hub alive even if a callback destroys this value, and leave the notification
@@ -391,32 +396,42 @@ bool DynamicValue::ChoiceMatches(const DynamicValue& choice, const std::string& 
     }
 }
 
-void DynamicValue::track(DynamicValue* other, bool as_vec3, bool read_now) {
+void DynamicValue::track(DynamicValue* other, std::size_t vector_lanes, bool read_now) {
     if (other == nullptr || other == this) return;
-    const auto take = [this, as_vec3](const DynamicValue& source) {
+    const auto take = [this, vector_lanes](const DynamicValue& source) {
         if (source.m_type == Null) {
             update();
-        } else if (!as_vec3 && m_condition.has_value()) {
+        } else if (vector_lanes == 0 && m_condition.has_value()) {
             // A choice read through a condition is a flag: true only while the choice is the
             // one the condition names.
             update(conditionHolds(source));
-        } else if (!as_vec3) {
+        } else if (vector_lanes == 0) {
             update(source);
         } else if (source.m_type == String) {
-            float lanes[3];
-            ReadNumberList(source.m_string, lanes, 3);
-            update(linalg::Vector3f(lanes[0], lanes[1], lanes[2]));
-        } else {
+            float lanes[4] {};
+            ReadNumberList(source.m_string, lanes, vector_lanes);
+            if (vector_lanes == 2) update(linalg::Vector2f(lanes[0], lanes[1]));
+            else if (vector_lanes == 3) update(linalg::Vector3f(lanes[0], lanes[1], lanes[2]));
+            else if (vector_lanes == 4) update(linalg::Vector4f(lanes[0], lanes[1], lanes[2], lanes[3]));
+        } else if (vector_lanes == 2) {
+            update(source.m_vec2);
+        } else if (vector_lanes == 3) {
             update(source.m_vec3);
+        } else if (vector_lanes == 4) {
+            update(source.m_vec4);
         }
     };
     if (read_now) take(*other);
     m_trackings.push_back(other->listen(take));
 }
 
-void DynamicValue::connect(DynamicValue* other, bool read_now) { track(other, false, read_now); }
+void DynamicValue::connect(DynamicValue* other, bool read_now) { track(other, 0, read_now); }
 
-void DynamicValue::connectVec3(DynamicValue* other, bool read_now) { track(other, true, read_now); }
+void DynamicValue::connectVec2(DynamicValue* other, bool read_now) { track(other, 2, read_now); }
+
+void DynamicValue::connectVec3(DynamicValue* other, bool read_now) { track(other, 3, read_now); }
+
+void DynamicValue::connectVec4(DynamicValue* other, bool read_now) { track(other, 4, read_now); }
 
 void DynamicValue::disconnect() {
     auto trackings = std::move(m_trackings);
@@ -430,6 +445,11 @@ void DynamicValue::disconnect() {
             LOG_ERROR("DynamicValue: ending a tracking failed");
         }
     }
+}
+
+void DynamicValue::Retire() {
+    disconnect();
+    if (auto hub = std::move(m_hub)) hub->slots.clear();
 }
 
 void DynamicValue::attachCondition(const ConditionInfo& condition) { m_condition = condition; }

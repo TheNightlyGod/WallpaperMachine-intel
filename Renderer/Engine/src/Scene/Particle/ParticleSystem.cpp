@@ -5,6 +5,8 @@
 #include "Scene/Scene.h"
 #include "Scene/SceneNode.h"
 #include "ParticleModify.h"
+#include "Runtime/DynamicValue.hpp"
+#include "Runtime/ScriptedDynamicValue.hpp"
 #include "Scene/SceneMesh.h"
 #include "Scene/SpecTexs.hpp"
 #include "Utils/Random.hpp"
@@ -58,6 +60,48 @@ std::span<const ParticleTrailHistory> ParticleInstance::Trails() const { return 
 std::vector<ParticleTrailHistory>&    ParticleInstance::TrailsVec() { return m_trails; };
 
 ParticleInstance::BoundedData& ParticleInstance::GetBoundedData() { return m_bounded_data; }
+
+struct ParticleSubSystem::RopeUvBinding {
+    RopeUvInputs inputs;
+    std::array<float, 3> lanes;
+    std::array<std::function<void()>, 3> ends;
+
+    RopeUvBinding(ParticleSubSystem& target, RopeUvInputs values, std::array<float, 3> authored)
+        : inputs(std::move(values)), lanes(authored) {
+        for (std::size_t lane = 0; lane < inputs.size(); ++lane) {
+            if (!inputs[lane]) continue;
+            const auto update = [this, &target, lane](const DynamicValue& now) {
+                lanes[lane] = now.getFloat();
+                target.SetRopeUv(lanes[0], lanes[1] != 0, lanes[2] != 0 && lanes[1] == 0);
+            };
+            update(*inputs[lane]);
+            ends[lane] = inputs[lane]->listen(update);
+        }
+    }
+
+    ~RopeUvBinding() {
+        for (const auto& end : ends) if (end) end();
+    }
+
+    void RetireScripts(std::vector<std::unique_ptr<DynamicValue>>& in_flight) {
+        for (auto& input : inputs) {
+            if (auto* script = dynamic_cast<ScriptedDynamicValue*>(input.get())) {
+                script->Retire();
+                in_flight.push_back(std::move(input));
+            }
+        }
+    }
+};
+
+void ParticleSubSystem::BindRopeUv(RopeUvInputs inputs, std::array<float, 3> authored) {
+    m_rope_uv_binding = std::make_unique<RopeUvBinding>(*this, std::move(inputs), authored);
+}
+
+void ParticleSubSystem::ReleaseRopeUvBindings(std::vector<std::unique_ptr<DynamicValue>>& in_flight) {
+    if (auto binding = std::move(m_rope_uv_binding)) binding->RetireScripts(in_flight);
+    for (const auto& child : m_children) child->ReleaseRopeUvBindings(in_flight);
+    for (const auto& mirror : m_mirrors) mirror->ReleaseRopeUvBindings(in_flight);
+}
 
 ParticleSubSystem::ParticleSubSystem(ParticleSystem& p, std::shared_ptr<SceneMesh> sm,
                                      uint32_t maxcount, double rate, u32 maxcount_instance,
@@ -694,11 +738,29 @@ void ParticleSubSystem::Advance(double dt, bool pause_emission, bool record_trai
         // Events create instances in the children only, but the count is read each
         // round so a growing list is never stepped past its end.
         m_local_live = m_local_emitting = false;
-        for (std::size_t next = 0; next != m_instances.size(); ++next) {
-            auto& instance = *m_instances[next];
+        const auto advance_one = [&](ParticleInstance& instance) {
             AdvanceInstance(instance, dt, m_time, recording, pause_emission, frame);
             m_local_live = m_local_live || (!instance.Particles().empty() && !instance.IsNoLiveParticle());
             m_local_emitting = m_local_emitting || (!instance.IsDeath() && instance.Emitting());
+        };
+        if (m_spawn_type == SpawnType::PARENT_INSTANCE) {
+            for (const auto& parent : m_parent_system->Instances()) {
+                if (m_instances.size() == parent->Index()) {
+                    m_instances.emplace_back(std::make_unique<ParticleInstance>());
+                    m_instances.back()->SetIndex(parent->Index());
+                }
+                auto& instance = *m_instances[parent->Index()];
+                if (!instance.GetBoundedData().parent || instance.Generation() != parent->Generation()) {
+                    instance.Refresh();
+                    instance.SetGeneration(parent->Generation());
+                    instance.GetBoundedData().parent = parent.get();
+                    BindInstance(instance);
+                    PrewarmInstance(instance, pause_emission);
+                }
+                advance_one(instance);
+            }
+        } else {
+            for (std::size_t next = 0; next != m_instances.size(); ++next) advance_one(*m_instances[next]);
         }
     };
     // Both control points and binding conversion share this frame. The ordinary
@@ -736,7 +798,12 @@ void ParticleSubSystem::AdvanceInstance(ParticleInstance& inst, double dt, doubl
         const bool in_range =
             bound.particle_idx >= 0 &&
             static_cast<std::size_t>(bound.particle_idx) < parent_slots.size();
-        if (in_range) {
+        if (m_spawn_type == SpawnType::PARENT_INSTANCE) {
+            bound.pos = bound.parent->GetBoundedData().pos;
+            if (frame != nullptr && frame->parent_to_local)
+                bound.pos = (*frame->parent_to_local * bound.pos.cast<double>()).cast<float>();
+            if (bound.parent->IsDeath()) inst.SetDeath(true);
+        } else if (in_range) {
             const Particle& parent_particle = parent_slots[static_cast<std::size_t>(bound.particle_idx)];
             Vec3 place = parent_particle.position.cast<double>();
             if (m_parent_system == nullptr || ! m_parent_system->WorldSpace())
@@ -844,7 +911,8 @@ void ParticleSubSystem::AdvanceInstance(ParticleInstance& inst, double dt, doubl
     const auto fire = [&](bool death, std::size_t slot) {
         for (auto& child : m_children) {
             const bool on_death = child->m_spawn_type == SpawnType::EVENT_DEATH;
-            if (child->m_spawn_type == SpawnType::STATIC || on_death != death) continue;
+            if (child->m_spawn_type == SpawnType::STATIC || child->m_spawn_type == SpawnType::PARENT_INSTANCE ||
+                on_death != death) continue;
             ParticleInstance* made = child->QueryNewInstance();
             if (made == nullptr) continue;
             auto& data            = made->GetBoundedData();
@@ -1116,10 +1184,11 @@ void ParticleSystem::QueueInstanceUpdate(std::string_view key) {
     InvalidateTimeDemand();
 }
 
-void ParticleSystem::RemoveLayer(std::string_view key) {
+void ParticleSystem::RemoveLayer(std::string_view key, std::vector<std::unique_ptr<DynamicValue>>* in_flight) {
     const auto found = m_layers.find(key);
     if (found == m_layers.end()) return;
     auto* system = found->second.system;
+    if (in_flight) system->ReleaseRopeUvBindings(*in_flight);
     std::erase(m_pending_updates, &found->second);
     m_layers.erase(found);
     std::erase_if(subsystems, [system](const auto& value) { return value.get() == system; });

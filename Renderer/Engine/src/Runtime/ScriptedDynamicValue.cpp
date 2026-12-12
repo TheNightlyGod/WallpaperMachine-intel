@@ -78,12 +78,11 @@ void ScriptedDynamicValue::reevaluate() {
     SceneRuntimeContext::OwnTextWrite own_text_write(*m_runtime, *this);
     auto result = m_program->Evaluate(m_runtime->hostContext(), *this);
     if (! m_program->Capabilities().update || result == nullptr) return;
-    // The text script that writes its own layer's text and returns nothing has
-    // decided the text: the current value would put the string it started with
-    // back over the write.
+    // A script that writes its own layer or material and returns nothing keeps that write;
+    // assigning the pre-call copy would advance Generation() and restore the old value.
     if (own_text_write.Written().has_value() && ! m_program->UpdateReturnedValue()) {
         DynamicValue::update(*own_text_write.Written());
-    } else {
+    } else if (m_program->UpdateReturnedValue()) {
         DynamicValue::update(*result);
     }
 }
@@ -136,6 +135,15 @@ void ScriptedDynamicValue::DispatchGeneralSettings(const ScriptHostContext& host
 
 void ScriptedDynamicValue::Destroy() {
     if (m_program != nullptr) m_program->Destroy();
+}
+
+void ScriptedDynamicValue::Retire() {
+    DynamicValue::Retire();
+    if (!m_registry.expired()) m_runtime->UnregisterScriptedValue(this);
+    m_registry.reset();
+    for (auto& [name, property] : m_script_properties) {
+        if (property) property->Retire();
+    }
 }
 
 } // namespace wallpaper

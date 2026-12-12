@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/download/v1.10.0/WallpaperMachine-1.10.0-x86_64.dmg"><img src="https://img.shields.io/badge/Download_for_Mac-free-0a84ff?style=for-the-badge&logo=apple&logoColor=white" height="36" alt="Download for Mac, free"></a>
+  <a href="https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest"><img src="https://img.shields.io/badge/Download_for_Mac-free-0a84ff?style=for-the-badge&logo=apple&logoColor=white" height="36" alt="Download for Mac, free"></a>
   &ensp;
   <a href="https://www.wallpapermachine.app/#app"><img src="https://img.shields.io/badge/Try_it_in_your_browser-live_demo-34c759?style=for-the-badge&logo=safari&logoColor=white" height="36" alt="Try the live demo in your browser"></a>
 </p>
@@ -73,7 +73,10 @@ Using [Homebrew](https://brew.sh)? One command does the first two steps:
 brew install --cask wallpapermachine
 ```
 
-A first-run guide takes it from there, and the app updates itself from then on.
+Using Nix? The [Nix guide](docs/nix.md) covers the flake package and declarative
+configuration with Home Manager or nix-darwin.
+
+A first-run guide takes it from there. The app checks for updates and asks before downloading.
 The [install guide](https://www.wallpapermachine.app/guides/install/) walks through
 every step with pictures.
 
@@ -110,10 +113,11 @@ without opening the window.
 | [**Energy**](docs/features/performance.md#energy-use) | Settings → Performance shows the power the app draws and, on a laptop, its share of a full charge per hour. Change a setting there and it compares before and after. Each installed wallpaper gets its own rating once it has been measured. |
 | [**Native**](docs/features/appearance.md) | Light, dark and your accent colour, like the rest of macOS, in English, [简体中文, 繁體中文, 日本語, 한국어 or Português](docs/features/control-panel.md#language). |
 | [**Import**](docs/features/control-panel.md#downloads-and-import) | Bring the Wallpaper Engine folders you already have, or your own videos and pictures. Drop them on the library or the Dock icon, or use Import; the app copies them and leaves the originals alone. |
+| [**Linked folders**](docs/features/linked-folders.md) | Link a folder of your own wallpapers once: what you add to it shows up in the library, and with **Mirror deletions** on what you delete from it leaves too. |
 | [**Keep your setup**](docs/features/backup-restore.md#local-backup-and-restore) | Export settings and retained files, optionally the whole wallpaper library; preview conflicts before a recoverable restore at the next launch. Sign-ins and passwords stay on this Mac. |
 | [**External drive**](docs/features/library-location.md) | Keep the wallpaper library and downloads on an external drive or in another folder, and move them back to this Mac at any time. Settings and Steam sign-ins stay on this Mac. |
 | [**Picture placement**](docs/features/wallpaper-properties.md#image-placement) | Drag, position and zoom imported pictures and saved pixiv pages separately for each display, without changing the original image. |
-| [**Desktop widgets**](docs/features/desktop-widgets.md) | Put clocks (digital, analog or another city's), dates (in other calendars too), a month calendar, notes, countdowns, a greeting, the battery level and the next sunrise or sunset on the desktop over any wallpaper, and keep them when the wallpaper changes. Drag them into place on each display, and choose their size, typeface, weight, colour and format. |
+| [**Desktop widgets**](docs/features/desktop-widgets.md) | Put clocks (digital, analog or another city's), dates (in other calendars too), a month calendar, notes, countdowns, a greeting, the battery level and the next sunrise or sunset on the desktop over any wallpaper, and keep them when the wallpaper changes. Start from a ready-made widget (a big clock, a clock over its date, world clocks, a lunar date and more) or a blank one; on a large canvas of each display, drag them into place and resize or turn them by their handles, with the controls of the one picked beside the canvas; style them: any installed font, italic, letter spacing and case, a colour or a gradient, an outline, a glow, a shadow of any colour and direction, a background plate and a tilt, or a ready-made style such as Neon or Glass; clocks can stack their numbers or drop AM/PM, and clock faces can show numbers or minute ticks. |
 | [**Out of sight, paused**](docs/architecture.md#desktop-wallpaper-windows-and-private-api-handling) | A covered display stops its own wallpaper, and sleep or lock pauses them all. [Playback rules](docs/features/performance.md#playback) can also pause or mute them while another app plays sound, while any other app or one you choose is in front, while an app you choose is running, when the battery is low, in Low Power Mode, when the Mac runs hot, during a Focus, or once nobody has touched the keyboard, mouse or trackpad for a while. With several displays, you can also keep only the one you are using playing. Your own pause stays yours. |
 | [**Automation**](docs/features/automation.md) | Weekday and time schedules, local sunrise/sunset calculations, light/dark appearance choices, [a different wallpaper for each desktop](docs/features/spaces.md), and temporary Focus wallpapers or playlists. Keyboard shortcuts, Shortcuts, Siri, Spotlight and links can control playback, mute every wallpaper, pick a random wallpaper, and apply wallpapers, saved playlists or property presets. |
 | [**Lock screen**](docs/features/lock-screen.md) | Scene, video, web and still wallpapers can animate the lock screen too. Experimental and off by default. |
@@ -132,19 +136,16 @@ without opening the window.
   gh attestation verify WallpaperMachine-*-x86_64.dmg --repo TheNightlyGod/WallpaperMachine-intel
   ```
 - **No tracking.** The app goes online for what you ask of it: Steam for the
-  Workshop, pixiv when you open it, GitHub for update checks, and, only if you turn
+  Workshop, pixiv when you open it, our website (or GitHub) for update checks, and, only if you turn
   on [Send performance data](docs/features/telemetry.md), one small report a day
   with load times, frame rates and your Mac's model. That report has no names, files
   or account details, and turning it off deletes what was sent. Apart from that,
   the app sends a [daily count](docs/features/telemetry.md#daily-active-count) that
   it ran that day, with its version and no install ID, so we know how many Macs use
   it. Sign-ins and passwords stay on your Mac.
-- **Updates it can check.** The built-in updater installs only a disk image whose
-  SHA-256 matches the release; one it can't verify is
-  [refused, never installed unchecked](docs/features/updates.md#downloading).
-  Where GitHub can't be reached, as in mainland China without a VPN, it fetches the
-  same files through [public GitHub download proxies](docs/features/updates.md#what-a-check-reads),
-  which can't change what installs.
+- **Signed updates.** Sparkle checks WallpaperMachine’s signed feed and verifies the
+  archive before extraction. Updates come through our website with GitHub as a backup;
+  [you choose when to download and restart](docs/features/updates.md).
 - **Actively maintained.** New versions ship often, and every one is written up
   in the [changelog](CHANGELOG.md), in English and 简体中文.
 - **Problems get a real path.** **Not working? Report on GitHub** in any
@@ -232,8 +233,8 @@ or [build it from the source](#open-source-free-to-build). The build is signed,
 and releases after 1.8.2 support our Intel build packaging. The
 [install guide](https://www.wallpapermachine.app/guides/install/) walks through
 it, from the download to the first-run guide. From then on the app checks for
-new versions itself and, where it can replace its own copy, offers
-**Restart to Update**. A copy installed with Homebrew updates itself the same way.
+new versions itself. Choose the version in the menu bar to read its notes and install it.
+A copy installed with Homebrew offers the same update.
 
 </details>
 
@@ -310,6 +311,37 @@ no code needed ([how it reaches the app](docs/localization.md#contributing-trans
 | [LICENSING.md](LICENSING.md) | License, code origin, Priority Support and component licenses |
 | [SPONSORS.md](SPONSORS.md) | Sponsoring on Open Collective, Priority Support and other ways to help |
 | [AGENTS.md](AGENTS.md) | Rules for agents working in this repository |
+
+## Also from MMFoundation.
+
+<!-- MMFoundation's other Mac app. The icon is the one on MMFoundation's GitHub profile
+     (MMFoundation/.github, profile/assets) and the sentence follows OhMyShot's README and
+     repository description: change them together. README.md, README.zh-CN.md, README.ko.md and
+     README.pt-BR.md carry the same block; the website link goes to its Chinese pages from Chinese. -->
+<p align="center">
+  <a href="https://www.ohmyshot.org">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/MMFoundation/.github/main/profile/assets/ohmyshot-dark.png">
+      <img src="https://raw.githubusercontent.com/MMFoundation/.github/main/profile/assets/ohmyshot-light.png" width="72" height="72" alt="OhMyShot app icon">
+    </picture>
+  </a>
+</p>
+
+<h3 align="center"><a href="https://www.ohmyshot.org">OhMyShot</a></h3>
+
+<p align="center">
+  A native macOS capture tool from the people who make WallpaperMachine: screenshots, recordings,
+  annotation, pins and on-device OCR, built to cost nothing while it waits in the menu bar.
+  Free and open source, like WallpaperMachine.
+</p>
+
+<p align="center">
+  <a href="https://github.com/MMFoundation/OhMyShot/releases/latest"><img src="https://img.shields.io/badge/Download_OhMyShot-free-3D7FEA?style=for-the-badge&logo=apple&logoColor=white" height="28" alt="Download OhMyShot, free"></a>
+</p>
+
+<p align="center">
+  <sub>macOS 26 Tahoe or later&ensp;·&ensp;Apple silicon&ensp;·&ensp;<a href="https://www.ohmyshot.org">Website</a>&ensp;·&ensp;<a href="https://github.com/MMFoundation/OhMyShot">Source on GitHub</a></sub>
+</p>
 
 ## Sponsors. On Open Collective.
 

@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// One icon button of the Now Playing bar: previous, play or pause, next, the playlist, Recently
-/// used.
+/// One icon button of the Now Playing bar: previous, play or pause, next, random, the playlist,
+/// Recently used.
 ///
 /// Its label is both the tooltip and what VoiceOver reads, so a button never says one thing and does
 /// another; the play button's label changes with what pressing it does.
@@ -55,7 +55,7 @@ private struct NowPlayingControlBody: View {
       .foregroundStyle(theme.surface.text.color)
       .frame(maxWidth: .infinity, minHeight: 28)
       .background(fill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-      .opacity(isEnabled ? 1 : 0.32)
+      .panelDisabledOpacity(isEnabled)
       .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
       .onHover { isHovering = $0 }
   }
@@ -67,13 +67,24 @@ private struct NowPlayingControlBody: View {
   }
 }
 
-/// The wallpaper's still over a quiet well with a picture glyph, which shows until the still has
-/// loaded or when it cannot be: small in the Now Playing bar, wide in its details.
-struct NowPlayingCover: View {
+/// The stamped still and an optional preview share the well's frame, clipping and border.
+struct NowPlayingCover<Preview: View>: View {
   let source: PanelImageSource?
   let width: CGFloat
   let height: CGFloat
-  var cornerRadius: CGFloat = 8
+  let cornerRadius: CGFloat
+  let preview: Preview
+
+  init(
+    source: PanelImageSource?, width: CGFloat, height: CGFloat, cornerRadius: CGFloat = 8,
+    @ViewBuilder preview: () -> Preview = { EmptyView() }
+  ) {
+    self.source = source
+    self.width = width
+    self.height = height
+    self.cornerRadius = cornerRadius
+    self.preview = preview()
+  }
 
   @Environment(\.panelTheme) private var theme
 
@@ -85,6 +96,7 @@ struct NowPlayingCover: View {
         .font(.system(size: min(width, height) * 0.34))
         .foregroundStyle(theme.surface.faint.color)
       PanelImage(source: source, pointSize: max(width, height), contentMode: .fill)
+      preview
     }
     .frame(width: width, height: height)
     .clipShape(shape)

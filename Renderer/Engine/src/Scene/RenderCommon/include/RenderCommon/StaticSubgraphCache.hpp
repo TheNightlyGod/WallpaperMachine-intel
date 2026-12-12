@@ -218,6 +218,24 @@ private:
     void orderTargets();
     void updateInputVersions();
 
+    /// One signature group's signing state for the frame Plan is planning.
+    struct GroupSigning
+    {
+        std::span<const StaticPassSample> samples;
+        std::size_t group { 0 };
+        bool compound { false };
+        uint64_t signature { 0 };
+    };
+
+    void signGroup(GroupSigning& signing);
+    void mixWriters(GroupSigning& signing, const Target& target) const;
+    void mixInputs(GroupSigning& signing, const Target& target) const;
+    static bool reusable(const Target& target);
+    void decideSkips(std::span<uint8_t> out_skip);
+    bool previousInputChanged(const Target& target) const;
+    bool delayedInputChanged() const;
+    void commitSignatures();
+
     struct InputUse
     {
         std::size_t source;

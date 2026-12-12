@@ -1,16 +1,13 @@
 import SwiftUI
 
 extension TargetDisplayOption {
-  /// The display as the menu lists it. A mirror or a disabled display says so, and a mirror's word
+  /// The full display title for help and VoiceOver. A mirror or a disabled display says so, and a mirror's word
   /// wins when it is both; they are whole phrases so a language can place the word where it
   /// belongs.
   @MainActor
-  var menuLabel: String { label(naming: title) }
+  var fullLabel: String { label(naming: title) }
 
-  /// The display as the toolbar button names it, which has room for little more than a name: the
-  /// screen's name without the renderer's `(id - Role)` group, unless another display has the
-  /// same name, when only the full title tells them apart. The menu, the help and VoiceOver keep
-  /// the full title.
+  /// The button and menu use the screen name unless two displays need the full title to tell them apart.
   @MainActor
   func shortLabel(among displays: [TargetDisplayOption]) -> String {
     let name = Self.name(of: title)
@@ -18,15 +15,31 @@ extension TargetDisplayOption {
     return label(naming: isShared ? title : name)
   }
 
-  /// A display title without the renderer's trailing `(id - Role)` group (`Studio Display
+  /// Menu item text: the display's short label, followed by its currently applied wallpaper title
+  /// when enabled, independent and showing one (capped so a long title never widens the menu).
+  @MainActor
+  func menuLabel(among displays: [TargetDisplayOption]) -> String {
+    let base = shortLabel(among: displays)
+    guard isSelectable, let title = wallpaperTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !title.isEmpty
+    else { return base }
+    return "\(base) · \(Self.abbreviatedWallpaperTitle(title))"
+  }
+
+  /// Caps a wallpaper title for a menu item while keeping short titles unchanged.
+  static func abbreviatedWallpaperTitle(_ title: String, limit: Int = 40) -> String {
+    guard title.count > limit else { return title }
+    let prefix = title.prefix(max(1, limit - 1)).trimmingCharacters(in: .whitespaces)
+    return "\(prefix)…"
+  }
+
+  /// A display title without the renderer's trailing `(id)` or `(id - Role)` group (`Studio Display
   /// (2 - Primary)` is `Studio Display`). A title without one, or with nothing in front of it, is
   /// returned as it is.
   static func name(of title: String) -> String {
     let trimmed = title.trimmingCharacters(in: .whitespaces)
-    guard trimmed.hasSuffix(")"), let open = trimmed.lastIndex(of: "("),
-      trimmed[open...].contains(" - ")
-    else { return title }
-    let name = trimmed[..<open].trimmingCharacters(in: .whitespaces)
+    guard let suffix = trimmed.firstMatch(of: #/ \([0-9]+(?: - [^()]+)?\)$/#) else { return title }
+    let name = trimmed[..<suffix.range.lowerBound].trimmingCharacters(in: .whitespaces)
     return name.isEmpty ? title : name
   }
 
@@ -62,7 +75,9 @@ struct TargetDisplayPicker: View {
     Menu {
       Picker(selection: selection) {
         ForEach(displays) { display in
-          Text(verbatim: display.menuLabel).tag(display.id).disabled(!display.isSelectable)
+          Text(verbatim: display.menuLabel(among: displays))
+            .tag(display.id)
+            .disabled(!display.isSelectable)
         }
       } label: {
         Text("Target display")
@@ -94,7 +109,7 @@ struct TargetDisplayPicker: View {
     .disabled(controller.isStoreBusy)
     .help(helpText(current, desktop: desktop))
     .accessibilityLabel(Text(verbatim: L("Target display")))
-    .accessibilityValue(Text(verbatim: [current?.menuLabel, desktop].compactMap { $0 }.joined(separator: ", ")))
+    .accessibilityValue(Text(verbatim: [current?.fullLabel, desktop].compactMap { $0 }.joined(separator: ", ")))
     .accessibilityIdentifier("target-display")
   }
 
@@ -103,13 +118,13 @@ struct TargetDisplayPicker: View {
     let purpose = desktop.map { L("Wallpapers you apply go to \($0) of this display") }
       ?? L("Wallpapers you apply go to this display")
     guard let current else { return purpose }
-    return "\(current.menuLabel)\n\(purpose)"
+    return "\(current.fullLabel)\n\(purpose)"
   }
 
   /// The desktop the person is on, while the display keeps a wallpaper for each desktop.
   private func desktopName(of display: TargetDisplayOption) -> String? {
     let state = controller.automationState(for: display.id)
-    guard state.mode == .spaces, let current = state.currentDesktop,
+    guard state.usesSpaces, let current = state.currentDesktop,
       let desktop = state.desktops.first(where: { $0.id == current })
     else { return nil }
     return L("Desktop \(desktop.number)")
@@ -119,7 +134,7 @@ struct TargetDisplayPicker: View {
   /// Settings › Displays.
   private func desktopsToggle(_ display: TargetDisplayOption) -> some View {
     let state = controller.automationState(for: display.id)
-    let isOn = state.mode == .spaces
+    let isOn = state.usesSpaces
     return Toggle(
       isOn: Binding(
         get: { isOn },

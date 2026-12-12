@@ -8,7 +8,8 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     enum Prompt: String { case password = "Steam password", guardCode = "Steam Guard code" }
     enum SteamGuardChallenge { case mobileApproval, authenticatorCode, emailCode }
     enum WallpaperEngineOwnership: String { case unknown, owned, notOwned }
-    private(set) var wallpaperEngineOwnership = WallpaperEngineOwnership.unknown
+    /// A SteamCMD run never asks Steam about the license, so it cannot tell; the QR client can.
+    var wallpaperEngineOwnership: WallpaperEngineOwnership { .unknown }
     /// Coarse step of a run for compact surfaces such as the tile ring; `status` carries the
     /// full sentence. Bytes only move during `transferring`; `finishing` covers SteamCMD's
     /// close and the validation/import that follows it.
@@ -53,13 +54,12 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     private struct RunState {
         var pauseRequested = false
         var discardPartialRequested = false
-        var readingLicense = false
-        var licenseIsActive = false
         /// The method this pass's output has named for Steam Guard so far (the email wording, or the
         /// mobile app's), which a later code prompt is read by: the prompt's own words do not say.
         var steamGuardMethod: SteamGuardChallenge?
         /// A Steam Guard code was submitted in this pass and Steam has not answered yet.
         var steamGuardAnswered = false
+        var attemptingSavedSignIn = false
         var cachedCredentialsRejected = false
         var assetsDownloadCompleted = false
         /// The folder SteamCMD named when it finished the shared assets' depot, as it printed it.
@@ -132,13 +132,10 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     private(set) var errorMessage: String?
     private(set) var downloadedID: String?
     /// What a run fetches: one Workshop item (a preset's base wallpaper comes along in a second
-    /// pass), the shared scene assets, or nothing. A sign-in-only run signs in, checks ownership,
-    /// and downloads nothing; the welcome guide and Settings use it to verify an account and save
-    /// its sign-in ahead of any download.
+    /// pass), or the shared scene assets.
     enum RunKind: Equatable {
         case item(String)
         case assets
-        case signInOnly
 
         var itemID: String? {
             if case .item(let id) = self { return id }
@@ -148,7 +145,6 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     /// The kind of the current or last run; nil before the first.
     private(set) var runKind: RunKind?
     var isInstallingAssets: Bool { runKind == .assets }
-    var isSigningInOnly: Bool { runKind == .signInOnly }
     private(set) var savedAccount: String?
     private(set) var sessionWarning: String?
     @ObservationIgnored private let sessionDirectory: URL
@@ -168,6 +164,8 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     /// SteamCMD ended before Steam accepted the sign-in, without a word from Steam about why:
     /// no rejected password or code, no failure reason. An outdated SteamCMD ends this way.
     private(set) var endedBeforeSignInUnexplained = false
+    /// Steam reported that it is limiting sign-ins (`SteamCMDReportedFailure.rateLimited`).
+    private(set) var endedByRateLimit = false
     /// What SteamCMD printed before the last run failed, redacted (`SteamCMDFailureLog`); nil after
     /// a run that did not fail.
     @ObservationIgnored private(set) var failureOutput: String?
@@ -203,24 +201,11 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     /// SteamCMD exits with this status when it wants to be started again after updating itself.
     nonisolated private static let restartStatus: Int32 = 42
     nonisolated private static let maximumRestarts = 4
-    private static let failurePattern = try! NSRegularExpression(pattern: #"(?:failed|error!?)\s*\(([^)\r\n]+)\)"#)
-
-    /// The parenthesised reason SteamCMD gives a failure, such as `Timeout` in `failed (Timeout)`.
-    private static func failureReason(in output: String) -> String? {
-        guard let match = failurePattern.firstMatch(in: output, range: NSRange(output.startIndex..., in: output)),
-              let range = Range(match.range(at: 1), in: output) else { return nil }
-        return String(output[range])
-    }
-
     /// Wallpaper Engine's content depot: the Windows application with its `assets` folder (about
     /// 800 MB on disk). The shared assets come from this depot alone. `app_update` on the whole
     /// app also brought whatever Steam ties to the account (DLC, and in one report tens of
     /// gigabytes it would not name), only to keep the `assets` folder.
     nonisolated static let sceneAssetsDepotID = "431961"
-    /// "Downloading depot 431961 (788 MB) ..." or "(241 files, 788 MB)": the size Steam gives it.
-    nonisolated private static let depotSizePattern = try! NSRegularExpression(pattern: #"downloading depot \d+ \((?:[^)]*,\s*)?(\d+(?:\.\d+)?)\s*(kb|mb|gb)\)"#)
-    /// "Depot download complete : "<folder>" (…)": the folder, as SteamCMD prints it.
-    private static let depotFolderPattern = try! NSRegularExpression(pattern: #""([^"]+)""#)
     nonisolated private static let sessionLock = NSLock()
 
     init(sessionDirectory: URL = ClientPaths.steamSessionURL(),
@@ -298,16 +283,6 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
         }
     }
 
-    /// Signs in, checks ownership, and quits using the same password and Steam Guard prompts
-    /// as a download; with `rememberSession` the accepted sign-in is saved for later downloads.
-    func signIn(username: String, executable: URL, root: URL, rememberSession: Bool = true, onSignedIn: @escaping @MainActor () -> Void = {}) {
-        download(kind: .signInOnly, username: username, executable: executable, root: root, rememberSession: rememberSession) { _ in
-            self.phase = .finishing
-            self.status = String(localized: "Signed in to Steam")
-            onSignedIn()
-        }
-    }
-
     /// `followUp` may name one more Workshop item to fetch into the same staging, in the same
     /// session, once the first has arrived.
     private func download(kind: RunKind, username: String, executable: URL, root: URL, rememberSession: Bool,
@@ -335,7 +310,6 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
         switch kind {
         case .item(let id): label = id
         case .assets: label = "scene assets"
-        case .signInOnly: label = "sign-in"
         }
         run.label = label
         task = Task {
@@ -362,9 +336,9 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
         downloadedID = nil
         runKind = kind
         sessionWarning = nil
-        wallpaperEngineOwnership = .unknown
         endedBySessionConflict = false
         endedBeforeSignInUnexplained = false
+        endedByRateLimit = false
         failureOutput = nil
         diskSampleTask?.cancel()
         diskSampleTask = nil
@@ -374,9 +348,7 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
         run = RunState()
         run.expectedBytes = expectedBytes
         run.lastActivity = now()
-        status = kind == .signInOnly
-            ? String(localized: "Preparing a private SteamCMD sign-in…")
-            : String(localized: "Preparing a private SteamCMD download…")
+        status = String(localized: "Preparing a private SteamCMD download…")
     }
 
     /// The whole life of one run: staging, passes of SteamCMD, hand-over of what arrived, and the
@@ -416,7 +388,7 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
                 await Task.detached(priority: .utility) {
                     try? WorkshopDownloadCheckpoint.remove(at: checkpoint)
                 }.value
-            } else if let checkpoint = checkpointDirectory, !isSigningInOnly {
+            } else if let checkpoint = checkpointDirectory {
                 try await Task.detached(priority: .utility) {
                     try WorkshopDownloadCheckpoint.restore(from: checkpoint, to: content)
                 }.value
@@ -503,9 +475,7 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
             failedRun = true
             errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             failureOutput = failureTranscript(label: label)
-            status = isSigningInOnly
-                ? String(localized: "Sign-in could not finish")
-                : String(localized: "Download could not finish")
+            status = String(localized: "Download could not finish")
         }
 
         // From here on nothing may depend on the task still being live.
@@ -528,7 +498,7 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
             await settleSession(staging: staging, account: account, restoredRevision: restoredRevision)
         }
         // SteamCMD cannot resume a depot download, so the shared assets keep nothing for later.
-        let keepForLater = !finishedItem && !isSigningInOnly && !isInstallingAssets
+        let keepForLater = !finishedItem && !isInstallingAssets
             && (failedRun || (run.pauseRequested && !wasCancelled))
         await retireStaging(staging, content: content, keepingPartialData: keepForLater && !run.discardPartialRequested)
         if claim >= 0 { close(claim) }
@@ -542,25 +512,19 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
 
     /// What SteamCMD's exit says about a pass that reported no failure of its own.
     private func judgeExit(_ exitStatus: Int32, itemID: String?) throws {
-        let confirmed = isSigningInOnly ? !isAuthenticating
-            : isInstallingAssets ? run.assetsDownloadCompleted : run.workshopDownloadCompleted
+        let confirmed = isInstallingAssets ? run.assetsDownloadCompleted : run.workshopDownloadCompleted
         if exitStatus != 0 {
             authenticationFailed = isAuthenticating && !run.signInAccepted
             // Only the step it ended in is logged, never what SteamCMD printed.
             AppLog.warn("SteamCMD \(run.label): exited with status \(exitStatus) while \(phase.rawValue) (sign-in accepted: \(run.signInAccepted), Steam Guard answered: \(run.steamGuardAnswered))")
             endedBeforeSignInUnexplained = authenticationFailed
             // Before Steam accepts the sign-in, ownership has not been asked about yet.
-            throw passFailure(isSigningInOnly || authenticationFailed
+            throw passFailure(authenticationFailed
                 ? String(localized: "SteamCMD exited before confirming the sign-in. Check the account name and password, approve Steam Guard, and retry.")
                 : String(localized: "SteamCMD exited before completing the download. Confirm this account owns Wallpaper Engine, approve Steam Guard, and retry."),
                 itemID: itemID)
         }
         guard confirmed else {
-            if isSigningInOnly {
-                authenticationFailed = true
-                endedBeforeSignInUnexplained = isAuthenticating && !run.signInAccepted
-                throw WorkshopFailure(message: String(localized: "Steam closed the session without confirming the sign-in. Check the account name and password, then retry."))
-            }
             throw passFailure(isInstallingAssets
                 ? String(localized: "Steam exited without confirming a complete Wallpaper Engine installation. Retry installing scene assets; existing assets have not been changed.")
                 : String(localized: "Steam exited without confirming a complete Workshop download. Retry; no partial wallpaper has been added to your library."),
@@ -648,12 +612,12 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     }
 
     /// Records how the pass failed, once. A failure is transient only once Steam has accepted the
-    /// sign-in and the run downloads something; everything the user has to decide is final.
+    /// sign-in; everything the user has to decide is final.
     private func setFailure(_ failure: PassFailure) {
         guard run.failure == nil else { return }
         switch failure {
         case .transient(let message), .silence(let message):
-            run.failure = run.signInAccepted && !isSigningInOnly ? failure : PassFailure.final(message)
+            run.failure = run.signInAccepted ? failure : PassFailure.final(message)
         case .final, .sessionConflict:
             run.failure = failure
         }
@@ -744,8 +708,7 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     private func ensureFreeSpace(under root: URL, staging: URL, item: String?, label: String) async throws {
         let installingAssets = isInstallingAssets
         let expected = run.expectedBytes
-        guard !isSigningInOnly,
-              Self.requiredFreeBytes(expected: expected, alreadyStaged: 0, installingAssets: installingAssets) != nil
+        guard Self.requiredFreeBytes(expected: expected, alreadyStaged: 0, installingAssets: installingAssets) != nil
         else { return }
         // What an item already has under the Workshop tree counts; the shared assets' depot
         // download starts over every time, so nothing of theirs does.
@@ -807,7 +770,7 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     nonisolated static let sceneAssetsFreeBytes: Int64 = 3 * 1024 * 1024 * 1024
 
     /// The free space a download needs before it starts, or nil when nothing can be said and the
-    /// download is never blocked: a sign-in-only run, or an item whose listing gives no size.
+    /// download is never blocked: an item whose listing gives no size.
     /// Bytes an earlier attempt already staged for an item are on the disk and are not needed
     /// again; the shared assets always need the whole floor, since their download starts over.
     nonisolated static func requiredFreeBytes(expected: Int64?, alreadyStaged: Int64, installingAssets: Bool) -> Int64? {
@@ -826,7 +789,7 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     /// little so parallel jobs that lost the same connection do not all come back in the same second.
     private func nextRetryDelay() -> TimeInterval? {
         guard let failure = run.failure, failure.isTransient, retryAttempt < retryDelays.count,
-              !run.cachedCredentialsRejected, !endedBySessionConflict, !isSigningInOnly, prompt == nil,
+              !run.cachedCredentialsRejected, !endedBySessionConflict, prompt == nil,
               steamGuardChallenge == nil, !failure.endedBySilence || run.silentRetries < Self.maximumSilentRetries
         else { return nil }
         let delay = retryDelays[retryAttempt]
@@ -848,7 +811,7 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     /// that keeps receiving is left alone. A run that was signing in or requesting has nothing to
     /// restart (Steam Guard may be waiting for the user), so only a transfer in progress counts.
     func noteSystemResume() {
-        guard isRunning, !isSigningInOnly, run.receivesNetwork, phase == .transferring, run.failure == nil else { return }
+        guard isRunning, run.receivesNetwork, phase == .transferring, run.failure == nil else { return }
         resumedAt = now()
         AppLog.info("SteamCMD \(run.label): Mac woke; watching for bytes")
     }
@@ -878,7 +841,7 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     }
 
     func pause() {
-        guard isRunning, !isSigningInOnly else { return }
+        guard isRunning else { return }
         run.pauseRequested = true
         task?.cancel()
         status = String(localized: "Pausing…")
@@ -935,10 +898,9 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
         }
 
         // The state of one pass starts from nothing.
+        run.attemptingSavedSignIn = false
         run.recentOutput = ""
         keepOutputLine("--- SteamCMD started ---")
-        run.readingLicense = false
-        run.licenseIsActive = false
         prompt = nil
         steamGuardChallenge = nil
         run.steamGuardMethod = nil
@@ -952,18 +914,7 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
         run.transferMarks = [:]
 
         let tmp = staging.appendingPathComponent("tmp", isDirectory: true)
-        let installDirectory = isInstallingAssets ? content.appendingPathComponent("wallpaper-engine", isDirectory: true) : content
-        var arguments = ["-inhibitbootstrap", "+@ShutdownOnFailedCommand", "1"]
-        if isInstallingAssets { arguments += ["+@sSteamCmdForcePlatformType", "windows"] }
-        arguments += ["+force_install_dir", installDirectory.path, "+login", account]
-        if isSigningInOnly {
-            arguments += ["+licenses_for_app", "431960"]
-        } else if let itemID {
-            arguments += ["+workshop_download_item", "431960", itemID]
-        } else {
-            arguments += ["+download_depot", "431960", Self.sceneAssetsDepotID]
-        }
-        arguments.append("+quit")
+        let arguments = launchArguments(for: LaunchSpec(content: content, account: account, itemID: itemID))
         let environment = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "HOME": staging.path,
@@ -989,6 +940,30 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
         terminal = FileHandle(fileDescriptor: master, closeOnDealloc: true)
         phase = .connecting
         status = run.presetBaseStatus ?? String(localized: "Starting SteamCMD and contacting Steam…")
+    }
+
+    private struct LaunchSpec {
+        let content: URL
+        let account: String
+        let itemID: String?
+    }
+
+    private func launchArguments(for spec: LaunchSpec) -> [String] {
+        let installDirectory = isInstallingAssets ? spec.content.appendingPathComponent("wallpaper-engine", isDirectory: true) : spec.content
+        var arguments = ["-inhibitbootstrap", "+@ShutdownOnFailedCommand", "1"]
+        if isInstallingAssets { arguments += ["+@sSteamCmdForcePlatformType", "windows"] }
+        arguments += ["+force_install_dir", installDirectory.path, "+login", spec.account]
+        if let itemID = spec.itemID {
+            arguments += ["+workshop_download_item", "431960", itemID]
+            if ["downloads", "content"].contains(where: {
+                FileManager.default.fileExists(atPath: spec.content.appendingPathComponent("steamapps/workshop/\($0)/431960/\(itemID)").path)
+            }) {
+                arguments.append("validate")
+            }
+        } else {
+            arguments += ["+download_depot", "431960", Self.sceneAssetsDepotID]
+        }
+        return arguments + ["+quit"]
     }
 
     private func readTerminalOutput() throws {
@@ -1019,7 +994,6 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
         while let newline = run.recentOutput.firstIndex(where: { $0.isNewline }) {
             let line = String(run.recentOutput[..<newline])
             run.recentOutput.removeSubrange(...newline)
-            consumeOwnershipLine(line)
             consumeLine(line)
         }
         // An old prompt must not mask a later failure, and a prompt has no newline to wait for.
@@ -1063,215 +1037,182 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     /// arrive, so a failure reported that way is judged like any other.
     private func consumeUnterminatedOutput() {
         guard !run.recentOutput.isEmpty else { return }
-        consumeOwnershipLine(run.recentOutput)
         consumeLine(run.recentOutput)
     }
 
-    /// Only complete lines establish ownership; a truncated app ID must never match 431960.
-    private func consumeOwnershipLine(_ line: String) {
-        guard isSigningInOnly, !isAuthenticating, run.failure == nil else { return }
-        let output = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if output.range(of: #"^no active license found for appid 431960\.?$"#, options: .regularExpression) != nil {
-            wallpaperEngineOwnership = .notOwned
-            run.readingLicense = false
-        } else if output.range(of: #"^license packageid [0-9]+:$"#, options: .regularExpression) != nil {
-            run.readingLicense = true
-            run.licenseIsActive = false
-        } else if run.readingLicense && output.hasPrefix("- state") {
-            run.licenseIsActive = output.range(of: #"^- state\s*:\s*active\s*\("#, options: .regularExpression) != nil
-        } else if run.readingLicense && run.licenseIsActive && output.hasPrefix("- apps") {
-            let apps = output.split(separator: ":", maxSplits: 1).last?.split(separator: ",") ?? []
-            if apps.contains(where: { $0.trimmingCharacters(in: .whitespaces) == "431960" }) {
-                wallpaperEngineOwnership = .owned
-            }
+    /// Lets one line of output act on the job: `SteamCMDOutputReading` says what the line says, and
+    /// what that does to the job is decided here.
+    private func consumeLine(_ line: String, complete: Bool = true) {
+        let context = SteamCMDOutputReading.Context(
+            isAuthenticating: isAuthenticating, isInstallingAssets: isInstallingAssets,
+            attemptingSavedSignIn: run.attemptingSavedSignIn)
+        guard run.failure == nil,
+              let reading = SteamCMDOutputReading(line: line, complete: complete, context: context) else { return }
+        // Both facts count before the signal does: a reason on this very line is classified with
+        // the first, and a code prompt on it shows the second.
+        run.steamGuardMethod = reading.guardMethod ?? run.steamGuardMethod
+        if reading.rejectsCachedCredentials { run.cachedCredentialsRejected = true }
+        react(to: reading.signal)
+    }
+
+    private func react(to signal: SteamCMDOutputReading.Signal?) {
+        switch signal {
+        case .failure(let failure): fail(failure)
+        case .prompt(let request): ask(request)
+        case .milestone(let milestone): reach(milestone)
+        case .transfer(let transfer): track(transfer)
+        case nil: break
         }
     }
 
-    /// `complete` is false for the unfinished end of the output so far. Prompts have to be
-    /// recognised before their newline arrives, but a failure line is judged only once it is
-    /// whole: what follows `failed` decides whether the connection or the purchase is to blame.
-    private func consumeLine(_ line: String, complete: Bool = true) {
-        let text = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !text.isEmpty, run.failure == nil else { return }
-        let cachedLine = text.contains("cached credential")
-            && ["invalid", "expired", "revoked"].contains { text.contains($0) }
-        let reason = Self.failureReason(in: text)
-
-        if complete, isAuthenticating { noteSteamGuardMethod(text) }
-
-        // Failures come first. A reason is judged only once its closing bracket is there.
-        if cachedLine { run.cachedCredentialsRejected = true }
-        if text.contains("logged in elsewhere") || text.contains("logged in from another")
-            || text.contains("loggedinelsewhere") {
+    /// Ends the pass for a failure the output reports.
+    private func fail(_ failure: SteamCMDOutputReading.Failure) {
+        switch failure {
+        case .sessionConflict:
             endedBySessionConflict = true
             setFailure(.sessionConflict(String(localized: "Steam ended this session because the account signed in somewhere else. Retry once the other sign-in is done.")))
-            return
-        }
-        if let reason {
+        case .reported(let reason, let duringTransfer):
+            failReported(ReportedFailure(reason: reason, duringTransfer: duringTransfer))
+        case .savedSignInDenied:
+            run.cachedCredentialsRejected = true
+            setFailure(.final(SteamCMDReportedFailure.cachedCredentials.message))
+            authenticationFailed = true
+        case .accessDenied:
+            setFailure(.final(Self.deniedMessage))
+        case .downloadFailed:
+            setFailure(.final(Self.genericDownloadMessage))
+        case .assetInstallFailed:
+            setFailure(.final(Self.assetInstallMessage))
+        case .signInRejected(let line):
             let kind = SteamCMDReportedFailure(
-                reason: reason, cachedCredentialsRejected: run.cachedCredentialsRejected,
+                reason: line, cachedCredentialsRejected: run.cachedCredentialsRejected,
                 awaitingSteamGuard: awaitingSteamGuard)
-            AppLog.warn("SteamCMD \(run.label): reported failure (\(kind.rawValue))")
-            let transfer = text.contains("download item") || text.contains("app '431960'") || text.contains("app 431960")
-                || text.contains("depot")
-                || text.contains("start downloading item") || text.contains("install app")
-            if !transfer {
-                setFailure(kind.isTransient ? .transient(kind.message) : .final(kind.message))
-            } else {
-                let message = transferFailureMessage(kind: kind, reason: reason)
-                setFailure(kind == .connection ? .transient(message) : .final(message))
-            }
-            return
+            setFailure(.final(kind.message))
         }
-        if complete {
-            if text.contains("no subscription") || text.contains("does not own")
-                || (text.contains("access denied") && !isAuthenticating) {
-                setFailure(.final(Self.deniedMessage))
-                return
-            }
-            if text.contains("error! download item") || text.contains("failed to download")
-                || text.contains("error! failed to start downloading item") {
-                setFailure(.final(Self.genericDownloadMessage))
-                return
-            }
-            if isInstallingAssets, text.contains("depot download failed") || text.contains("error! app")
-                || text.contains("failed to install app") {
-                setFailure(.final(Self.assetInstallMessage))
-                return
-            }
-            if text.contains("invalid password") || text.contains("invalid login") || text.contains("account logon denied") {
-                let kind = SteamCMDReportedFailure(
-                    reason: text, cachedCredentialsRejected: run.cachedCredentialsRejected,
-                    awaitingSteamGuard: awaitingSteamGuard)
-                setFailure(.final(kind.message))
-                return
-            }
-        }
+    }
 
-        // A saved sign-in Steam no longer takes is only a warning: the same process goes on to
-        // ask for the password itself.
-        if cachedLine {
+    private struct ReportedFailure {
+        let reason: String
+        let duringTransfer: Bool
+    }
+
+    private func failReported(_ reported: ReportedFailure) {
+        let kind = SteamCMDReportedFailure(
+            reason: reported.reason, cachedCredentialsRejected: run.cachedCredentialsRejected,
+            awaitingSteamGuard: awaitingSteamGuard)
+        AppLog.warn("SteamCMD \(run.label): reported failure (\(kind.rawValue))")
+        if kind == .rateLimited { endedByRateLimit = true }
+        let message = reported.duringTransfer ? transferFailureMessage(kind: kind, reason: reported.reason) : kind.message
+        setFailure(kind.isTransient ? .transient(message) : .final(message))
+    }
+
+    /// Shows what Steam waits for the person to do.
+    private func ask(_ request: SteamCMDOutputReading.Prompt) {
+        run.attemptingSavedSignIn = false
+        switch request {
+        case .savedSignInRejected(let asksPassword):
             phase = .signingIn
             status = String(localized: "Saved Steam sign-in expired; waiting for fresh authentication…")
-            guard text.hasSuffix("password:") else { return }
-        }
-
-        // Prompts.
-        if text.hasSuffix("password:") {
+            if asksPassword { ask(.password) }
+        case .password:
             prompt = .password
             steamGuardChallenge = nil
             progress = nil
             phase = .signingIn
             status = String(localized: "Enter your Steam password below")
-            return
-        }
-        if text.hasSuffix("code:") {
+        case .guardCode(let twoFactor):
             prompt = .guardCode
             // A bare "Steam Guard code:" is used for more than one method, so only what Steam said
             // before it names one; with neither, the general guide is shown.
-            steamGuardChallenge = text.hasSuffix("two-factor code:") ? .authenticatorCode : run.steamGuardMethod
+            steamGuardChallenge = twoFactor ? .authenticatorCode : run.steamGuardMethod
             run.steamGuardAnswered = false
             progress = nil
             phase = .signingIn
             status = String(localized: "Enter the code from Steam Guard or your email")
-            return
-        }
-        if text.contains("confirm"), text.contains("mobile") || text.contains("steam guard") {
+        case .mobileApproval:
             prompt = nil
             steamGuardChallenge = .mobileApproval
             phase = .signingIn
             status = String(localized: "Approve the sign-in in the Steam mobile app")
-            return
         }
+    }
 
-        // Progress and milestones.
-        if text.contains("success. downloaded item") {
-            run.workshopDownloadCompleted = true
-            markAuthenticated()
-            phase = .finishing
-            progress = 1
-            prompt = nil
-            bytesReceived = nil
-            bytesExpected = nil
-            bytesPerSecond = nil
-            run.receivesNetwork = false
-            status = String(localized: "Download finished; waiting for SteamCMD to close…")
-            return
-        }
-        if isInstallingAssets, complete, text.hasPrefix("depot download complete") {
-            run.assetsDownloadCompleted = true
-            run.reportedDepotPath = Self.depotFolderPattern
-                .firstMatch(in: line, range: NSRange(line.startIndex..., in: line))
-                .flatMap { Range($0.range(at: 1), in: line) }
-                .map { String(line[$0]) }
-            markAuthenticated()
-            phase = .finishing
-            progress = 1
-            prompt = nil
-            bytesReceived = nil
-            bytesExpected = nil
-            bytesPerSecond = nil
-            run.receivesNetwork = false
-            status = String(localized: "Download finished; validating scene assets…")
-            return
-        }
-        if isInstallingAssets, text.hasPrefix("downloading depot") {
+    /// Shows the step SteamCMD's session has reached before any content moves.
+    private func reach(_ milestone: SteamCMDOutputReading.Milestone) {
+        switch milestone {
+        case .signedIn:
             markAuthenticated()
             prompt = nil
             steamGuardChallenge = nil
-            phase = .transferring
-            run.receivesNetwork = true
-            run.estimator = TransferEstimator()
+            phase = .requesting
+            status = isInstallingAssets
+                ? String(localized: "Signed in; requesting Wallpaper Engine’s shared assets…")
+                : String(localized: "Signed in; requesting your Workshop download…")
+        case .usingSavedSignIn:
+            run.attemptingSavedSignIn = isAuthenticating
+            phase = .signingIn
+            status = String(localized: "Using your saved Steam sign-in…")
+        case .signingIn:
+            guard isAuthenticating else { return }
+            phase = .signingIn
+            status = String(localized: "Waiting for Steam authentication…")
+        case .updatingRuntime:
+            guard isAuthenticating else { return }
+            phase = .updating
+            status = String(localized: "Updating the private SteamCMD runtime…")
+        }
+    }
+
+    /// Starts or ends the transfer, of the item or of the shared assets' depot.
+    private func track(_ transfer: SteamCMDOutputReading.Transfer) {
+        switch transfer {
+        case .itemDownloaded:
+            run.workshopDownloadCompleted = true
+            finishTransfer()
+            status = String(localized: "Download finished; waiting for SteamCMD to close…")
+        case .depotDownloaded(let folder):
+            run.assetsDownloadCompleted = true
+            run.reportedDepotPath = folder
+            finishTransfer()
+            status = String(localized: "Download finished; validating scene assets…")
+        case .depotStarted(let size):
+            beginTransfer()
             status = String(localized: "Downloading Wallpaper Engine files…")
             // SteamCMD prints nothing more until the depot is complete: what has landed on the
             // disk, against the size it gives here, is the progress.
-            if let size = Self.depotSize(in: text) { run.expectedBytes = size }
+            if let size { run.expectedBytes = size }
             progress = nil
-            return
-        }
-        if text.contains("downloading item") {
-            markAuthenticated()
-            prompt = nil
-            steamGuardChallenge = nil
-            phase = .transferring
-            run.receivesNetwork = true
-            run.estimator = TransferEstimator()
+        case .itemStarted:
+            beginTransfer()
             status = run.presetBaseStatus ?? String(localized: "Downloading Workshop files…")
             if let expected = run.expectedBytes, expected > 0, run.receivedFloor > 0 {
                 progress = min(0.99, Double(run.receivedFloor) / Double(expected))
             } else {
                 progress = nil
             }
-            return
         }
-        if text.contains("logged in ok") || text.contains("waiting for user info...ok") {
-            markAuthenticated()
-            prompt = nil
-            steamGuardChallenge = nil
-            phase = .requesting
-            status = isSigningInOnly
-                ? String(localized: "Signed in; closing SteamCMD…")
-                : isInstallingAssets
-                    ? String(localized: "Signed in; requesting Wallpaper Engine’s shared assets…")
-                    : String(localized: "Signed in; requesting your Workshop download…")
-            return
-        }
-        if text.contains("logging in using cached credentials") {
-            phase = .signingIn
-            status = String(localized: "Using your saved Steam sign-in…")
-            return
-        }
-        if text.contains("logging in") || text.contains("waiting for client config") || text.contains("waiting for user info") {
-            guard isAuthenticating else { return }
-            phase = .signingIn
-            status = String(localized: "Waiting for Steam authentication…")
-            return
-        }
-        if text.contains("update") || text.contains("verifying installation") {
-            guard isAuthenticating, phase != .transferring, phase != .finishing else { return }
-            phase = .updating
-            status = String(localized: "Updating the private SteamCMD runtime…")
-        }
+    }
+
+    /// Steam has taken the sign-in and the content starts to arrive; the caller says what arrives.
+    private func beginTransfer() {
+        markAuthenticated()
+        prompt = nil
+        steamGuardChallenge = nil
+        phase = .transferring
+        run.receivesNetwork = true
+        run.estimator = TransferEstimator()
+    }
+
+    /// Steam says the content is all there; the ring stays full while the caller says what is checked.
+    private func finishTransfer() {
+        markAuthenticated()
+        phase = .finishing
+        progress = 1
+        prompt = nil
+        bytesReceived = nil
+        bytesExpected = nil
+        bytesPerSecond = nil
+        run.receivesNetwork = false
     }
 
     /// Whether a failure Steam reports now answers a Steam Guard request: one still open, or a code
@@ -1280,17 +1221,9 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
         steamGuardChallenge != nil || prompt == .guardCode || run.steamGuardAnswered
     }
 
-    /// Remembers which Steam Guard method a whole line of sign-in output names.
-    private func noteSteamGuardMethod(_ text: String) {
-        if text.contains("email") {
-            run.steamGuardMethod = .emailCode
-        } else if text.contains("mobile") || text.contains("two-factor") || text.contains("authenticator") {
-            run.steamGuardMethod = .authenticatorCode
-        }
-    }
-
     /// Steam has taken the sign-in: nothing from here on is a sign-in failure.
     private func markAuthenticated() {
+        run.attemptingSavedSignIn = false
         isAuthenticating = false
         run.signInAccepted = true
         run.steamGuardAnswered = false
@@ -1427,7 +1360,7 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
     nonisolated static func removeAbandonedStaging(in root: URL, quietFor quiet: TimeInterval = 600) {
         let files = FileManager.default
         let candidates = ((try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.lastPathComponent.hasPrefix(stagingPrefix) }
+            .filter { FileLocation.hasStagingName($0, prefix: stagingPrefix) }
         let deadline = Date().addingTimeInterval(-quiet)
         for entry in candidates {
             var metadata = stat()
@@ -1470,21 +1403,6 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
         return readable
     }
 
-    /// Steam moves a download between workshop/downloads, workshop/temp, and workshop/content, so
-    /// the whole steamapps/workshop tree is summed; the min keeps sparse pre-allocated files from
-    /// reporting their full logical size before the blocks exist.
-    /// With `item`, only files inside a folder named for it count (Steam keeps an item under
-    /// `content/431960/<id>` and `downloads/431960/<id>`).
-    /// The depot size in a lowercased "downloading depot" line, in bytes; nil when it names none.
-    nonisolated static func depotSize(in text: String) -> Int64? {
-        guard let match = depotSizePattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let numberRange = Range(match.range(at: 1), in: text), let unitRange = Range(match.range(at: 2), in: text),
-              let number = Double(text[numberRange]), number > 0 else { return nil }
-        let scale: Double = switch text[unitRange] { case "kb": 1024; case "mb": 1024 * 1024; default: 1024 * 1024 * 1024 }
-        // A size beyond a pebibyte is a bad line, not a depot.
-        return Int64(min(number * scale, Double(1 << 50)))
-    }
-
     /// Where the shared assets' depot may have landed, most likely first: the folder SteamCMD
     /// reported, when it lies inside this run's own folders, then where SteamCMD puts depots
     /// (under its own folder or its Steam home, whatever `force_install_dir` says).
@@ -1506,6 +1424,11 @@ final class WorkshopDownloader: SteamCMDDownloadActivity {
         return folders.filter { seen.insert($0.resolvingSymlinksInPath().path).inserted }
     }
 
+    /// Steam moves a download between workshop/downloads, workshop/temp, and workshop/content, so
+    /// the whole steamapps/workshop tree is summed; the min keeps sparse pre-allocated files from
+    /// reporting their full logical size before the blocks exist.
+    /// With `item`, only files inside a folder named for it count (Steam keeps an item under
+    /// `content/431960/<id>` and `downloads/431960/<id>`).
     nonisolated private static func bytesOnDisk(under root: URL, item: String? = nil) -> Int64 {
         var total: Int64 = 0
         var visited = 0

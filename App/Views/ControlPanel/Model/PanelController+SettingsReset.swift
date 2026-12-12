@@ -60,10 +60,17 @@ extension PanelController {
       await attempt { try await store.setLaunchAtLoginAsync(enabled: false) }
     }
     defaults.removeObject(forKey: PanelPreferences.hideAfterActivatingKey)
-    defaults.removeObject(forKey: PanelPreferences.libraryPreviewsOnHoverKey)
+    defaults.removeObject(forKey: PanelPreferences.carouselBrowsingKey)
+    PanelPreferences.setLibraryPreviewsOnHover(nil, in: defaults)
+    PanelPreferences.setCarouselAnimatedPreviews(nil, in: defaults)
+    // The question is asked again after the next use of the carousel; the stills made stay.
+    stillRendering?.reset()
+    MenuBarIconVisibility.save(true, in: defaults)
     StatusItemClick.save(.panel, in: defaults)
+    MenuBarEnergyPreference.save(false, in: defaults)
     library.previewModeChanged()
     searchTranslation.resetPreference()
+    pixivBrowser.searchTranslator.resetPreference()
     setTileZoom(0)
     if appLanguage.preference != AppLanguageStore.systemChoice {
       await attempt { try await setLanguage(nil) }
@@ -72,12 +79,16 @@ extension PanelController {
     for action in HotKeyAction.allCases where hotKeys.bindings[action] != nil {
       await attempt { try hotKeys.set(nil, for: action) }
     }
+    hotKeys.clearAllLayoutBindings()
+    PresentationModeController.setHidesDesktopIcons(false, in: defaults)
 
     // Desktop and lock screen. The lock screen goes first: while on, it holds the desktop
     // picture choice that the playback reset returns to its default.
     if let lock = store.lockScreenWallpaper {
       if lock.isRequested { lock.setEnabled(false) }
       if lock.screenSaverRequested { lock.setScreenSaverEnabled(false) }
+      lock.resetSources(lockScreen: true)
+      lock.resetSources(lockScreen: false)
     }
     NotchMaskController.setEnabled(false, defaults: defaults)
     let wasShowingLiveEdits = LivePropertyEditing.isEnabled(defaults: defaults)
@@ -88,6 +99,10 @@ extension PanelController {
 
     // Playback, power and app rules.
     playback.resetToDefaults()
+    displaySpan.resetToDefaults()
+    if automations.globalBatteryTarget != nil {
+      await attempt { try automations.setGlobalBatteryTarget(nil) }
+    }
 
     // What the engine keeps. Only a value that differs is sent, so a reset of settings already
     // at their defaults restarts nothing.
@@ -144,6 +159,20 @@ extension PanelController {
     }
     if current().sceneDisplayFramingEnabled != D.sceneDisplayFraming {
       await attempt { try await store.setSceneDisplayFramingEnabledAsync(D.sceneDisplayFraming) }
+    }
+    if current().audioResponseSensitivity != AudioResponseSettings.defaultSensitivity
+      || current().audioResponseNoiseFloorDb != AudioResponseSettings.defaultNoiseFloorDb
+      || current().audioResponseSmoothing != AudioResponseSettings.defaultSmoothing
+    {
+      await attempt {
+        try await store.setAudioResponseTuningAsync(
+          sensitivity: AudioResponseSettings.defaultSensitivity,
+          noiseFloorDb: AudioResponseSettings.defaultNoiseFloorDb,
+          smoothing: AudioResponseSettings.defaultSmoothing)
+      }
+    }
+    if current().audioResponseTargetApp != nil {
+      await attempt { try await store.setAudioResponseTargetAppAsync(nil) }
     }
     if current().verboseLogging != D.verboseLogging {
       await attempt { try await store.setVerboseLoggingAsync(enabled: D.verboseLogging) }

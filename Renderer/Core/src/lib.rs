@@ -31,15 +31,20 @@ pub use engine::{
     WallpaperEngine, WallpaperEngineConfig,
 };
 pub use error::EngineError;
-pub use owe::backend::{AudioSpectrum128, SceneTraits, read_scene_traits};
+pub use owe::backend::{
+    AudioResponseTuning, AudioSpectrum128, AudioSpectrumFull, SceneTraits, read_scene_traits,
+};
 pub use owe::capability::{SceneCapabilityProbe, SceneMissingFile, probe_scene_capability};
+pub use owe::renderer_switch::RendererSwitch;
 pub use owe::scene_demand::{
     SceneBackend, SceneDemandReasons, SceneFailure, SceneFailureStage,
     SceneResolution, SceneRuntimeReport, SceneUpdateMode, SceneVideoPath, SurfaceHealth,
     SurfaceStopReason,
 };
 pub use owe::scene_registry::SceneRegistry;
-pub use window::{PlaceholderStyle, WallpaperWindow, WallpaperWindowBuilder};
+pub use window::{
+    PlaceholderStyle, WallpaperWindow, WallpaperWindowBuilder, set_desktop_windows_hidden,
+};
 
 #[cfg(feature = "bridge-contract-tests")]
 #[doc(hidden)]

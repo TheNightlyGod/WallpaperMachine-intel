@@ -6,10 +6,19 @@ import SwiftUI
 /// The download controls follow one request or job (`WorkshopItemDownload`): a collection is opened;
 /// a retained request is resumed or continued; a running download is watched or cancelled; anything
 /// else is downloaded, and **Download and apply** sits beside it only where the wallpaper can run and
-/// the target display can show it. An item that is already installed trades them for what can be done
-/// with the installed copy. All of the text here can be selected and copied.
+/// the target display can show it. An item that is already installed trades them for its library
+/// copy's own: **Apply wallpaper** (or **Reapply wallpaper**), the Installed inspector's button,
+/// first, and **Move to Trash** last. All of the text here can be selected and copied.
 struct WorkshopInspector: View {
   @Environment(PanelController.self) private var controller
+
+  /// Formatted update date when Steam provided a positive timestamp; nil otherwise.
+  @MainActor
+  static func updatedLabel(for item: WorkshopItem, locale: Locale) -> String? {
+    guard let updated = item.timeUpdated, updated.timeIntervalSince1970 > 0 else { return nil }
+    let date = updated.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted).locale(locale))
+    return L("Updated \(date)")
+  }
 
   var body: some View {
     if let item = controller.workshopSelectedItem {
@@ -57,7 +66,7 @@ private struct ItemInspector: View {
     VStack(alignment: .leading, spacing: 3) {
       // Everything here is the Workshop's text, so none of it is read as a catalog key.
       Text(verbatim: item.title)
-        .font(.system(size: 17, weight: .bold))
+        .font(.panel(.title))
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
         .accessibilityAddTraits(.isHeader)
@@ -71,12 +80,12 @@ private struct ItemInspector: View {
           if showsAuthorLink {
             Button("More by this author") { controller.workshopBrowser.openAuthor(of: item) }
               .buttonStyle(.panelLink)
-              .font(.system(size: 12))
+              .font(.panel(.callout))
           }
         }
       }
       meta
-        .font(.system(size: 12))
+        .font(.panel(.callout))
         .foregroundStyle(theme.surface.muted.color)
         .textSelection(.enabled)
     }
@@ -90,8 +99,9 @@ private struct ItemInspector: View {
     return true
   }
 
-  /// "Scene · 268 MB · 48,200 subscribers": the kind, how big, how many people subscribe. The count
-  /// is a number of the panel's language, grouped as it groups its numbers.
+  /// "Scene · 268 MB · 48,200 subscribers · Updated Sep 21, 2026": the kind, how big, how many
+  /// people subscribe, and when it was last updated if Steam provided a timestamp. The count is a
+  /// number of the panel's language, grouped as it groups its numbers.
   private var meta: Text {
     var parts = [item.kindLabel]
     if item.isCollection, let size = item.collectionSize, size > 0 {
@@ -100,8 +110,12 @@ private struct ItemInspector: View {
       let bytes = TransferFormat.bytes(Double(item.size), locale: locale)
       if !bytes.isEmpty { parts.append(bytes) }
     }
-    return Text(verbatim: parts.joined(separator: " · ") + " · ")
+    var line = Text(verbatim: parts.joined(separator: " · ") + " · ")
       + Text("\(item.subscriptions) subscribers")
+    if let updated = WorkshopInspector.updatedLabel(for: item, locale: locale) {
+      line = line + Text(verbatim: " · \(updated)")
+    }
+    return line
   }
 
   // MARK: Tags and description
@@ -109,8 +123,16 @@ private struct ItemInspector: View {
   @ViewBuilder
   private var tags: some View {
     if !item.tags.isEmpty {
+      let model = controller.workshopBrowser
       TagFlow(spacing: 6) {
-        ForEach(item.tags, id: \.self) { TagChip(text: $0) }
+        ForEach(item.tags, id: \.self) { tag in
+          let canonical = WorkshopFilterCatalog.canonicalTag(tag)
+          TagChip(
+            text: tag,
+            selection: model.filters.chipSelection(canonical),
+            onSelect: { model.toggleTagFromInspector(tag, exclude: $0) }
+          )
+        }
       }
     }
   }
@@ -132,8 +154,7 @@ private struct ItemInspector: View {
 // MARK: - Preview
 
 /// The item's picture at 16:10, with its animation playing over it for as long as it is selected and
-/// the window is on screen. A wallpaper that is installed shows the library's own preview, with the
-/// button that applies it.
+/// the window is on screen. A wallpaper that is installed shows the library's own preview.
 private struct InspectorPreview: View {
   let item: WorkshopItem
   let isInstalled: Bool
@@ -154,9 +175,6 @@ private struct InspectorPreview: View {
             AnimatedPreview(data: animation.data, isPlaying: isVisible)
           }
         }
-      }
-      .overlay(alignment: .bottomTrailing) {
-        if isInstalled { ApplyButton(item: item).padding(10) }
       }
       .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
       .overlay {
@@ -183,38 +201,5 @@ private struct InspectorPreview: View {
     guard let data = try? await controller.images.animation(for: source) else { return }
     guard !Task.isCancelled else { return }
     animation = (item.id, data)
-  }
-}
-
-/// The round play button over an installed wallpaper's picture: Apply, or Reapply when the target
-/// display shows it already (applying what is shown does nothing, so that restarts it).
-private struct ApplyButton: View {
-  let item: WorkshopItem
-
-  @Environment(PanelController.self) private var controller
-  @Environment(\.panelTheme) private var theme
-
-  var body: some View {
-    // An Application, or a type the library cannot name, cannot be applied.
-    let kind = controller.libraryRow(id: item.id)?.kind ?? .unknown
-    let offer = ApplyOffer(
-      wallpaperID: item.id, target: controller.mediaApplyTarget,
-      canRun: item.canRunOnMac && kind != .unknown, isBusy: { controller.isBusy($0) })
-    let label = offer.reapplies ? L("Reapply wallpaper") : L("Apply wallpaper")
-    Button {
-      controller.launch(offer.key) { [controller] in try await controller.apply(offer) }
-    } label: {
-      Image(systemName: offer.reapplies ? "arrow.clockwise" : "play.fill")
-        .font(.system(size: 14, weight: .bold))
-        .foregroundStyle(theme.accent.onPrimary.color)
-        .frame(width: 38, height: 38)
-        .background(theme.accent.primary.color, in: Circle())
-        .shadow(color: .black.opacity(0.3), radius: 4, y: 1)
-    }
-    .buttonStyle(.plain)
-    .disabled(!offer.isEnabled)
-    .help(label)
-    .accessibilityLabel(Text(verbatim: label))
-    .accessibilityIdentifier("workshop-inspector-apply")
   }
 }

@@ -187,6 +187,25 @@ fn a_narrow_consumer_takes_the_vertexs_type() {
 }
 
 #[test]
+fn component_wise_math_reads_only_the_prefix_shared_by_its_vector_operands() {
+    let p = pair(
+        "varying vec2 v_Uv;",
+        "  v_Uv = a_Coord;",
+        "varying vec4 v_Uv;\nuniform vec4 g_Extent;",
+        "  vec2 uv = ((v_Uv) * g_Extent.xy) / g_Extent.y;\n  c = vec4(uv + v_Uv.xy, 0.0, 1.0);",
+    ).unwrap();
+    agreed(&p, "v_Uv", "vec2", 0);
+
+    let e = pair(
+        "varying vec2 v_Uv;",
+        "  v_Uv = a_Coord;",
+        "varying vec4 v_Uv;\nuniform vec4 g_Extent;",
+        "  vec3 scaled = g_Extent.xyz * v_Uv;\n  c = vec4(scaled, 1.0);",
+    ).unwrap_err();
+    assert!(cross_stage(&e).message.contains("type mismatch: vertex outputs vec2 but fragment inputs vec4"));
+}
+
+#[test]
 fn a_widened_consumer_keeps_the_producers_width_in_every_combo() {
     // The fragment declares vec2 but reads `.zw`: the interface stays vec4, whether or not the
     // producer writes the extra components in this combo.

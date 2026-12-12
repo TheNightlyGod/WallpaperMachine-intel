@@ -80,7 +80,7 @@ and energy are still reported.
 Cost: with counting on, every counted event is one relaxed atomic add in the renderer;
 with it off, one relaxed atomic load. A window is 60 s in every four hours, about 0.4 %
 of the time. Its energy effect has not been measured on a desktop yet
-([power benchmark](../testing/power-benchmark.md#runtime-counters)).
+(power benchmark).
 
 A run whose environment sets `WALLPAPER_MACHINE_DIAGNOSTICS` opens no frame window at
 all. Both would switch the same counters, and a power measurement must not include

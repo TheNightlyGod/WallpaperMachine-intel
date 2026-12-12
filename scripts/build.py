@@ -24,6 +24,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import time
 
 from lib.glyphs import markers
 from lib.homebrew import RENDERER_PACKAGES
@@ -47,7 +48,21 @@ APP_ICON_PLIST = "partial-info.plist"
 def run(args, cwd=ROOT, env=None, stage="build"):
     print(MARK.step, " ".join(map(str, args)), flush=True)
     log = BUILD_ARTIFACTS / f"{stage}-{STAMP}.log"
+    start = time.monotonic()
     completed, _ = run_quiet(args, log, cwd=cwd, env=env, verbose=VERBOSE)
+    if (summary := os.environ.get("GITHUB_STEP_SUMMARY")) and (stage == "cargo" or stage.startswith("xcodebuild-")):
+        line = f"{stage}: {time.monotonic() - start:.1f}s"
+        if stage.startswith("xcodebuild-"):
+            hits = misses = 0
+            with log.open(errors="replace") as lines:
+                for entry in lines:
+                    hits += entry.startswith("Cache hit")
+                    misses += entry.startswith("Cache miss")
+            if hits or misses:
+                line += f" (compiler cache hits: {hits}, misses: {misses})"
+        print(line, flush=True)
+        with open(summary, "a") as output:
+            output.write(f"- {line}\n")
     if completed.returncode != 0:
         print(f"{MARK.missing} {stage} failed (exit {completed.returncode}); full log: {log}", flush=True)
         raise subprocess.CalledProcessError(completed.returncode, list(map(str, args)))
@@ -69,6 +84,17 @@ def find_brew():
         if c and Path(c).is_file() and os.access(c, os.X_OK):
             return c
     return "brew"
+
+
+def normalize_generated_bindings():
+    """Trim trailing whitespace left by the binding templates."""
+    for path in GENERATED_BRIDGE.iterdir():
+        if path.suffix not in (".swift", ".h", ".modulemap"):
+            continue
+        text = path.read_text()
+        normalized = "\n".join(line.rstrip(" \t") for line in text.split("\n"))
+        if normalized != text:
+            path.write_text(normalized)
 
 
 def build_environment():
@@ -160,6 +186,8 @@ def main():
     parser.add_argument("--xcode-setting", action="append", default=[], metavar="NAME=VALUE",
         help="Pass a build setting to xcodebuild; repeatable (CodeQL's traced Swift build uses it).")
     parser.add_argument("--verbose", action="store_true", help="Echo every tool line instead of only errors.")
+    parser.add_argument("--compiler-cache", type=Path, metavar="DIR",
+        help="Reuse Xcode compiler jobs in DIR without restoring derived data or finished products.")
     args = parser.parse_args()
     global VERBOSE
     VERBOSE = args.verbose
@@ -187,6 +215,7 @@ def main():
     if not args.swift_only:
         run(["cargo", "build", "--workspace", "--release"], RENDERER, cargo_environment(), stage="cargo")
         run([RENDERER / "target/release/uniffi-bindgen", "generate", "--library", RENDERER / "target/release/libwallpaper_bridge.a", "--language", "swift", "--no-format", "--out-dir", GENERATED_BRIDGE], cwd=RENDERER, env=env, stage="bindgen")
+        normalize_generated_bindings()
     if args.renderer_only:
         if args.swift_only:
             print(f"{MARK.warn} Renderer build skipped by --swift-only")
@@ -210,9 +239,16 @@ def main():
             # The asset catalog is still compiled; only the .icon is left out, and with it
             # the app-icon name actool would otherwise look for in the catalog.
             settings = [f"EXCLUDED_SOURCE_FILE_NAMES={APP_ICON.name}", "ASSETCATALOG_COMPILER_APPICON_NAME="]
+        options = []
+        if args.compiler_cache:
+            cache = args.compiler_cache.resolve()
+            cache.mkdir(parents=True, exist_ok=True)
+            options.append("-showBuildTimingSummary")
+            settings += ["COMPILATION_CACHE_ENABLE_CACHING=YES", f"COMPILATION_CACHE_CAS_PATH={cache}",
+                         "COMPILATION_CACHE_LIMIT_SIZE=1G"]
         settings += args.xcode_setting
         destination = ["-destination", f"platform=macOS,arch={platform.machine()}"]
-        run(["xcodebuild", "-project", XCODEPROJ.name, "-scheme", "WallpaperMachine", "-configuration", args.configuration, *destination, f"ARCHS={platform.machine()}", "-derivedDataPath", BUILD, "build", *settings], env=env, stage=f"xcodebuild-{args.configuration}")
+        run(["xcodebuild", "-project", XCODEPROJ.name, "-scheme", "WallpaperMachine", "-configuration", args.configuration, *destination, f"ARCHS={platform.machine()}", "-derivedDataPath", BUILD, *options, "build", *settings], env=env, stage=f"xcodebuild-{args.configuration}")
         if compiled_icon:
             install_app_icon(app_bundle(args.configuration), compiled_icon)
     else:

@@ -109,6 +109,73 @@ TEST(ScriptVectorNumbers, ABareNumberForAColourSettingFillsEveryChannel)
     EXPECT_TRUE(scene.ScriptErrors().empty());
 }
 
+TEST(ScriptVectorNumbers, ProjectColourPropertiesReachScriptsAsVectorsAtLoadAndAfterAnEdit)
+{
+    ScenePackage package;
+    const auto model = ModelOf(package);
+    const auto source = R"JS(
+export function applyUserProperties(changed) {
+    if (engine.userProperties.caption !== '0.25 0.5 1') throw new Error('text changed type');
+    let probe = thisScene.getLayer('probe');
+    probe.origin = changed.tint.multiply(2);
+    probe.scale = engine.userProperties.tint.copy();
+}
+)JS";
+    Publish(package, { PlainImage(model, 1, "probe"), DriverLayer(model, source) },
+            { { "tint", ColorProperty("0.25 0.5 1") },
+              { "caption", { { "type", "textinput" }, { "value", "0.25 0.5 1" } } } });
+
+    ScriptScene scene(package);
+    ASSERT_TRUE(scene.ok()) << scene.error();
+    scene.Tick();
+    EXPECT_EQ(scene.Origin("probe"), (std::array<float, 3> { 0.5f, 1.0f, 2.0f }));
+    EXPECT_EQ(scene.Scale("probe"), (std::array<float, 3> { 0.25f, 0.5f, 1.0f }));
+    ASSERT_TRUE(scene.SetProperty("tint", "1 0.75 0.125"));
+    scene.Tick();
+    EXPECT_EQ(scene.Origin("probe"), (std::array<float, 3> { 2.0f, 1.5f, 0.25f }));
+    EXPECT_EQ(scene.Scale("probe"), (std::array<float, 3> { 1.0f, 0.75f, 0.125f }));
+    EXPECT_TRUE(scene.ScriptErrors().empty()) << Describe(scene.ScriptErrors());
+}
+
+TEST(ScriptVectorNumbers, ProjectColourRecognisesUnicodeSeparatorsAndRoundsBeforeCheckingTheRange)
+{
+    ScenePackage package;
+    const auto source = "export function update() { return engine.userProperties.tint.copy(); }";
+    Publish(package, { PlainImage(ModelOf(package), 1, "probe", { { "origin", ScriptedValue(source, "0 0 0") } }) },
+            { { "tint", ColorProperty("\u00a0+.25\u2003.5\u00851.00000001\u3000") } });
+
+    ScriptScene scene(package);
+    ASSERT_TRUE(scene.ok()) << scene.error();
+    scene.Tick();
+    const std::array<float, 3> authored { 0.25f, 0.5f, 1.0f };
+    EXPECT_EQ(scene.Origin("probe"), authored);
+    ASSERT_TRUE(scene.SetProperty("tint", "\t1\u2028-1e-50\u205f.50000002980232238769531250000000000001"));
+    scene.Tick();
+    EXPECT_EQ(scene.Origin("probe"), (std::array<float, 3> { 1.0f, 0.0f, std::nextafter(0.5f, 1.0f) }));
+    ASSERT_TRUE(scene.SetProperty("tint", "1 0.5"));
+    scene.Tick();
+    EXPECT_EQ(scene.Origin("probe"), authored);
+    EXPECT_TRUE(scene.ScriptErrors().empty()) << Describe(scene.ScriptErrors());
+}
+
+TEST(ScriptVectorNumbers, InvalidProjectColourDefaultsKeepTheirAuthoredText)
+{
+    ScenePackage package;
+    const auto model = ModelOf(package);
+    const auto source = "export function update() { return engine.userProperties.tint === engine.userProperties.raw; }";
+    for (const char* text : { "0.5 1", "0 0 1 1", "0.5+0.25 1", "0x1 0 0", "nan 0 0",
+                              "0 0 -0.01", "1.00000012 0 0", "0\uFEFF0 1" }) {
+        SCOPED_TRACE(text);
+        Publish(package, { PlainImage(model, 1, "probe", { { "visible", ScriptedValue(source, false) } }) },
+                { { "tint", ColorProperty(text) }, { "raw", { { "type", "textinput" }, { "value", text } } } });
+        ScriptScene scene(package);
+        ASSERT_TRUE(scene.ok()) << scene.error();
+        scene.Tick();
+        EXPECT_TRUE(scene.Visible("probe"));
+        EXPECT_TRUE(scene.ScriptErrors().empty()) << Describe(scene.ScriptErrors());
+    }
+}
+
 TEST(ScriptVectorNumbers, WritingANumberToColourAndParallaxDepthSetsEveryComponent)
 {
     ScenePackage package;

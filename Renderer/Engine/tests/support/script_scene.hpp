@@ -72,6 +72,10 @@ public:
     /// chain that has one; empty when there is none.
     [[nodiscard]] std::vector<float> EffectConstant(std::size_t effect, const std::string& uniform,
                                                     std::size_t pass = 0);
+    /// The lanes of shader constant `uniform` in material slot `slot` of layer `layer`'s own
+    /// mesh (not an effect pass); empty when the layer, the slot or the constant is missing.
+    [[nodiscard]] std::vector<float> LayerConstant(const std::string& layer, const std::string& uniform,
+                                                   std::size_t slot = 0);
 
 private:
     struct Impl;

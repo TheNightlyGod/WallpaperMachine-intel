@@ -5,6 +5,7 @@
 #include "Scripting/ScriptLibraryPrograms.hpp"
 #include "Scripting/ScriptLibraryScene.hpp"
 #include "Scripting/ScriptModuleSyntax.hpp"
+#include "Scripting/ScriptValueInput.hpp"
 
 #include "Runtime/SceneRuntimeContext.hpp"
 #include "Runtime/ScalarAnimation.hpp"
@@ -37,7 +38,7 @@ namespace wallpaper
 namespace
 {
 constexpr char kVectorBootstrap[] = R"JS(
-(function() {
+(function(directVectorFields) {
   var EPSILON = 0.00001;
   var DEG2RAD = Math.PI / 180;
   var RAD2DEG = 180 / Math.PI;
@@ -115,20 +116,29 @@ constexpr char kVectorBootstrap[] = R"JS(
             var source = a[fields[j]];
             this[fields[j]] = isVector ? (source === undefined ? 0 : source) : lenient(source);
           }
-        } else if (a === undefined) {
+        } else if (a === undefined && !directVectorFields) {
           for (var k = 0; k < size; ++k) this[fields[k]] = 0;
         } else {
           // A lone number fills every component. With a second number, the
           // components the call does not name are zero, and a Vec4 given three
           // numbers repeats the third as its fourth.
+          if (a === undefined) a = b = c = d = 0;
+          var second = typeof b === 'number' ? b : a;
           var third = a;
           if (typeof c === 'number') third = c;
           else if (typeof b === 'number') third = 0;
-          var set = [a,
-                     typeof b === 'number' ? b : a,
-                     third,
-                     typeof d === 'number' ? d : third];
-          for (var m = 0; m < size; ++m) this[fields[m]] = set[m];
+          var fourth = typeof d === 'number' ? d : third;
+          if (directVectorFields) {
+            // QuickJS embeds the property atoms for named writes. Ordinary
+            // assignments still call inherited setters, including on subclasses.
+            this.x = a;
+            this.y = second;
+            if (size >= 3) this.z = third;
+            if (size === 4) this.w = fourth;
+          } else {
+            var set = [a, second, third, fourth];
+            for (var m = 0; m < size; ++m) this[fields[m]] = set[m];
+          }
         }
       }
     };
@@ -643,7 +653,7 @@ constexpr char kVectorBootstrap[] = R"JS(
   Object.keys(exposed).forEach(function(key) {
     if (typeof globalThis[key] !== 'function') globalThis[key] = exposed[key];
   });
-})();
+})
 )JS";
 
 
@@ -1018,8 +1028,9 @@ constexpr char kSettingMarker = '\x03';
 // The prologue shares the first line with the text so line numbers stay the author's.
 std::string WrapScript(const std::string& body) {
     std::string wrapped =
-        "(function(thisLayer,thisObject,thisScene,createScriptProperties,scriptProperties,"
+        "(function(thisScene,createScriptProperties,scriptProperties,"
         "__wmNs,__wmNamed,__wmHooks){"
+        "with(__wmHooks.scope){return(function(){"
         "__wmHooks.wid=function(){try{return __workshopId}catch(__wmE){return undefined}};";
     wrapped += body;
     wrapped += "\n;return{";
@@ -1028,7 +1039,7 @@ std::string WrapScript(const std::string& body) {
         if (i != 0) wrapped += ',';
         wrapped += name + ":typeof " + name + "==='function'?" + name + ":void 0";
     }
-    wrapped += "}})";
+    wrapped += "}})()}})";
     return wrapped;
 }
 
@@ -1084,13 +1095,14 @@ constexpr const char* kLibFnNames[kLibFnCount] = {
     X(soundSetMuted) X(puppet) X(puppetName) X(puppetCreate) X(timeline) X(sheet) X(sheetInfo) X(video) \
     X(audioMark) X(audioGeneration) X(audio) X(shortcutValue) X(requestShortcut) X(timeOfDay)       \
     X(effectVisible) X(setEffectVisible) X(effectExists) X(effectCount) X(effectAt) X(effectByName) \
-    X(effectName) X(effectMaterialCount) X(effectMaterialByName) X(setMaterialConstant) X(setMaterialProperty) \
+    X(effectName) X(effectMaterialCount) X(effectMaterialByName) X(effectMaterialProperty) \
+    X(setMaterialConstant) X(setMaterialProperty) \
     X(executeMaterialFunction) X(rotateObjectSpace) X(isCamera) X(storage) X(bone)                \
     X(layerFlag) X(setLayerFlag) X(cursorTarget) X(setCursorTarget) X(sortOrder) X(setSortOrder) \
     X(light) X(setLight) X(soundMember) X(setSoundMember) X(cameraTransforms) X(setCameraTransforms) \
     X(sceneGeneral) X(setSceneGeneral) X(hasParticles) X(particle) X(particleInstance) X(setParticleInstance) \
     X(modelDataCreate) X(modelDataUpdate) X(modelDataDestroy) X(modelDataLayer) X(cursorData) X(materialConstant) \
-    X(waiting)
+    X(materialConstantNames) X(waiting)
 
 enum NativeId : int
 {
@@ -1138,18 +1150,7 @@ bool ProjectPropertiesEqual(const ProjectProperties& a, const ProjectProperties&
     if (a.size() != b.size()) return false;
     for (const auto& [name, value] : a) {
         const auto other = b.find(name);
-        if (other == b.end() || other->second.kind != value.kind) return false;
-        switch (value.kind) {
-        case RuntimeScalarValue::Kind::Bool:
-            if (other->second.bool_value != value.bool_value) return false;
-            break;
-        case RuntimeScalarValue::Kind::Float:
-            if (other->second.float_value != value.float_value) return false;
-            break;
-        case RuntimeScalarValue::Kind::String:
-            if (other->second.string_value != value.string_value) return false;
-            break;
-        }
+        if (other == b.end() || !other->second.sameValueAs(value)) return false;
     }
     return true;
 }
@@ -1564,7 +1565,7 @@ bool ScriptEngineContext::Call(ScriptGuard* guard, const char* entry, LibFn fn,
         } restore_call {active_call, previous_call};
         ++g_call_counts.library_calls;
         answer = JS_Call(ctx, lib[fn], JS_UNDEFINED, argc, argv);
-        if (! JS_IsException(answer) && PumpJobs()) {
+        if (! JS_IsException(answer) && previous_call == kLibFnCount && PumpJobs()) {
             // The call itself finished, but a job it queued did not: the call counts as
             // interrupted and its answer is not used.
             JS_FreeValue(ctx, answer);
@@ -1646,7 +1647,11 @@ JSValue ScriptEngineContext::PropsToJs(const ProjectProperties& props) {
             js = JS_NewFloat64(ctx, static_cast<double>(value.float_value));
             break;
         case RuntimeScalarValue::Kind::String:
-            js = JS_NewStringLen(ctx, value.string_value.data(), value.string_value.size());
+            if (const auto rgb = value.asColor()) {
+                js = NewVector(3, (*rgb)[0], (*rgb)[1], (*rgb)[2], 0);
+            } else {
+                js = JS_NewStringLen(ctx, value.string_value.data(), value.string_value.size());
+            }
             break;
         }
         JS_SetPropertyStr(ctx, object, name.c_str(), js);
@@ -1738,14 +1743,8 @@ DynamicValueUniquePtr ScriptEngineContext::FromJs(JSValueConst value, const Dyna
     if (JS_IsUndefined(value)) return nullptr;
     if (JS_IsBool(value)) return std::make_unique<DynamicValue>(JS_ToBool(ctx, value) > 0);
     if (JS_IsString(value)) {
-        size_t      length = 0;
-        const char* chars  = JS_ToCStringLen(ctx, &length, value);
-        if (chars == nullptr) {
-            if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
-            return nullptr;
-        }
-        std::string text(chars, length);
-        JS_FreeCString(ctx, chars);
+        std::string text;
+        if (!ReadJsText(ctx, value, text)) return nullptr;
         if (! vector_hint) return std::make_unique<DynamicValue>(std::move(text));
         double parts[4] = { 0, 0, 0, 0 };
         int    count    = 0;
@@ -1780,12 +1779,7 @@ DynamicValueUniquePtr ScriptEngineContext::FromJs(JSValueConst value, const Dyna
     }
     // A number, null, or anything else that converts to one.
     double number = 0.0;
-    if (JS_IsNull(value)) {
-        number = 0.0;
-    } else if (JS_ToFloat64(ctx, &number, value) < 0) {
-        if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
-        return nullptr;
-    }
+    if (!JS_IsNull(value) && !ReadJsNumber(ctx, value, number)) return nullptr;
     if (vector_hint) return vector_of(hint_size, number, number, number, number);
     if (std::isfinite(number) && number == std::trunc(number) && std::fabs(number) <= 2147483647.0) {
         if (hint_type == Type::Float) return std::make_unique<DynamicValue>(static_cast<float>(number));
@@ -1806,8 +1800,13 @@ bool ScriptEngineContext::EnsureReady() {
         return false;
     };
     {
-        JSValue vectors = JS_Eval(ctx, kVectorBootstrap, std::strlen(kVectorBootstrap), "<vectors>",
+        JSValue install = JS_Eval(ctx, kVectorBootstrap, std::strlen(kVectorBootstrap), "<vectors>",
                                   JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(install)) return fail("vector classes");
+        const char* setting = std::getenv("WALLPAPER_MACHINE_SCRIPT_VECTOR_FIELDS");
+        JSValue direct = JS_NewBool(ctx, !setting || std::string_view(setting) != "0");
+        JSValue vectors = JS_Call(ctx, install, JS_UNDEFINED, 1, &direct);
+        JS_FreeValue(ctx, install);
         if (JS_IsException(vectors)) return fail("vector classes");
         JS_FreeValue(ctx, vectors);
     }
@@ -1849,23 +1848,12 @@ JSValue ScriptEngineContext::NativeCall(int id, int argc, JSValueConst* argv) {
     SceneRuntimeContext* rt_ = runtime;
     const auto str = [&](int i) -> std::string {
         std::string out;
-        if (i >= argc) return out;
-        size_t      length = 0;
-        const char* chars  = JS_ToCStringLen(ctx, &length, argv[i]);
-        if (chars != nullptr) {
-            out.assign(chars, length);
-            JS_FreeCString(ctx, chars);
-        } else if (JS_HasException(ctx)) {
-            JS_FreeValue(ctx, JS_GetException(ctx));
-        }
+        if (i < argc) ReadJsText(ctx, argv[i], out);
         return out;
     };
     const auto num = [&](int i) -> double {
         double d = 0.0;
-        if (i < argc && JS_ToFloat64(ctx, &d, argv[i]) < 0) {
-            d = 0.0;
-            if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
-        }
+        if (i < argc) ReadJsNumber(ctx, argv[i], d);
         return d;
     };
     const auto has = [&](int i) { return i < argc && ! JS_IsUndefined(argv[i]); };
@@ -2012,7 +2000,7 @@ JSValue ScriptEngineContext::NativeCall(int id, int argc, JSValueConst* argv) {
         return text(rt_ != nullptr ? rt_->InitialLayerConfigJson(str(0)) : std::string());
     case kNative_visible: return boolean(node_known() && rt_->NodeVisible(str(0)));
     case kNative_setVisible:
-        if (rt_ != nullptr) rt_->SetNodeVisible(str(0), flag(1));
+        if (rt_ != nullptr) rt_->SetNodeVisible(str(0), flag(1), flag(2));
         return JS_UNDEFINED;
     case kNative_origin: {
         const auto v = node_known() ? rt_->NodeTranslate(str(0)) : linalg::Vector3f(0, 0, 0);
@@ -2052,7 +2040,10 @@ JSValue ScriptEngineContext::NativeCall(int id, int argc, JSValueConst* argv) {
         return value.has_value() ? number(static_cast<double>(*value)) : JS_UNDEFINED;
     }
     case kNative_setAlpha:
-        if (rt_ != nullptr) rt_->SetNodeAlpha(str(0), static_cast<float>(num(1)));
+        if (rt_ != nullptr) {
+            const float value = static_cast<float>(num(1));
+            if (std::isfinite(value)) rt_->SetNodeAlpha(str(0), value, flag(2));
+        }
         return JS_UNDEFINED;
     case kNative_text: return text(rt_ != nullptr ? rt_->NodeText(str(0)) : std::string());
     case kNative_setText:
@@ -2185,8 +2176,13 @@ JSValue ScriptEngineContext::NativeCall(int id, int argc, JSValueConst* argv) {
         for (uint32_t i = 0; i < 16; ++i) JS_SetPropertyUint32(ctx, out, i, JS_NewFloat64(ctx, m.data()[i]));
         return out;
     }
-    case kNative_createFromTemplate:
-        return text(rt_ != nullptr ? rt_->CreateLayerFromTemplate(str(0), str(1), str(2)) : std::string());
+    case kNative_createFromTemplate: {
+        const auto optional_vec = [&](int i) -> std::optional<linalg::Vector3f> {
+            return has(i) ? std::optional(vec3(i)) : std::nullopt;
+        };
+        return text(rt_ ? rt_->CreateLayerFromTemplate(str(0), str(1), str(2),
+                    { str(3), optional_vec(4), optional_vec(7), optional_vec(10) }) : std::string());
+    }
     case kNative_createText:
         return text(rt_ != nullptr ? rt_->CreateTextLayer(str(0), str(1)) : std::string());
     case kNative_renameLayer: return boolean(rt_ != nullptr && rt_->RenameLayer(str(0), str(1)));
@@ -2231,7 +2227,12 @@ JSValue ScriptEngineContext::NativeCall(int id, int argc, JSValueConst* argv) {
     case kNative_soundVolume:
         return number(rt_ != nullptr ? static_cast<double>(rt_->SoundLayerVolume(str(0))) : 0.0);
     case kNative_soundSetVolume:
-        if (rt_ != nullptr) rt_->SetSoundLayerVolume(str(0), static_cast<float>(num(1)));
+        if (rt_ != nullptr) {
+            const double value = num(1);
+            if (std::isfinite(value)) {
+                rt_->SetSoundLayerVolume(str(0), static_cast<float>(std::clamp(value, 0.0, 1.0)));
+            }
+        }
         return JS_UNDEFINED;
     case kNative_soundMuted: return boolean(rt_ != nullptr && rt_->SoundLayerMuted(str(0)));
     case kNative_soundSetMuted:
@@ -2359,7 +2360,9 @@ JSValue ScriptEngineContext::NativeCall(int id, int argc, JSValueConst* argv) {
     }
     case kNative_shortcutValue: {
         if (rt_ == nullptr) return JS_UNDEFINED;
-        const DynamicValue* property = rt_->FindPropertyValue(str(0));
+        const auto name = str(0);
+        if (! rt_->IsUserShortcutProperty(name)) return JS_UNDEFINED;
+        const DynamicValue* property = rt_->FindPropertyValue(name);
         if (property == nullptr) return JS_UNDEFINED;
         return text(property->getType() == DynamicValue::String ? property->getString() : property->toString());
     }
@@ -2482,6 +2485,22 @@ JSValue ScriptEngineContext::NativeCall(int id, int argc, JSValueConst* argv) {
         const double index = num(1);
         if (rt_ == nullptr || index < 0) return JS_UNDEFINED;
         const auto values = rt_->EffectMaterialConstant(str(0), static_cast<std::size_t>(index), str(2));
+        if (values.empty()) return JS_UNDEFINED;
+        JSValue out = JS_NewArray(ctx);
+        for (uint32_t i = 0; i < values.size(); ++i) JS_SetPropertyUint32(ctx, out, i, JS_NewFloat64(ctx, values[i]));
+        return out;
+    }
+    case kNative_materialConstantNames: {
+        const double index = num(1);
+        JSValue      out   = JS_NewArray(ctx);
+        if (rt_ == nullptr || index < 0) return out;
+        const auto names = rt_->EffectMaterialConstantNames(str(0), static_cast<std::size_t>(index));
+        for (uint32_t i = 0; i < names.size(); ++i) JS_SetPropertyUint32(ctx, out, i, text(names[i]));
+        return out;
+    }
+    case kNative_effectMaterialProperty: {
+        if (rt_ == nullptr) return JS_UNDEFINED;
+        const auto values = rt_->EffectMaterialProperty(str(0), str(1));
         if (values.empty()) return JS_UNDEFINED;
         JSValue out = JS_NewArray(ctx);
         for (uint32_t i = 0; i < values.size(); ++i) JS_SetPropertyUint32(ctx, out, i, JS_NewFloat64(ctx, values[i]));
@@ -2662,14 +2681,6 @@ bool CreateProgram(ProgramCore& core, bool scene, const std::string& source, con
     return true;
 }
 
-ScriptProgramCapabilities CapabilitiesOf(int bits) {
-    ScriptProgramCapabilities caps;
-    caps.update          = (bits & 1) != 0;
-    caps.cursor_handlers = static_cast<uint8_t>((bits >> 1) & 63);
-    caps.animation_event = (bits & 128) != 0;
-    return caps;
-}
-
 void DispatchCursor(ProgramCore& core, const ScriptProgramCapabilities& caps, ScriptCursorEvent event,
                     const ScriptHostContext& host, bool needs_capability) {
     if (! core.Usable() || core.destroyed) return;
@@ -2782,7 +2793,7 @@ PropertyScriptProgram::PropertyScriptProgram(
                         setting_animation_reference)) {
         return;
     }
-    m_capabilities = CapabilitiesOf(capabilities);
+    m_capabilities = ScriptProgramCapabilities::FromMask(capabilities);
     auto&     e      = *m_state->engine;
     CallScope scope(e, runtime, e.limits.call_budget_ms);
     WriteParams(*m_state);
@@ -2976,7 +2987,7 @@ SceneScriptProgram::SceneScriptProgram(SceneRuntimeContext& runtime, std::string
     if (! CreateProgram(*m_state, true, script_source, m_layer_name, host_context, -1, capabilities)) {
         return;
     }
-    m_capabilities = CapabilitiesOf(capabilities);
+    m_capabilities = ScriptProgramCapabilities::FromMask(capabilities);
     // The script's top level has run; now `init`, the notices and the `load` listeners.
     auto&     e = *m_state->engine;
     CallScope scope(e, &runtime, e.limits.creation_budget_ms);
@@ -3078,6 +3089,10 @@ void ScriptEngine::SetLimits(const ScriptLimits& limits) {
 
 ScriptLimits ScriptEngine::Limits() const {
     return m_context != nullptr ? m_context->limits : ScriptLimits {};
+}
+
+bool ScriptEngine::IsCalling(const SceneRuntimeContext& scene) const {
+    return m_context->call_depth != 0 && m_context->runtime == &scene;
 }
 
 void ScriptEngine::ResetStartupMetrics() { g_startup_metrics = ScriptStartupMetrics {}; }

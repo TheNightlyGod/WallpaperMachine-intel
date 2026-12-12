@@ -77,9 +77,11 @@ actor WallpaperPreviewLoader {
               (project["file"] as? String ?? "") == request.entryFile
         else { throw WallpaperPreviewFailure(message: String(localized: "The wallpaper files changed or are missing. Refresh the library before previewing.")) }
         let entry = root.appendingPathComponent(request.entryFile).resolvingSymlinksInPath()
+        let entryReadable = request.kind == .scene
+            ? Self.sceneContentExists(for: request.entryFile, in: root)
+            : Self.readableFile(entry)
         guard !request.entryFile.hasPrefix("/"), !request.entryFile.contains("\0"),
-              !request.entryFile.isEmpty, Self.contains(entry, in: root),
-              Self.readableFile(entry) || (request.kind == .scene && Self.readableFile(root.appendingPathComponent("scene.pkg")))
+              !request.entryFile.isEmpty, Self.contains(entry, in: root), entryReadable
         else { throw WallpaperPreviewFailure(message: String(localized: "The preview entry file is missing or outside this wallpaper folder.")) }
         if request.kind == .scene, !ClientPaths.hasSceneAssets(at: request.assetsURL) {
             throw WallpaperPreviewFailure(message: String(localized: "Install Wallpaper Engine’s shared scene resources before previewing a scene wallpaper."))
@@ -91,6 +93,16 @@ actor WallpaperPreviewLoader {
     private static func readableFile(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
             && FileManager.default.isReadableFile(atPath: url.path)
+    }
+
+    /// A scene keeps its entry inside a package or under the name the renderer resolves, so a
+    /// readable declared entry is not the only way its content can be present.
+    private static func sceneContentExists(for entry: String, in root: URL) -> Bool {
+        let resolved = SceneEntryPaths.resolved(for: entry, in: root)
+        return [resolved.package, resolved.description].compactMap { $0 }.contains { path in
+            let url = root.appendingPathComponent(path).resolvingSymlinksInPath()
+            return contains(url, in: root) && readableFile(url)
+        }
     }
 
     private static func contains(_ url: URL, in root: URL) -> Bool {
@@ -109,6 +121,7 @@ extension BridgeScalingMode {
         case .match: 2
         case .fill: 3
         case .matchBlurred: 4
+        case .fillBlurred: 5
         }
     }
 }

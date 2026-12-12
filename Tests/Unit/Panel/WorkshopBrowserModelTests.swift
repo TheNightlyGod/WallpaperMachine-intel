@@ -171,6 +171,49 @@ final class WorkshopBrowserModelTests: MediaPanelTestCase {
       Set(sent), Set(WorkshopSort.allCases.map(\.browseSort)), "each sort reached Steam in its own key")
   }
 
+  func testApplicationAndAssetCanBeIncludedIndependentlyAndClearRestoresTheirExclusions() async throws {
+    let panel = try makePanel()
+    let model = panel.controller.workshopBrowser
+    let type = try XCTUnwrap(WorkshopFilterCatalog.groups.first { $0.id == "type" })
+    let application = try XCTUnwrap(type.sections.first { $0.id == "type" }?.entries.first { $0.tag == "Application" })
+    let asset = try XCTUnwrap(type.sections.first { $0.id == "category" }?.entries.first { $0.tag == "Asset" })
+    try await open(panel)
+
+    func exclusions() throws -> Set<String> {
+      let request = try XCTUnwrap(WorkshopBrowseProtocol.requests.last)
+      let items = URLComponents(url: request, resolvingAgainstBaseURL: false)?.queryItems ?? []
+      XCTAssertFalse(items.contains { $0.name == "requiredtags[]" }, "including a type does not require it")
+      return Set(items.filter { $0.name == "excludedtags[]" }.compactMap(\.value))
+    }
+
+    XCTAssertEqual(try exclusions(), Set(WorkshopStore.defaultExcludedTags))
+    for entry in [application, asset] {
+      model.setIncluded(entry.tag, true)
+      try await waitFor { !panel.workshop.excludedTags.contains(entry.tag) }
+      try await loaded(panel)
+      XCTAssertFalse(try exclusions().contains(entry.tag))
+      XCTAssertEqual(model.filters.count(in: type), 1)
+      XCTAssertEqual(model.filterCount, 1)
+
+      model.clearFilters()
+      try await waitFor { panel.workshop.excludedTags == WorkshopStore.defaultExcludedTags }
+      try await loaded(panel)
+      XCTAssertEqual(try exclusions(), Set(WorkshopStore.defaultExcludedTags))
+      XCTAssertEqual(model.filters.count(in: type), 0)
+      XCTAssertEqual(model.filterCount, 0)
+    }
+
+    model.setIncluded(application.tag, true)
+    model.setIncluded(asset.tag, true)
+    try await waitFor {
+      !panel.workshop.excludedTags.contains(application.tag) && !panel.workshop.excludedTags.contains(asset.tag)
+    }
+    try await loaded(panel)
+    XCTAssertEqual(try exclusions(), ["Questionable", "Mature", "Unspecified"])
+    XCTAssertEqual(model.filters.count(in: type), 2)
+    XCTAssertEqual(model.filterCount, 2)
+  }
+
   func testClearSearchAndFiltersEmptiesTheFieldAndRestoresTheDefaults() async throws {
     let panel = try makePanel()
     let model = panel.controller.workshopBrowser
@@ -235,6 +278,59 @@ final class WorkshopBrowserModelTests: MediaPanelTestCase {
     source = panel.controller.workshopBrowse.source
     XCTAssertEqual(source.list, .browse)
     XCTAssertFalse(source.canGoBack)
+  }
+
+  /// Issue #226: Back shows the list as it was left, at once and without asking Steam again: its
+  /// tiles, the selected one and the grid's place. The draft takes back the filters the list was
+  /// shown with, whatever was chosen on the author's list.
+  func testBackShowsTheListAsItWasLeft() async throws {
+    let panel = try makePanel()
+    let model = panel.controller.workshopBrowser
+    let sleeper = ManualSleeper()
+    model.sleep = sleeper.closure
+    try await open(panel)
+    let tiles = panel.controller.workshopBrowse.items
+    let item = try XCTUnwrap(tiles.last)
+    try await panel.controller.selectWorkshopItem(id: item.id)
+    model.scrolled(to: 640)
+    let filters = model.filters
+
+    model.openAuthor(of: item)
+    try await waitFor { panel.workshop.source.key == "creator" && !panel.workshop.isLoading }
+    model.setRequired("Anime", true)
+    try await waitFor { panel.workshop.tags == ["Anime"] && !panel.workshop.isLoading }
+    let requests = WorkshopBrowseProtocol.requests.count
+    let epoch = model.scrollEpoch
+
+    await model.goBack().value
+    XCTAssertEqual(panel.controller.workshopBrowse.source.list, .browse)
+    XCTAssertEqual(panel.controller.workshopBrowse.items, tiles)
+    XCTAssertEqual(panel.controller.workshopSelectedItem?.id, item.id)
+    XCTAssertEqual(model.filters, filters)
+    XCTAssertEqual(panel.workshop.tags, [])
+    XCTAssertGreaterThan(model.scrollEpoch, epoch)
+    XCTAssertEqual(model.takeScrollTarget(), 640, "the grid goes back to where it was")
+    XCTAssertEqual(WorkshopBrowseProtocol.requests.count, requests, "Steam was not asked again")
+    sleeper.fireAll()
+  }
+
+  /// Installed's **More by this author** leaves Discover's list with its grid where it was, so
+  /// Back from the author returns there and not to the top.
+  func testBackFromAnAuthorOpenedInInstalledReturnsWhereTheGridWas() async throws {
+    let panel = try makePanel()
+    let model = panel.controller.workshopBrowser
+    let sleeper = ManualSleeper()
+    model.sleep = sleeper.closure
+    try await open(panel)
+    let item = try XCTUnwrap(panel.controller.workshopBrowse.items.last)
+    model.scrolled(to: 640)
+
+    try await panel.controller.openInstalledWorkshopAuthor(id: item.id)
+    try await waitFor { panel.workshop.source.key == "creator" && !panel.workshop.isLoading }
+    await model.goBack().value
+    XCTAssertEqual(panel.controller.workshopBrowse.source.list, .browse)
+    XCTAssertEqual(model.takeScrollTarget(), 640, "the grid goes back to where it was")
+    sleeper.fireAll()
   }
 
   func testAnItemWithNoKnownAuthorOpensNothing() async throws {
@@ -418,5 +514,250 @@ final class WorkshopBrowserModelTests: MediaPanelTestCase {
     let model = panel.controller.workshopBrowser
     model.pageDisappeared()
     XCTAssertTrue(model.previews.animations.isEmpty)
+  }
+
+  // MARK: Comments retry and pagination
+
+  /// Pure fixture builder: called from `serveComments` closures, which run off the main actor.
+  nonisolated private static func commentsPayload(
+    total: Int, entries: [(id: String?, author: String, timestamp: Int, text: String)]
+  ) -> Data {
+    let html = entries.map { entry in
+      let idAttr = entry.id.map { #" id="comment_\#($0)""# } ?? ""
+      let bodyIDAttr = entry.id.map { #" id="comment_content_\#($0)""# } ?? ""
+      return """
+        <div class="commentthread_comment responsive_body_text"\(idAttr)>
+          <a class="hoverunderline commentthread_author_link" href="x"><bdi>\(entry.author)</bdi></a>
+          <span class="commentthread_comment_timestamp" data-timestamp="\(entry.timestamp)">now</span>
+          <div class="commentthread_comment_text"\(bodyIDAttr)>\(entry.text)</div>
+        </div>
+        """
+    }.joined()
+    return (try? JSONSerialization.data(withJSONObject: [
+      "success": true, "total_count": total, "comments_html": html,
+    ])) ?? Data()
+  }
+
+  func testCommentsRetryRecoversFromInitialFailure() async throws {
+    addTeardownBlock { WorkshopBrowseProtocol.serveComments(nil) }
+    let panel = try makePanel()
+    let model = panel.controller.workshopBrowser
+    try await open(panel)
+    let item = try XCTUnwrap(panel.controller.workshopBrowse.items.first)
+
+    WorkshopBrowseProtocol.serveComments { _ in .success(Data("not json".utf8)) }
+    await model.loadComments(for: item)
+    guard case .failed(item.id, let message) = model.comments else {
+      return XCTFail("expected failed comments state, got \(model.comments)")
+    }
+    XCTAssertFalse(message.isEmpty)
+
+    WorkshopBrowseProtocol.serveComments { _ in
+      .success(Self.commentsPayload(total: 1, entries: [("101", "Alice", 1_759_312_800, "Great!")]))
+    }
+    await model.retryComments(for: item).value
+    guard case .loaded(item.id, let thread, let nextStart, let hasMore, false, nil) = model.comments else {
+      return XCTFail("expected loaded comments after retry, got \(model.comments)")
+    }
+    XCTAssertEqual(thread.total, 1)
+    XCTAssertEqual(thread.comments.map(\.text), ["Great!"])
+    XCTAssertEqual(nextStart, 1)
+    XCTAssertFalse(hasMore)
+  }
+
+  func testCommentsPaginationAppendsPagesDeduplicatesAndStopsCleanly() async throws {
+    addTeardownBlock { WorkshopBrowseProtocol.serveComments(nil) }
+    let panel = try makePanel()
+    let model = panel.controller.workshopBrowser
+    try await open(panel)
+    let item = try XCTUnwrap(panel.controller.workshopBrowse.items.first)
+
+    WorkshopBrowseProtocol.serveComments { url in
+      let start = Int(WorkshopBrowseProtocol.values("start", in: url) ?? "0") ?? 0
+      switch start {
+      case 0:
+        return .success(Self.commentsPayload(total: 4, entries: [
+          ("1", "A", 1000, "First"),
+          ("2", "B", 900, "Second"),
+        ]))
+      case 2:
+        // Comment #2 overlaps from a newly posted comment shifting offsets; #3 and #4 are new.
+        return .success(Self.commentsPayload(total: 5, entries: [
+          ("2", "B", 900, "Second"),
+          ("3", "C", 800, "Third"),
+          ("4", "D", 700, "Fourth"),
+        ]))
+      default:
+        return .success(Self.commentsPayload(total: 5, entries: []))
+      }
+    }
+
+    await model.loadComments(for: item)
+    guard case .loaded(item.id, let page1, let start1, let more1, false, nil) = model.comments else {
+      return XCTFail("expected page 1 loaded, got \(model.comments)")
+    }
+    XCTAssertEqual(page1.comments.map(\.id), ["1", "2"])
+    XCTAssertEqual(start1, 2)
+    XCTAssertTrue(more1)
+
+    await model.requestMoreComments(for: item).value
+    guard case .loaded(item.id, let page2, let start2, let more2, false, nil) = model.comments else {
+      return XCTFail("expected page 2 loaded, got \(model.comments)")
+    }
+    XCTAssertEqual(page2.comments.map(\.id), ["1", "2", "3", "4"], "overlapping comment is deduplicated")
+    XCTAssertEqual(page2.total, 5)
+    XCTAssertEqual(start2, 5)
+    XCTAssertFalse(more2, "stops cleanly once nextStart reaches total")
+    XCTAssertEqual(
+      WorkshopBrowseProtocol.commentRequests.compactMap { WorkshopBrowseProtocol.values("start", in: $0) },
+      ["0", "2"])
+
+    // Calling again once exhausted makes no further request.
+    await model.loadMoreComments(for: item)
+    XCTAssertEqual(WorkshopBrowseProtocol.commentRequests.count, 2)
+  }
+
+  func testCommentsLoadMoreFailureKeepsLoadedCommentsAndStopsOnEmptyOrDuplicatePage() async throws {
+    addTeardownBlock { WorkshopBrowseProtocol.serveComments(nil) }
+    let panel = try makePanel()
+    let model = panel.controller.workshopBrowser
+    try await open(panel)
+    let item = try XCTUnwrap(panel.controller.workshopBrowse.items.first)
+
+    WorkshopBrowseProtocol.serveComments { url in
+      let start = Int(WorkshopBrowseProtocol.values("start", in: url) ?? "0") ?? 0
+      if start == 0 {
+        return .success(Self.commentsPayload(total: 10, entries: [
+          (nil, "A", 1000, "Only comment"),
+        ]))
+      }
+      return .success(Data("broken".utf8))
+    }
+
+    await model.loadComments(for: item)
+    await model.loadMoreComments(for: item)
+    guard case .loaded(item.id, let kept, let startAfterFail, true, false, let error) = model.comments else {
+      return XCTFail("expected existing comments kept with loadMoreError, got \(model.comments)")
+    }
+    XCTAssertEqual(kept.comments.map(\.text), ["Only comment"])
+    XCTAssertEqual(startAfterFail, 1)
+    XCTAssertNotNil(error)
+
+    // Retrying with only a duplicate comment (no id) stops cleanly instead of looping forever.
+    WorkshopBrowseProtocol.serveComments { _ in
+      .success(Self.commentsPayload(total: 10, entries: [
+        (nil, "A", 1000, "Only comment"),
+      ]))
+    }
+    await model.requestMoreComments(for: item).value
+    guard case .loaded(item.id, let final, _, let hasMore, false, nil) = model.comments else {
+      return XCTFail("expected loaded state after duplicate page, got \(model.comments)")
+    }
+    XCTAssertEqual(final.comments.map(\.text), ["Only comment"])
+    XCTAssertFalse(hasMore, "a page that yields no new comments stops pagination cleanly")
+  }
+
+  // MARK: Inspector tag toggle, active filter chips, and Hide installed
+
+  func testToggleTagFromInspectorTogglesRequiredAndExcludedAndSearches() async throws {
+    let panel = try makePanel()
+    let model = panel.controller.workshopBrowser
+    try await open(panel)
+
+    model.toggleTagFromInspector("anime", exclude: false)
+    try await waitFor { panel.workshop.tags == ["Anime"] && !panel.workshop.isLoading }
+    XCTAssertEqual(model.filters.chipSelection("Anime"), .required)
+
+    model.toggleTagFromInspector("Anime", exclude: false)
+    try await waitFor { panel.workshop.tags.isEmpty && !panel.workshop.isLoading }
+    XCTAssertEqual(model.filters.chipSelection("Anime"), .plain)
+
+    model.toggleTagFromInspector("Anime", exclude: true)
+    try await waitFor { panel.workshop.excludedTags.contains("Anime") && !panel.workshop.isLoading }
+    XCTAssertEqual(model.filters.chipSelection("Anime"), .excluded)
+
+    model.toggleTagFromInspector("Anime", exclude: true)
+    try await waitFor { !panel.workshop.excludedTags.contains("Anime") && !panel.workshop.isLoading }
+    XCTAssertEqual(model.filters.chipSelection("Anime"), .plain)
+  }
+
+  func testHideInstalledFiltersClientSideWithoutRefetchingAndActiveFilterChipsMatchCount()
+    async throws
+  {
+    var collection = WorkshopBrowseProtocol.Row(id: "900", title: "My Collection")
+    collection.collectionChildren = ["1000", "1001"]
+    let panel = try makePanel(rows: rows(2) + [collection], pages: 3, count: 90)
+    let model = panel.controller.workshopBrowser
+    try await open(panel)
+    panel.store.librarySnapshot.wallpapers = [
+      BridgeWallpaperEntry(
+        id: "1000", title: "Installed 0", kind: .video, supported: true, active: false,
+        selected: false, previewPath: nil),
+      BridgeWallpaperEntry(
+        id: "1001", title: "Installed 1", kind: .video, supported: true, active: false,
+        selected: false, previewPath: nil),
+    ]
+
+    let requestsBefore = WorkshopBrowseProtocol.requests.count
+    model.setHideInstalled(true)
+    XCTAssertEqual(
+      WorkshopBrowseProtocol.requests.count, requestsBefore,
+      "Hide installed filters client-side without asking Steam again")
+    let visible = model.visibleItems(in: panel.controller.workshopBrowse)
+    XCTAssertEqual(
+      visible.map(\.id), ["900"],
+      "installed wallpapers are hidden while collections stay visible")
+    XCTAssertEqual(model.filterCount, 1)
+    XCTAssertEqual(model.activeFilterChips.map(\.id), ["hide-installed"])
+
+    // Clearing when only Hide installed is active sends no unnecessary Steam request.
+    model.clearFilters()
+    XCTAssertFalse(model.filters.hideInstalled)
+    XCTAssertEqual(WorkshopBrowseProtocol.requests.count, requestsBefore)
+
+    // Combine Hide installed with required, included-against-default, and excluded filters.
+    model.setHideInstalled(true)
+    model.setRequired("Approved", true)
+    model.setIncluded("Mature", true)
+    model.setIncluded("Anime", false)
+    try await waitFor { !panel.workshop.isLoading && panel.workshop.tags == ["Approved"] }
+    let chips = model.activeFilterChips
+    XCTAssertEqual(chips.count, model.filterCount)
+    XCTAssertEqual(chips.map(\.id), ["hide-installed", "req-Approved", "inc-Mature", "exc-Anime"])
+    XCTAssertEqual(chips.last?.tone, .excluded)
+    chips.first?.onRemove()
+    XCTAssertFalse(model.filters.hideInstalled)
+  }
+
+  /// Removing a required chip for a default-excluded Workshop tag restores the tag to its default
+  /// excluded state in one click instead of leaving behind a duplicate included chip.
+  func testRemovingRequiredDefaultExcludedTagChipRestoresDefaultExclusionInOneClick() async throws {
+    let panel = try makePanel()
+    let model = panel.controller.workshopBrowser
+    try await open(panel)
+
+    model.setChip("Mature", .required)
+    try await waitFor { !panel.workshop.isLoading && panel.workshop.tags == ["Mature"] }
+    XCTAssertEqual(model.filterCount, 1)
+    XCTAssertEqual(model.activeFilterChips.map(\.id), ["req-Mature"])
+
+    model.activeFilterChips[0].onRemove()
+    try await waitFor { !panel.workshop.isLoading && panel.workshop.tags.isEmpty }
+    XCTAssertTrue(model.filters.tags.isEmpty)
+    XCTAssertTrue(model.filters.excludedTags.contains("Mature"))
+    XCTAssertEqual(model.filterCount, 0)
+    XCTAssertTrue(model.activeFilterChips.isEmpty)
+  }
+
+  func testCopyLinkValidatesThroughExternalLinkAndUsesCopySeam() async throws {
+    let panel = try makePanel()
+    let model = panel.controller.workshopBrowser
+    var copied: [URL] = []
+    model.copyURL = { copied.append($0) }
+    try await open(panel)
+    let item = try XCTUnwrap(panel.controller.workshopBrowse.items.first)
+
+    model.copyLink(for: item)
+    XCTAssertEqual(copied, [try XCTUnwrap(ExternalLink.workshopItem(id: item.id))])
   }
 }

@@ -40,6 +40,25 @@ final class WorkshopInspectorTests: MediaPanelTestCase {
       WorkshopInspectorButton.buttons(
         for: download(item(), job: DownloadRow(id: "222", title: "T", errorMessage: "No."))),
       [.downloadAgain, .downloadAndApply], "after a failure Download says again; the plain one stays beside it")
+    XCTAssertEqual(
+      WorkshopInspectorButton.trailingButtons(for: download(item())), [],
+      "nothing to remove before it is in the library")
+  }
+
+  func testAnItemThatIsNotInstalledNeverOffersApplyOrTheTrash() {
+    let states = [
+      download(item()), download(item(), canApply: false), download(item(kind: "Application")),
+      download(item(collection: 3)),
+      download(item(), request: DownloadRequestRow(id: "222", title: "T", stage: .setup)),
+      download(item(), job: DownloadRow(id: "222", title: "T", isPending: true)),
+      download(item(), job: DownloadRow(id: "222", title: "T", isPaused: true)),
+    ]
+    for state in states {
+      let buttons = WorkshopInspectorButton.buttons(for: state)
+        + WorkshopInspectorButton.trailingButtons(for: state)
+      XCTAssertFalse(buttons.contains(.apply), "\(buttons)")
+      XCTAssertFalse(buttons.contains(.moveToTrash), "\(buttons)")
+    }
   }
 
   func testWhileADownloadIsUnderWayTheInspectorWatchesItAndOffersNoSecondRequest() {
@@ -81,6 +100,9 @@ final class WorkshopInspectorTests: MediaPanelTestCase {
     for opener in [WorkshopInspectorButton.continueSetup, .finishSignIn, .progress(label: "Downloading")] {
       XCTAssertNil(opener.actionKey(forItem: id), "\(opener) only opens the dialog or the list")
     }
+    XCTAssertNil(
+      WorkshopInspectorButton.apply.actionKey(forItem: id),
+      "Apply runs under its ApplyOffer's key, activate or reapplyWallpaper")
 
     // The keys are the ones the actions run under: busy from the click until the action is over.
     let panel = try makeDiscoverPanel()
@@ -104,17 +126,24 @@ final class WorkshopInspectorTests: MediaPanelTestCase {
     XCTAssertTrue(controller.isBusy(WorkshopInspectorButton.openCollection.actionKey(forItem: "900")!))
   }
 
-  func testAnItemThatIsAlreadyInstalledOffersNoDownloadAndTheStateSaysSo() {
+  func testAnInstalledItemLeadsWithApplyAndEndsWithTheTrash() {
     let installed = download(item(), installed: true)
     XCTAssertTrue(installed.isInstalled)
     XCTAssertFalse(installed.offersDownloadAndApply, "never for an installed wallpaper")
-    XCTAssertEqual(WorkshopInspectorButton.buttons(for: installed), [.moveToTrash])
+    XCTAssertEqual(WorkshopInspectorButton.buttons(for: installed), [.apply])
+    XCTAssertEqual(WorkshopInspectorButton.trailingButtons(for: installed), [.moveToTrash])
+    let elsewhere = download(item(), installed: true, canApply: false)
     XCTAssertEqual(
-      WorkshopInspectorButton.buttons(for: download(item(), installed: true, canApply: false)),
-      [.moveToTrash], "removal does not require a display that can apply the wallpaper")
+      WorkshopInspectorButton.buttons(for: elsewhere), [.apply],
+      "Apply stays where the target cannot take it: its offer disables it")
     XCTAssertEqual(
-      WorkshopInspectorButton.buttons(for: download(item(collection: 3), installed: true)),
-      [.openCollection], "a collection never offers to delete its wallpapers")
+      WorkshopInspectorButton.trailingButtons(for: elsewhere), [.moveToTrash],
+      "removal does not require a display that can apply the wallpaper")
+    let collection = download(item(collection: 3), installed: true)
+    XCTAssertEqual(WorkshopInspectorButton.buttons(for: collection), [.openCollection])
+    XCTAssertEqual(
+      WorkshopInspectorButton.trailingButtons(for: collection), [],
+      "a collection never offers to delete its wallpapers")
   }
 
   // MARK: Tiles
@@ -130,23 +159,18 @@ final class WorkshopInspectorTests: MediaPanelTestCase {
         isInstalled: installed, isFavorite: favorite, download: nil)
     }
     XCTAssertEqual(WorkshopTileCell.marks(of: tile()), [])
-    XCTAssertEqual(WorkshopTileCell.marks(of: tile(installed: true)), [.installed])
+    XCTAssertEqual(WorkshopTileCell.marks(of: tile(installed: true)), [.inLibrary])
     XCTAssertEqual(WorkshopTileCell.marks(of: tile(tags: ["Scene", "Approved"])), [.approved])
     XCTAssertEqual(
       WorkshopTileCell.marks(of: tile(installed: true, favorite: true, tags: ["Approved"])),
-      [.installed, .approved, .favorite], "the check, the trophy, then the heart")
+      [.inLibrary, .approved, .favorite], "the library mark, the trophy, then the heart")
     XCTAssertEqual(WorkshopTileCell.marks(of: tile(tags: ["Scene", "Preset"])), [.preset])
     var subscribed = tile()
     subscribed.isSubscribed = true
     XCTAssertEqual(WorkshopTileCell.marks(of: subscribed), [.subscribed])
     XCTAssertEqual(
       WorkshopTileCell.marks(of: tile(installed: true, tags: ["Preset", "Approved"])),
-      [.installed, .approved, .preset], "a preset is marked after what it shares with any wallpaper")
-    XCTAssertEqual(WorkshopTileCell.Mark.installed.label, "In your library")
-    XCTAssertEqual(WorkshopTileCell.Mark.approved.label, "Approved by Wallpaper Engine")
-    XCTAssertEqual(WorkshopTileCell.Mark.favorite.label, "Favorite")
-    XCTAssertEqual(WorkshopTileCell.Mark.preset.label, "Preset")
-    XCTAssertEqual(WorkshopTileCell.Mark.subscribed.label, "Subscribed on Steam")
+      [.inLibrary, .approved, .preset], "a preset is marked after what it shares with any wallpaper")
   }
 
   func testVoiceOversActionForATileIsNamedForWhatTheDoubleClickDoes() throws {
@@ -175,7 +199,7 @@ final class WorkshopInspectorTests: MediaPanelTestCase {
   }
 
   func testEveryGlyphOfARingHasItsOwnSymbol() {
-    let glyphs: [TileDownloadState.Glyph] = [.play, .shield, .download, .refresh]
+    let glyphs: [TileDownloadState.Glyph] = [.resume, .shield, .download, .refresh]
     let symbols = glyphs.map(\.systemImage)
     XCTAssertEqual(Set(symbols).count, glyphs.count)
     XCTAssertTrue(symbols.allSatisfy { !$0.isEmpty })
@@ -234,5 +258,23 @@ final class WorkshopInspectorTests: MediaPanelTestCase {
     model.openURL = { opened.append($0); return true }
     XCTAssertFalse(ExternalLink.open(URL(string: "https://example.com/x")!, using: model.openURL))
     XCTAssertTrue(opened.isEmpty)
+  }
+
+  func testUpdatedLabelFormatsPositiveTimestampsAndOmitsMissingOrZero() {
+    var dated = item("222")
+    let timestamp = Date(timeIntervalSince1970: 1_790_000_000)
+    dated.timeUpdated = timestamp
+    let expectedDate = timestamp.formatted(
+      Date.FormatStyle(date: .abbreviated, time: .omitted).locale(english))
+    XCTAssertEqual(
+      WorkshopInspector.updatedLabel(for: dated, locale: english), "Updated \(expectedDate)")
+
+    var undated = item("222")
+    undated.timeUpdated = nil
+    XCTAssertNil(WorkshopInspector.updatedLabel(for: undated, locale: english))
+
+    var epoch = item("222")
+    epoch.timeUpdated = Date(timeIntervalSince1970: 0)
+    XCTAssertNil(WorkshopInspector.updatedLabel(for: epoch, locale: english))
   }
 }

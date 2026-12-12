@@ -69,7 +69,10 @@
 brew install --cask wallpapermachine
 ```
 
-이후 과정은 시작 가이드에서 안내하고, 그다음부터는 앱이 스스로 업데이트합니다.
+Nix를 사용하시나요? [Nix 가이드](docs/nix.md)에서 flake 패키지와 Home Manager 또는
+nix-darwin을 통한 선언적 설정 방법을 확인할 수 있습니다.
+
+이후 과정은 시작 가이드에서 안내합니다. 앱은 새 버전을 자동으로 확인하고 다운로드하기 전에 묻습니다.
 [설치 가이드](https://www.wallpapermachine.app/guides/install/)(영문)에서 모든 단계를
 그림과 함께 볼 수 있습니다.
 
@@ -102,10 +105,11 @@ brew install --cask wallpapermachine
 | [**에너지**](docs/features/performance.md#energy-use) | 설정 → 성능에서 앱이 쓰는 전력을 보여 주고, 노트북에서는 시간당 배터리 소모량도 보여 줍니다. 여기서 설정을 바꾸면 변경 전후를 비교합니다. 설치된 배경화면은 측정이 끝나면 각각 에너지 등급이 표시됩니다. |
 | [**네이티브**](docs/features/appearance.md) | 다른 macOS 앱처럼 라이트, 다크, 강조 색상을 따르며, English, [简体中文, 繁體中文, 日本語, 한국어, Português](docs/features/control-panel.md#language)를 지원합니다. |
 | [**가져오기**](docs/features/control-panel.md#downloads-and-import) | 갖고 있는 Wallpaper Engine 폴더나 내 동영상과 사진을 가져옵니다. 보관함이나 Dock 아이콘에 끌어다 놓거나 **가져오기**를 사용하세요. 앱은 파일을 복사하고 원본은 그대로 둡니다. |
+| [**연결된 폴더**](docs/features/linked-folders.md) | 내 배경화면 폴더를 한 번만 연결하세요. 폴더에 넣은 배경화면은 보관함에 나타나고, **삭제 반영**을 켜면 폴더에서 삭제한 파일은 보관함에서도 사라집니다. |
 | [**설정 보관**](docs/features/backup-restore.md#local-backup-and-restore) | 설정과 앱이 보관한 파일을 내보내고, 원하면 배경화면 보관함 전체도 함께 내보냅니다. 복원은 다음 실행 때 적용되며 되돌릴 수 있고, 적용 전에 충돌을 미리 확인합니다. 로그인 정보와 비밀번호는 이 Mac에만 남습니다. |
 | [**외장 드라이브**](docs/features/library-location.md) | 배경화면 보관함과 다운로드를 외장 드라이브나 다른 폴더에 두고, 언제든 이 Mac으로 다시 옮길 수 있습니다. 설정과 Steam 로그인 정보는 이 Mac에 남습니다. |
 | [**이미지 배치**](docs/features/wallpaper-properties.md#image-placement) | 가져온 사진과 저장한 pixiv 페이지의 위치와 크기를 디스플레이마다 따로 조정합니다. 원본 이미지는 바뀌지 않습니다. |
-| [**데스크탑 위젯**](docs/features/desktop-widgets.md) | 어떤 배경화면 위에도 데스크탑에 시계(디지털, 아날로그, 다른 도시의 시간), 날짜(음력 등 다른 달력 체계 포함), 월 달력, 메모, 카운트다운, 인사말, 배터리 잔량, 다음 일출 또는 일몰을 표시하고, 배경화면을 바꿔도 그대로 유지합니다. 디스플레이마다 원하는 위치로 드래그하고 크기, 서체, 굵기, 색상, 형식을 고를 수 있습니다. |
+| [**데스크탑 위젯**](docs/features/desktop-widgets.md) | 어떤 배경화면 위에도 데스크탑에 시계(디지털, 아날로그, 다른 도시의 시간), 날짜(음력 등 다른 달력 체계 포함), 월 달력, 메모, 카운트다운, 인사말, 배터리 잔량, 다음 일출 또는 일몰을 표시하고, 배경화면을 바꿔도 그대로 유지합니다. 기성품 위젯(큰 시계, 날짜를 곁들인 시계, 세계 시계, 음력 날짜 등)이나 빈 위젯으로 시작하고, 디스플레이마다 큰 캔버스에서 원하는 위치로 드래그하고 핸들로 크기를 바꾸거나 회전할 수 있으며, 고른 위젯의 설정이 캔버스 옆에 있습니다. 스타일도 꾸밀 수 있습니다. 설치된 모든 서체, 기울임꼴, 자간과 대소문자, 단색이나 그라디언트, 외곽선, 글로우, 원하는 색상과 방향의 그림자, 배경 판과 기울기를 고르거나 네온, 유리 같은 완성된 스타일을 적용할 수 있고, 시계는 숫자를 세로로 쌓거나 오전/오후를 숨기고, 문자판에는 숫자나 분 눈금을 표시할 수 있습니다. |
 | [**자동 일시 정지**](docs/architecture.md#desktop-wallpaper-windows-and-private-api-handling) | 가려진 디스플레이의 배경화면은 멈추고, 잠자기나 잠금 상태에서는 모두 일시 정지합니다. [재생 규칙](docs/features/performance.md#playback)으로 다른 앱이 소리를 낼 때, 다른 앱이나 지정한 앱이 맨 앞에 있을 때, 지정한 앱이 실행 중일 때, 배터리가 부족할 때, 저전력 모드일 때, Mac이 고온 상태일 때, 집중 모드 중에, 한동안 키보드나 마우스, 트랙패드 입력이 없을 때도 일시 정지하거나 음소거할 수 있습니다. 디스플레이가 여러 대라면 지금 쓰는 디스플레이만 재생하도록 할 수도 있습니다. 직접 멈춘 배경화면은 다시 재생할 때까지 멈춰 있습니다. |
 | [**자동화**](docs/features/automation.md) | 요일과 시간 예약, 현재 위치의 일출·일몰 시각, 라이트/다크 화면 모드별 선택, [데스크탑마다 다른 배경화면](docs/features/spaces.md), 집중 모드 동안만 쓰는 임시 배경화면이나 재생목록. 단축키, 단축어, Siri, Spotlight, 링크로 재생을 제어하고, 모든 배경화면을 음소거하고, 무작위 배경화면을 고르고, 배경화면, 저장된 재생목록, 속성 프리셋을 적용할 수 있습니다. |
 | [**잠금 화면**](docs/features/lock-screen.md) | 장면, 동영상, 웹 및 정지 이미지 배경화면으로 잠금 화면도 움직이게 할 수 있습니다. 실험적 기능이며 기본적으로 꺼져 있습니다. |
@@ -123,19 +127,16 @@ brew install --cask wallpapermachine
   gh attestation verify WallpaperMachine-*-arm64.dmg --repo WallpaperMachine/WallpaperMachine
   ```
 - **개인정보 보호.** 앱은 사용자가 요청한 일에만 인터넷을 사용합니다. 창작마당을 열 때는 Steam,
-  pixiv를 열 때는 pixiv, 업데이트를 확인할 때는 GitHub에 연결합니다.
+  pixiv를 열 때는 pixiv, 업데이트를 확인할 때는 공식 웹사이트 또는 GitHub에 연결합니다.
   [성능 데이터 전송](docs/features/telemetry.md)을 켠 경우에만 로딩 시간, 프레임률,
   Mac 모델이 담긴 작은 보고서를 하루에 한 번 보냅니다. 이 보고서에는 이름, 파일,
   계정 정보가 없으며, 끄면 보낸 데이터도 삭제됩니다. 그 밖에는 그날 앱을 실행했다는
   [일일 실행 기록](docs/features/telemetry.md#daily-active-count)만 설치 ID 없이 버전 정보와 함께
   보냅니다. 몇 대의 Mac에서 쓰이는지 알기 위해서입니다.
   로그인 정보와 비밀번호는 Mac에만 남습니다.
-- **업데이트 검증.** 내장 업데이터는 SHA-256 해시가 릴리스와 일치하는 디스크 이미지만
-  설치합니다. 검증할 수 없는 파일은
-  [설치하지 않고 거부합니다](docs/features/updates.md#downloading).
-  중국 본토에서 VPN 없이 쓰는 경우처럼 GitHub에 연결할 수 없으면
-  [공개 GitHub 다운로드 프록시](docs/features/updates.md#what-a-check-reads)로 같은 파일을
-  받으며, 프록시는 설치되는 내용을 바꿀 수 없습니다.
+- **서명된 업데이트.** Sparkle은 WallpaperMachine의 업데이트 목록과 설치 파일의 서명을
+  확인한 뒤 압축을 풉니다. 공식 웹사이트를 먼저 사용하고 연결이 실패하면 GitHub에서
+  다시 시도합니다. [다운로드와 재시작 시점은 직접 선택합니다](docs/features/updates.md).
 - **유지 관리.** 새 버전이 자주 나오고, 모든 버전은 영어와 简体中文으로
   [변경 내역](CHANGELOG.md)에 정리됩니다.
 - **문제 보고.** 배경화면 세부 정보의 **작동하지 않나요? GitHub에 문제 보고**를 누르면
@@ -226,9 +227,8 @@ Mac 사용자 이름, Steam 계정 이름은 자동으로 가려집니다.
 1.8.2 이하 버전은 공증을 받지 않은 빌드라서 macOS는 시스템 설정 → 개인정보 보호 및 보안에서
 **그래도 열기**를 클릭할 때까지 첫 실행을 막습니다.
 [설치 가이드](https://www.wallpapermachine.app/guides/install/)(영문)가 다운로드부터
-시작 가이드까지 안내합니다. 그 후로는 앱이 새 버전을 직접 확인합니다. 앱이 응용 프로그램
-폴더에 있고 현재 계정에 수정 권한이 있으면, 메뉴에 **재시작하여 업데이트**가 나타납니다.
-Homebrew로 설치한 앱도 같은 방식으로 업데이트됩니다.
+시작 가이드까지 안내합니다. 그 후로는 앱이 새 버전을 직접 확인합니다. 메뉴 막대에서 새 버전을
+선택하면 변경 내용을 읽고 설치할 수 있습니다. Homebrew로 설치한 앱도 같은 방식으로 업데이트합니다.
 
 </details>
 
@@ -307,6 +307,37 @@ python3 scripts/build.py --configuration Release   # 렌더러, 바인딩, Xcode
 | [LICENSING.md](LICENSING.md) | 라이선스, 코드 출처, 우선 지원, 구성 요소별 라이선스 |
 | [SPONSORS.md](SPONSORS.md) | Open Collective 후원, 우선 지원, 그 밖의 도움 방법 |
 | [AGENTS.md](AGENTS.md) | 이 저장소에서 작업하는 AI 에이전트를 위한 규칙 |
+
+## MMFoundation의 다른 앱
+
+<!-- MMFoundation's other Mac app. The icon is the one on MMFoundation's GitHub profile
+     (MMFoundation/.github, profile/assets) and the sentence follows OhMyShot's README and
+     repository description: change them together. README.md, README.zh-CN.md, README.ko.md and
+     README.pt-BR.md carry the same block; the website link goes to its Chinese pages from Chinese. -->
+<p align="center">
+  <a href="https://www.ohmyshot.org">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/MMFoundation/.github/main/profile/assets/ohmyshot-dark.png">
+      <img src="https://raw.githubusercontent.com/MMFoundation/.github/main/profile/assets/ohmyshot-light.png" width="72" height="72" alt="OhMyShot 앱 아이콘">
+    </picture>
+  </a>
+</p>
+
+<h3 align="center"><a href="https://www.ohmyshot.org">OhMyShot</a></h3>
+
+<p align="center">
+  WallpaperMachine을 만드는 팀의 네이티브 macOS 캡처 도구입니다. 스크린샷, 화면 녹화, 주석, 화면 고정,
+  온디바이스 OCR을 지원하며, 메뉴 막대에서 대기하는 동안에는 자원을 거의 쓰지 않도록 만들었습니다.
+  WallpaperMachine처럼 무료 오픈 소스입니다.
+</p>
+
+<p align="center">
+  <a href="https://github.com/MMFoundation/OhMyShot/releases/latest"><img src="https://img.shields.io/badge/OhMyShot-%EB%AC%B4%EB%A3%8C_%EB%8B%A4%EC%9A%B4%EB%A1%9C%EB%93%9C-3D7FEA?style=for-the-badge&logo=apple&logoColor=white" height="28" alt="OhMyShot 무료 다운로드"></a>
+</p>
+
+<p align="center">
+  <sub>macOS 26 Tahoe 이상&ensp;·&ensp;Apple 실리콘&ensp;·&ensp;<a href="https://www.ohmyshot.org">웹사이트</a>&ensp;·&ensp;<a href="https://github.com/MMFoundation/OhMyShot">GitHub 소스 코드</a></sub>
+</p>
 
 ## Open Collective 후원
 

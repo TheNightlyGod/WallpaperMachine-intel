@@ -14,6 +14,7 @@ enum ShellPopover: Hashable, Sendable {
   case playlist
   /// The downloads button's list.
   case downloads
+  case workshopUpdates
 }
 
 /// How the window adapts to its width. Below `compactWidth` there is not room for a readable grid,
@@ -124,6 +125,13 @@ final class ShellModel {
   /// Whether the Filters sidebar is on show: open, on a page that has filters.
   var areFiltersShown: Bool { hasFilters && isFiltersChoice }
 
+  /// Whether View › Show/Hide Wallpaper Details is offered: the page on show has the column and
+  /// the guide is closed. Settings has no inspector, and the guide covers it while the toolbar that
+  /// holds its button is hidden.
+  var canToggleInspector: Bool { hasInspector && !isWelcomeOpen }
+  /// Whether View › Show/Hide Filters is offered, by the same rule as `canToggleInspector`.
+  var canToggleFilters: Bool { hasFilters && !isWelcomeOpen }
+
   /// Whether the inspector is open on the pages that have one. Without a choice of the person's it
   /// follows the window: open when there is room, closed in a narrow window. A choice made in a
   /// narrow window holds when the window grows, and one made in a wide window when it shrinks.
@@ -147,8 +155,11 @@ final class ShellModel {
     set { isReportedPopoverOpen = newValue }
   }
 
-  /// The popover an area presents from its own state: the library's Import.
-  private var isAreaPopoverOpen: Bool { controller.library.importAnchor != nil }
+  /// The popovers areas present from their own state: the library's Import and Desktop Widgets'
+  /// popovers (Ready-made picker and wallpaper scope chooser).
+  private var isAreaPopoverOpen: Bool {
+    controller.library.importAnchor != nil || controller.widgetsSettings.hasOpenPopover
+  }
 
   /// What the shell contributes to the support prompt's conditions: the offer waits while the guide
   /// or a popover is up and while a wallpaper is being switched or waiting to be. The presenter adds
@@ -236,6 +247,15 @@ final class ShellModel {
     }
   }
 
+  @discardableResult
+  func randomWallpaper() -> Task<Void, Never> {
+    let controller = controller
+    let display = controller.targetDisplayID
+    return controller.launch(PanelActionCoordinator.key("randomWallpaper", displayID: display)) {
+      try await controller.randomWallpaper(displayID: display)
+    }
+  }
+
   /// Whether each of those is in flight, which disables its own button and no other.
   var isPlaybackBusy: Bool { controller.isBusy(PanelActionCoordinator.key("playback")) }
   var isPreviousBusy: Bool {
@@ -246,6 +266,10 @@ final class ShellModel {
     controller.isBusy(
       PanelActionCoordinator.key("nextWallpaper", displayID: controller.targetDisplayID))
   }
+  var isRandomBusy: Bool {
+    controller.isBusy(
+      PanelActionCoordinator.key("randomWallpaper", displayID: controller.targetDisplayID))
+  }
 
   /// Show in library: opens Installed with the wallpaper selected.
   @discardableResult
@@ -254,6 +278,21 @@ final class ShellModel {
     return controller.launch(PanelActionCoordinator.key("showInstalled", id: id)) {
       try await controller.showInstalled(id)
     }
+  }
+
+  /// Selects the wallpaper the app asked to reveal in the inspector (for example from the menu bar
+  /// panel), once, and opens the inspector column even in a narrow window. A reveal made before
+  /// the window existed is picked up as the window opens; one already acted on is not repeated.
+  @discardableResult
+  func adoptWallpaperReveal() -> Task<Void, Never>? {
+    let navigation = controller.navigation
+    guard navigation.wallpaperRevealToken != navigation.handledWallpaperRevealToken else { return nil }
+    navigation.handledWallpaperRevealToken = navigation.wallpaperRevealToken
+    guard let id = navigation.revealedWallpaperID else { return nil }
+    closePopover()
+    if isCompact && isFiltersChoice { isFiltersChoice = false }
+    inspectorChoice = true
+    return showInstalled(id)
   }
 
   /// A row of Recently used: applies the wallpaper to the target display.
@@ -347,11 +386,17 @@ final class ShellModel {
 
   // MARK: Keyboard
 
-  /// Escape, for what the shell owns. An open name field of the Collections section is cancelled
+  /// Escape, for what the shell owns. The welcome guide covers everything, so while it is open
+  /// Escape is its **Skip setup**, and is used up even where that does nothing (the Start page, a
+  /// choice being committed). Otherwise an open name field of the Collections section is cancelled
   /// first, then an open popover; a selection (the library's) is left to the library page. True when
   /// the shell used the key.
   @discardableResult
   func handleEscape() -> Bool {
+    if isWelcomeOpen {
+      controller.welcome.skipSetup()
+      return true
+    }
     if collectionEditor.isOpen {
       collectionEditor.cancel()
       return true

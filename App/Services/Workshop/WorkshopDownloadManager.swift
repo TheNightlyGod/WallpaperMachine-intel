@@ -10,7 +10,8 @@ final class WorkshopDownload: Identifiable {
     /// Every download slot is taken.
     case slot
     /// A running job is still signing in; its outcome decides whether the saved sign-in works,
-    /// and prompts must not pile up.
+    /// and prompts must not pile up. A running job that Steam refused for its sign-in limit
+    /// also holds the queue until it has stopped: another sign-in would meet the same limit.
     case signIn
     /// Sessions cannot share a sign-in (**Keep me signed in** is off, or Steam allows this
     /// account one session), so jobs run one after another.
@@ -57,8 +58,6 @@ final class WorkshopDownload: Identifiable {
   var bytesPerSecond: Double? { isQueued ? nil : worker.bytesPerSecond }
   var secondsRemaining: Int? { isQueued ? nil : worker.secondsRemaining }
 
-  /// A job that only signs in and downloads nothing.
-  var isSignIn: Bool { id == WorkshopDownloadManager.signInID }
   /// The SteamCMD run behind this job; nil for one signed in with a QR code.
   var steamCMD: WorkshopDownloader? { worker as? WorkshopDownloader }
 
@@ -88,8 +87,6 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
   /// The choices Settings offers. More sessions mean more Steam sign-ins per minute, so the
   /// ceiling stays at what a real account has been seen to sustain.
   nonisolated static let concurrentDownloadRange = 1...6
-  /// Id of the sign-in-only job; there is at most one, like the shared-assets job.
-  static let signInID = "steam-sign-in"
 
   private(set) var downloads: [WorkshopDownload] = []
   private(set) var savedAccount: String?
@@ -112,6 +109,7 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
   /// Called when a job's SteamCMD ended before Steam accepted the sign-in and Steam gave no
   /// reason, which is how an outdated SteamCMD fails; the store checks for a newer one.
   @ObservationIgnored var onUnexplainedSignInFailure: (@MainActor (WorkshopDownload) -> Void)?
+  @ObservationIgnored var onRateLimit: (@MainActor () -> Void)?
 
   private struct SavedDownload: Codable {
     let id: String
@@ -128,7 +126,7 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
       let saved = try? JSONDecoder().decode([SavedDownload].self, from: data)
     else { return }
     var seen = Set<String>()
-    for record in saved where record.id != Self.signInID && seen.insert(record.id).inserted {
+    for record in saved where seen.insert(record.id).inserted {
       guard record.id == "scene-assets" || (record.item?.id == record.id && record.id.allSatisfy(\.isNumber)),
         WorkshopDownloader.normalizedAccount(record.account) != nil else { continue }
       // A restored job only shows as paused, whichever client ran it: resuming goes through
@@ -149,14 +147,13 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
   }
 
   private func checkpointDirectory(for id: String) -> URL? {
-    guard id != Self.signInID else { return nil }
-    return persistenceDirectory?.appendingPathComponent(id, isDirectory: true)
+    persistenceDirectory?.appendingPathComponent(id, isDirectory: true)
   }
 
   @discardableResult
   private func persist() -> Bool {
     guard let directory = persistenceDirectory else { return true }
-    let saved = downloads.filter { !$0.isSignIn && !$0.isCancelled && ($0.isPending || $0.isPaused || $0.errorMessage != nil) }.map {
+    let saved = downloads.filter { !$0.isCancelled && ($0.isPending || $0.isPaused || $0.errorMessage != nil) }.map {
       SavedDownload(id: $0.id, item: $0.item, account: $0.account, rememberSession: $0.rememberSession)
     }
     do {
@@ -176,9 +173,9 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
   var isRunning: Bool { downloads.contains { $0.isPending } }
   /// The bytes received and expected of each download that is moving or waiting its turn, for the
   /// menu bar's one line about them. A job being paused is already out of it, while it still
-  /// holds its slot, and so is the sign-in that downloads nothing.
+  /// holds its slot.
   var inProgressTransfers: [(received: Int64?, expected: Int64?)] {
-    downloads.filter { $0.isPending && !$0.isPaused && !$0.isSignIn }.map { ($0.bytesReceived, $0.bytesExpected) }
+    downloads.filter { $0.isPending && !$0.isPaused }.map { ($0.bytesReceived, $0.bytesExpected) }
   }
   /// How many transfers may run side by side right now.
   var slotLimit: Int { sessionConflictDetected ? 1 : maximumConcurrentDownloads }
@@ -240,8 +237,6 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
     min(max(count, concurrentDownloadRange.lowerBound), concurrentDownloadRange.upperBound)
   }
 
-  var signIn: WorkshopDownload? { downloads.first { $0.id == Self.signInID } }
-
   func start(
     item: WorkshopItem, username: String, executable: URL, library: URL,
     rememberSession: Bool = true, onImported: @escaping @MainActor () async throws -> Void
@@ -300,21 +295,6 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
     try? WorkshopDownloadCheckpoint.remove(at: checkpoint)
   }
 
-  /// Signs in without downloading anything. It takes a queue slot like any job, so a batch
-  /// that is already signing in is not asked to sign in twice.
-  func signIn(
-    username: String, executable: URL, root: URL, rememberSession: Bool = true,
-    onSignedIn: @escaping @MainActor () -> Void = {}
-  ) {
-    let worker = makeSteamCMDWorker(for: Self.signInID)
-    enqueue(id: Self.signInID, item: nil, username: username, rememberSession: rememberSession, worker: worker) {
-      [weak worker] account in
-      worker?.signIn(
-        username: account, executable: executable, root: root,
-        rememberSession: rememberSession, onSignedIn: onSignedIn)
-    }
-  }
-
   func cancel(_ job: WorkshopDownload) {
     guard downloads.contains(where: { $0 === job }), job.isPending || job.isPaused else { return }
     job.isPaused = false
@@ -332,7 +312,7 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
   }
 
   func pause(_ job: WorkshopDownload) {
-    guard downloads.contains(where: { $0 === job }), job.isPending, !job.isSignIn else { return }
+    guard downloads.contains(where: { $0 === job }), job.isPending else { return }
     job.isPaused = true
     if job.isQueued {
       job.isQueued = false
@@ -341,6 +321,40 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
       job.worker.pause()
     }
     persist()
+  }
+
+  /// Pauses every waiting and running download. Queued jobs are paused before active ones so
+  /// freeing an active slot never starts another job behind them.
+  func pauseAll() {
+    let waiting = downloads.filter { $0.isQueued && !$0.isPaused }
+    let running = downloads.filter { $0.occupiesSlot && !$0.isPaused }
+    guard !waiting.isEmpty || !running.isEmpty else { return }
+    for job in waiting {
+      job.isQueued = false
+      job.isPaused = true
+    }
+    for job in running {
+      job.isPaused = true
+      job.worker.pause()
+    }
+    persist()
+  }
+
+  /// Cancels every job waiting for a slot without disturbing active downloads, returning their ids.
+  @discardableResult
+  func cancelQueued() -> [String] {
+    let waiting = downloads.filter { $0.isQueued && !$0.isPaused }
+    guard !waiting.isEmpty else { return [] }
+    for job in waiting {
+      job.isQueued = false
+      job.isPaused = false
+      job.wasCancelled = true
+      job.begin = nil
+      job.worker.discardCheckpoint()
+    }
+    persist()
+    startQueuedDownloads()
+    return waiting.map(\.id)
   }
 
   /// **Download next**: moves a job that waits for a slot to the front of the line, ahead of
@@ -401,9 +415,7 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
     if let wakeObserver { wakeCenter.removeObserver(wakeObserver) }
     wakeObserver = nil
     // Stop every child before awaiting any one. Download bytes survive; sign-in prompts do not.
-    for job in downloads where job.isPending {
-      if job.isSignIn { cancel(job) } else { pause(job) }
-    }
+    for job in downloads where job.isPending { pause(job) }
     for job in downloads where job.occupiesSlot { await job.worker.shutdown() }
     persist()
   }
@@ -446,6 +458,7 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
       }
       if let output = job.worker.failureOutput { self.failureLog.append(output) }
       self.settleSessionConflict(for: job)
+      self.settleRateLimit(for: job)
       if !job.isQueued && !job.isPaused { job.begin = nil }
       self.persist()
       self.startQueuedDownloads()
@@ -484,6 +497,21 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
     job.hold = .previous
   }
 
+  /// Steam limits sign-ins after too many and refuses each further one, which keeps the limit in
+  /// place. The jobs still waiting are paused, as a relaunch leaves them, instead of each spending
+  /// another sign-in; running ones finish on their own and a person resumes the rest.
+  private func settleRateLimit(for job: WorkshopDownload) {
+    guard job.worker.endedByRateLimit, !isShuttingDown else { return }
+    onRateLimit?()
+    let waiting = downloads.filter { $0.isQueued && !$0.isPaused }
+    guard !waiting.isEmpty else { return }
+    AppLog.warn("Steam is limiting sign-ins (download \(job.id)); \(waiting.count) queued Workshop downloads paused")
+    for queued in waiting {
+      queued.isQueued = false
+      queued.isPaused = true
+    }
+  }
+
   /// Fills free slots in queue order. The queue holds, in order, rather than skipping a job.
   private func startQueuedDownloads() {
     guard !isShuttingDown else { return }
@@ -505,7 +533,8 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
     }
   }
 
-  /// Nothing holds a job while no slot is taken. Otherwise the running jobs decide: a prompt on
+  /// Nothing holds a job while no slot is taken. Otherwise the running jobs decide: one that
+  /// Steam refused for its sign-in limit holds every job until it has stopped, a prompt on
   /// screen must be answered first (prompts never pile up), sessions that cannot share a sign-in
   /// go one by one, and with a saved sign-in for the account on disk a job starts right away —
   /// it restores that sign-in itself and does not wait for the first job to get through Steam's
@@ -514,6 +543,8 @@ final class WorkshopDownloadManager: SteamCMDDownloadActivity {
   private func holdBehindRunningJobs(_ job: WorkshopDownload) -> WorkshopDownload.Hold? {
     let running = downloads.filter { $0.occupiesSlot }
     guard !running.isEmpty else { return nil }
+    // A refused download keeps its slot while SteamCMD stops; another sign-in would meet the same limit.
+    if running.contains(where: { $0.worker.endedByRateLimit }) { return .signIn }
     if running.contains(where: { $0.worker.prompt != nil || $0.worker.steamGuardChallenge != nil }) {
       return .signIn
     }

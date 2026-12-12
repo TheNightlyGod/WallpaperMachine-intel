@@ -48,3 +48,8 @@ impl BridgeError {
         }
     }
 }
+
+/// The error a failed engine call reaches the caller as.
+pub(crate) fn engine_error(error: wallpaper_core::EngineError) -> BridgeError {
+    BridgeError::engine(error.to_string())
+}

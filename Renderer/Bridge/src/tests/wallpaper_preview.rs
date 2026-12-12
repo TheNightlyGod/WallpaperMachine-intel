@@ -1,4 +1,8 @@
-use crate::{BridgeErrorKind, BridgePropertyEdit, BridgePropertyValue, WallpaperBridge};
+use crate::{
+    BridgeEngineOptionEdit, BridgeEngineOptionId, BridgeErrorKind, BridgePropertyEdit,
+    BridgePropertyValue, WallpaperBridge, api::BridgeBuilder, config::ConfigStore,
+    engine::FakeEngineFacade, paths::BridgePaths,
+};
 
 #[tokio::test]
 async fn preview_reads_the_draft_without_selecting_applying_or_consuming_it() {
@@ -46,6 +50,45 @@ async fn preview_refuses_unknown_and_escaping_identifiers() {
     for id in ["missing", "../outside", "/absolute", ""] {
         assert!(bridge.wallpaper_preview(id.into(), "primary".into(), Vec::new(), Vec::new()).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn preview_reads_unloaded_settings_without_caching_or_recovering_them() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = BridgePaths::for_home(home.path());
+    let manifest = paths.project_json("123");
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::write(manifest, r#"{"title":"Scene","type":"scene","file":"scene.pkg"}"#).unwrap();
+    let store = ConfigStore::open(home.path().join("store"));
+    let prefs = store.root().join("wallpapers/123.json");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(&prefs, r#"{"workshop_id":"123","type":"scene","engine_options":{"hue_shift":67}}"#).unwrap();
+    let bridge = BridgeBuilder::new(FakeEngineFacade::default())
+        .with_config_store(store)
+        .with_paths(paths)
+        .with_mouse_polling_enabled(false)
+        .with_power_watching_enabled(false)
+        .build()
+        .unwrap();
+    bridge.refresh_library().await.unwrap();
+
+    let preview = bridge.wallpaper_preview("123".into(), "primary".into(), vec![], vec![]).await.unwrap();
+    assert_eq!(preview.engine_options.unwrap().hue_shift, 67.0);
+
+    let broken = "{ invalid JSON";
+    std::fs::write(&prefs, broken).unwrap();
+    let error = bridge.wallpaper_preview("123".into(), "primary".into(),
+        vec![pending("unknown", BridgePropertyValue::Bool { value: true })], vec![]).await.unwrap_err();
+    assert_eq!(error.kind(), BridgeErrorKind::InvalidInput);
+    let error = bridge.wallpaper_preview("123".into(), "primary".into(), vec![], vec![
+        BridgeEngineOptionEdit { option: BridgeEngineOptionId::HueShift, value: BridgePropertyValue::Number { value: 101.0 } },
+    ]).await.unwrap_err();
+    assert_eq!(error.kind(), BridgeErrorKind::InvalidInput);
+
+    let error = bridge.wallpaper_preview("123".into(), "primary".into(), vec![], vec![]).await.unwrap_err();
+    assert!(error.message().contains("invalid wallpaper configuration"));
+    assert_eq!(std::fs::read_to_string(&prefs).unwrap(), broken);
+    assert_eq!(std::fs::read_dir(prefs.parent().unwrap()).unwrap().count(), 1);
 }
 
 fn pending(property: &str, value: BridgePropertyValue) -> BridgePropertyEdit {

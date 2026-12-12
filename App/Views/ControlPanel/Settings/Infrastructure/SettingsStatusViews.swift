@@ -45,8 +45,7 @@ struct SettingsActionButton: View {
 
   var body: some View {
     Button(title, action: action)
-      .buttonStyle(.bordered)
-      .controlSize(.small)
+      .buttonStyle(.panelSecondary(size: .small))
       .disabled(isDisabled)
   }
 }
@@ -90,7 +89,7 @@ struct SettingsUnavailableNotice: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(
         theme.surface.warning.color.opacity(0.12),
-        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        in: RoundedRectangle(cornerRadius: PanelCardSurface.cornerRadius, style: .continuous)
       )
       .accessibilityElement(children: .combine)
     }

@@ -471,4 +471,45 @@ TEST_F(ScriptSoundLayers, ASoundThatIsNeverBuiltHasNoIndex)
     EXPECT_EQ(scene.runtime().LayerNameForId(50), "");
 }
 
+TEST_F(ScriptSoundLayers, UnassignedSharedVolumeKeepsAuthoredAndBoundVolumePlaying)
+{
+    Json bgm = SoundObject(60, "bgm", "sounds/note.wav");
+    bgm["startsilent"] = false;
+    bgm["volume"] = 0.8;
+    Json bound = SoundObject(61, "bound_bgm", "sounds/note.wav");
+    bound["startsilent"] = false;
+    bound["volume"] = { { "user", "bgm_volume" }, { "value", 0.5 } };
+    // Reproduces the general SceneScript pattern: a property script on another layer copies
+    // an unassigned `shared.volume` (undefined) onto sound layers every tick.
+    const auto controller = PlainImage(
+        model_, 62, "controller",
+        { { "origin",
+            ScriptedValue(
+                Join({ "export function update(value) {",
+                       "  var tracks = [thisScene.getLayer('bgm'), thisScene.getLayer('bound_bgm')];",
+                       "  for (var i = 0; i < tracks.length; ++i) tracks[i].volume = shared.volume;",
+                       "  return value;",
+                       "}" }),
+                "0 0 0") } });
+    Publish(package_, { bgm, bound, controller },
+            { { "bgm_volume", { { "type", "slider" }, { "value", 0.65 } } } });
+
+    ScriptScene scene(package_);
+    ASSERT_TRUE(scene.ok()) << scene.error();
+    EXPECT_TRUE(scene.runtime().SoundLayerPlaying("bgm"));
+    EXPECT_TRUE(scene.runtime().SoundLayerPlaying("bound_bgm"));
+    EXPECT_FLOAT_EQ(scene.runtime().SoundLayerVolume("bgm"), 0.8f);
+    EXPECT_FLOAT_EQ(scene.runtime().SoundLayerVolume("bound_bgm"), 0.65f);
+
+    scene.Tick(3);
+    EXPECT_TRUE(scene.ScriptErrors().empty()) << Describe(scene.ScriptErrors());
+    EXPECT_TRUE(scene.runtime().SoundLayerPlaying("bgm"));
+    EXPECT_TRUE(scene.runtime().SoundLayerPlaying("bound_bgm"));
+    EXPECT_FLOAT_EQ(scene.runtime().SoundLayerVolume("bgm"), 0.8f)
+        << "assigning undefined shared.volume must not mute the authored volume";
+    EXPECT_FLOAT_EQ(scene.runtime().SoundLayerVolume("bound_bgm"), 0.65f)
+        << "assigning undefined shared.volume must not mute the property-bound volume";
+}
+
+
 

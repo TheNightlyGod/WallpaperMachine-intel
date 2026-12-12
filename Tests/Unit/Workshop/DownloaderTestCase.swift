@@ -93,14 +93,20 @@ class DownloaderTestCase: XCTestCase {
           [ "$(cat ssfn123456)" = "machine-token" ] || exit 84
           [ "$(cat "$homeconfig")" = "home-token:$account" ] || exit 87
           source=cached
-          if [ "$mode" = terminal ]; then
-              printf 'FAILED (Invalid cached credentials)\\n'
-              exit 1
-          fi
-          if [ "$mode" = fallback ]; then
-              printf 'Warning (invalid cached credentials)\\n'
-              source=fresh
-          fi
+          printf 'Logging in using cached credentials\\n'
+          case "$mode" in
+              denied)
+                  printf 'Logging in user %s to Steam Public...ERROR (Access' "$account"
+                  sleep 0.4
+                  printf ' Denied)\\nUnloading Steam API\\n'
+                  exit 1 ;;
+              terminal)
+                  printf 'FAILED (Invalid cached credentials)\\n'
+                  exit 1 ;;
+              fallback)
+                  printf 'Warning (invalid cached credentials)\\n'
+                  source=fresh ;;
+          esac
       fi
       if [ "$source" = fresh ]; then
           printf 'password: '
@@ -378,6 +384,29 @@ final class FixtureNetworkMonitor: ProcessNetworkMonitoring {
   func stop() async {
     if running { stopCount += 1 }
     running = false
+  }
+}
+
+/// Holds a download in its clean-up: the first `stop()` waits until the test calls `release()`,
+/// so the job is still stopping, its slot taken, for as long as the test needs.
+@MainActor
+final class DownloadCleanupGate: ProcessNetworkMonitoring {
+  private var continuation: CheckedContinuation<Void, Never>?
+  private var released = false
+  private(set) var waiting = false
+  func start(processID: Int32) {}
+  func rate(at time: TimeInterval) -> Double? { nil }
+  func bytesReceived() -> Int64? { nil }
+  func stop() async {
+    guard !released else { return }
+    waiting = true
+    await withCheckedContinuation { continuation = $0 }
+    waiting = false
+  }
+  func release() {
+    released = true
+    continuation?.resume()
+    continuation = nil
   }
 }
 

@@ -52,7 +52,7 @@ final class SteamNativeLiveTests: XCTestCase {
         XCTAssertFalse(manifest.filenamesEncrypted)
         let piece = try XCTUnwrap(manifest.files.lazy.flatMap(\.chunks).first)
         let key = try await client.depotKey(app: 431_960, depot: 431_961)
-        let chunk = try await client.chunk(piece, depot: 431_961, key: key)
+        let chunk = try await client.chunk(piece, app: 431_960, depot: 431_961, key: key)
         XCTAssertEqual(chunk.count, Int(piece.originalSize))
         await connection.logOff()
 

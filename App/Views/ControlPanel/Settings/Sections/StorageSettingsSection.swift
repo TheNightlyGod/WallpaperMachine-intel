@@ -6,6 +6,7 @@ struct StorageSettingsSection: View {
   private static let location = SettingsItem.Group("location", title: "Wallpaper library location")
   private static let userFiles = SettingsItem.Group("user-files", title: "Wallpaper files you chose")
   private static let caches = SettingsItem.Group("caches")
+  private static let health = SettingsItem.Group("health", title: "Storage health")
   static let backup = SettingsItem.Group("backup", title: "Backup")
   private static let troubleshooting = SettingsItem.Group("troubleshooting", title: "Troubleshooting")
 
@@ -40,6 +41,16 @@ struct StorageSettingsSection: View {
     keywords: ["Clear history"])
   static let context = SettingsItem(
     id: "storage.context", section: .storage, group: caches, title: "What gets removed")
+
+  static let storageHealth = SettingsItem(
+    id: "storage.health", section: .storage, group: health,
+    title: "Library storage health",
+    note:
+      "Scan on demand for exact duplicate wallpapers, large wallpapers not used recently, broken references and orphaned storage. Nothing runs at launch.",
+    keywords: [
+      "Scan library…", "Review…", "Scan again", "Duplicates", "Not used recently",
+      "Broken references", "Orphaned storage",
+    ])
 
   static let backupExport = SettingsItem(
     id: "storage.backup-export", section: .storage, group: backup, title: "Back up settings",
@@ -94,10 +105,10 @@ struct StorageSettingsSection: View {
     title: "Data to be sent", keywords: ["Show in Finder", "What is sent", "Nothing sent yet."])
 
   static let items = [
-    libraryLocation, userFilesFolder, userFilesClear, shaderCache, logs, downloadHistory, context, backupExport,
-    backupLibrary, backupRestore, verbose, webInspection, diagnostics, performanceData,
-    performanceDataFile,
-  ]
+    libraryLocation, userFilesFolder, userFilesClear, shaderCache, logs, downloadHistory, context,
+    storageHealth, backupExport, backupLibrary, backupRestore, verbose, webInspection, diagnostics,
+    performanceData, performanceDataFile,
+  ] + SetupPackSection.items + SyncFolderSection.items
 
   var body: some View {
     SettingsPage(.storage) {
@@ -107,12 +118,29 @@ struct StorageSettingsSection: View {
         StorageCacheRows()
         SettingsDisclosure(Self.context) { StorageContextContent() }
       }
+      SettingsGroup(Self.health, in: .storage) { StorageHealthRows() }
+      SetupPackSection()
+      SyncFolderSection()
       SettingsGroup(Self.backup, in: .storage) { StorageBackupRows() }
       SettingsGroup(Self.troubleshooting, in: .storage) { StorageTroubleshootingRows() }
     }
     // Row buttons and switches share one size across Settings.
     .controlSize(.small)
+    .sheet(
+      isPresented: Binding(
+        get: { controller.storageHealthModel?.isSheetPresented ?? false },
+        set: { shown in if !shown { controller.storageHealthModel?.closeSheet() } }
+      )
+    ) {
+      StorageHealthSheet().panelPresentationLocale()
+    }
+    .onAppear { controller.refreshStorageMetrics() }
+    .onChange(of: controller.store.libraryRefreshRevision) { _, _ in
+      controller.refreshStorageMetrics()
+    }
   }
+
+  @Environment(PanelController.self) private var controller
 }
 
 // MARK: - Library location
@@ -122,7 +150,6 @@ struct StorageSettingsSection: View {
 private struct StorageLocationRows: View {
   @Environment(PanelController.self) private var controller
   @Environment(\.locale) private var locale
-  @Environment(\.panelTheme) private var theme
 
   var body: some View {
     let location = controller.libraryLocation
@@ -131,24 +158,30 @@ private struct StorageLocationRows: View {
       !location.isCopying && location.pending == nil
       && !controller.isBusy(PanelActionCoordinator.key("moveLibrary"))
       && !controller.isBusy(PanelActionCoordinator.key("moveLibraryToThisMac"))
+    let storage = controller.storageState
     DisplaysRow(
-      item: StorageSettingsSection.libraryLocation, details: [location.current.path], labelsControl: false
+      item: StorageSettingsSection.libraryLocation,
+      details: [location.current.path] + [storage.librarySpaceLine(locale: locale)].compactMap { $0 },
+      labelsControl: false
     ) {
       HStack(spacing: 8) {
         Button("Show in Finder") {
           controller.launch(PanelActionCoordinator.key("showLibrary")) { try await controller.showLibrary() }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         if !location.isOnThisMac {
           Button("Move to This Mac…") {
             controller.launch(PanelActionCoordinator.key("moveLibraryToThisMac")) {
               try await controller.moveLibraryToThisMac()
             }
           }
+          .buttonStyle(.panelSecondary(size: .small))
           .disabled(!canMove)
         }
         Button("Move…") {
           controller.launch(PanelActionCoordinator.key("moveLibrary")) { try await controller.moveLibrary() }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(!canMove)
       }
     }
@@ -166,6 +199,7 @@ private struct StorageLocationRows: View {
             try await controller.cancelLibraryCopy()
           }
         }
+        .buttonStyle(.panelSecondary(size: .small))
       }
       ProgressView(value: Double(min(copied, total)), total: Double(max(total, 1)))
         .progressViewStyle(.linear)
@@ -184,12 +218,12 @@ private struct StorageLocationRows: View {
             "The library moves back to this Mac the next time you open WallpaperMachine. Quit and reopen the app when you are ready; it does not restart on its own."
           ), labelsControl: false
       ) {
-        Button("Cancel move") {
+        Button("Cancel move", role: .destructive) {
           controller.launch(PanelActionCoordinator.key("cancelLibraryMove")) {
             try await controller.cancelLibraryMove()
           }
         }
-        .foregroundStyle(theme.surface.danger.color)
+        .buttonStyle(.panelSecondary(size: .small))
       }
     }
 
@@ -214,6 +248,7 @@ private struct StorageUserFilesRows: View {
     let path = state.userAssetsPath
     DisplaysRow(
       item: StorageSettingsSection.userFilesFolder, title: path.isEmpty ? L("Unavailable") : path, note: "",
+      details: [state.userAssetsSizeText(locale: locale)].compactMap { $0 },
       isPath: !path.isEmpty, isPlaceholder: path.isEmpty, labelsControl: false
     ) {
       Button("Show in Finder") {
@@ -221,6 +256,7 @@ private struct StorageUserFilesRows: View {
           try await controller.revealUserAssets()
         }
       }
+      .buttonStyle(.panelSecondary(size: .small))
       .disabled(busy)
     }
     // "Clear unused caches" is told apart from the files themselves: it only removes what can be
@@ -237,6 +273,7 @@ private struct StorageUserFilesRows: View {
           try await controller.purgeUnreferencedUserAssets()
         }
       }
+      .buttonStyle(.panelSecondary(size: .small))
       .disabled(busy)
     }
   }
@@ -260,6 +297,7 @@ private struct StorageCacheRows: View {
           try await controller.clearShaderCache()
         }
       }
+      .buttonStyle(.panelSecondary(size: .small))
       .disabled(busy || !state.canClearShaderCache)
     }
     DisplaysRow(
@@ -270,10 +308,12 @@ private struct StorageCacheRows: View {
         Button("Show in Finder") {
           controller.launch(PanelActionCoordinator.key("showLogs")) { try await controller.showLogs() }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(busy)
         Button("Clear…") {
           controller.launch(PanelActionCoordinator.key("clearLogs")) { try await controller.clearLogs() }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(busy || !state.canClearLogs)
       }
     }
@@ -283,6 +323,7 @@ private struct StorageCacheRows: View {
           try await controller.clearDownloads()
         }
       }
+      .buttonStyle(.panelSecondary(size: .small))
       .disabled(busy || !controller.downloadQueue.canClearFinished)
     }
   }
@@ -308,11 +349,76 @@ private struct StorageContextContent: View {
   }
 }
 
+// MARK: - Storage health
+
+/// On-demand entry point for the Library Storage Health & Cleanup Center. Never starts a scan on
+/// appear; opens `StorageHealthSheet` when requested and summarizes the latest session report.
+private struct StorageHealthRows: View {
+  @Environment(PanelController.self) private var controller
+  @Environment(\.locale) private var locale
+
+  var body: some View {
+    let model = controller.storageHealthModel
+    let details = [model?.summaryLine(locale: locale)].compactMap { $0 }
+    let isScanning = model?.isScanning == true
+    let hasReport = model?.report != nil
+
+    DisplaysRow(
+      item: StorageSettingsSection.storageHealth,
+      details: details,
+      labelsControl: false
+    ) {
+      HStack(spacing: 8) {
+        if isScanning {
+          Button("Review…") {
+            controller.launch(PanelActionCoordinator.key("openStorageHealth")) {
+              try await controller.openStorageHealth()
+            }
+          }
+          .buttonStyle(.panelSecondary(size: .small))
+          Button("Cancel") {
+            controller.launch(PanelActionCoordinator.key("storageHealthCancel")) {
+              try await controller.cancelStorageHealthScan()
+            }
+          }
+          .buttonStyle(.panelSecondary(size: .small))
+        } else if hasReport {
+          Button("Scan again") {
+            controller.launch(PanelActionCoordinator.key("storageHealthScan")) {
+              try await controller.scanStorageHealth()
+            }
+          }
+          .buttonStyle(.panelSecondary(size: .small))
+          Button("Review…") {
+            controller.launch(PanelActionCoordinator.key("openStorageHealth")) {
+              try await controller.openStorageHealth()
+            }
+          }
+          .buttonStyle(.panelPrimary(size: .small))
+        } else {
+          Button("Scan library…") {
+            controller.launch(PanelActionCoordinator.key("openStorageHealth")) {
+              try await controller.openStorageHealth()
+            }
+          }
+          .buttonStyle(.panelPrimary(size: .small))
+        }
+      }
+    }
+
+    if let progress = model?.scanProgress {
+      ProgressBar(value: progress.fraction)
+        .accessibilityLabel(Text("Storage health scan progress"))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+  }
+}
+
 // MARK: - Backup
 
 private struct StorageBackupRows: View {
   @Environment(PanelController.self) private var controller
-  @Environment(\.panelTheme) private var theme
 
   var body: some View {
     let presentation = controller.backupPresentation
@@ -344,9 +450,9 @@ private struct StorageBackupRows: View {
             try await controller.cancelBackup()
           }
         }
+        .buttonStyle(.panelSecondary(size: .small))
       }
-      ProgressView()
-        .progressViewStyle(.linear)
+      ProgressBar(value: nil)
         .accessibilityLabel(Text("Backup progress"))
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -361,12 +467,12 @@ private struct StorageBackupRows: View {
             "A restore is ready and will be applied the next time you open WallpaperMachine. Quit and reopen the app when you are ready; it does not restart on its own."
           ), labelsControl: false
       ) {
-        Button("Cancel restore") {
+        Button("Cancel restore", role: .destructive) {
           controller.launch(PanelActionCoordinator.key("backupCancelRestore")) {
             try await controller.cancelPendingRestore()
           }
         }
-        .foregroundStyle(theme.surface.danger.color)
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(busy || presentation.isBusy)
       }
     case .preview(let preview):
@@ -376,6 +482,7 @@ private struct StorageBackupRows: View {
         Button("Choose backup…") {
           controller.launch(PanelActionCoordinator.key("backupPreview")) { try await model.choose() }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(!canStart)
       }
     }
@@ -442,6 +549,7 @@ private struct StorageBackupPreviewRows: View {
         Button("Choose another…") {
           controller.launch(PanelActionCoordinator.key("backupPreview")) { try await model.choose() }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(!canStart)
         Button("Restore at next launch") {
           controller.launch(PanelActionCoordinator.key("backupRestore")) { try await model.restore() }
@@ -500,6 +608,7 @@ private struct StorageTroubleshootingRows: View {
           try await controller.exportDiagnostics()
         }
       }
+      .buttonStyle(.panelSecondary(size: .small))
       .disabled(busy)
     }
     StoragePerformanceDataRows()
@@ -537,12 +646,14 @@ private struct StoragePerformanceDataRows: View {
             try await controller.showPerformanceData()
           }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(!isOn || controller.isBusy(PanelActionCoordinator.key("telemetryShowData")))
         Button("What is sent") {
           controller.launch(PanelActionCoordinator.key("telemetryDetails")) {
             try controller.openPerformanceDataDetails()
           }
         }
+        .buttonStyle(.panelSecondary(size: .small))
       }
     }
   }

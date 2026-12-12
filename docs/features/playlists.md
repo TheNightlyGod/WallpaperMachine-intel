@@ -14,7 +14,7 @@ the mode:
 | Mode | Rows | What happens |
 | --- | --- | --- |
 | **Off** | — | The wallpaper changes only when the user changes it. |
-| **Rotate wallpapers** | **Wallpapers** (All wallpapers, Favorites, This display's list, or a local collection), **Order** (In order, Shuffle), **How often** (every 5, 10, 15 or 30 minutes, every hour, every 2, 3, 6 or 12 hours, every day, **Each time the Mac is unlocked**, or **Custom**: any whole number of minutes from 1 to 10,080, one week), and for a time, **Wait for the video to finish** | After each interval, or each time the Mac is unlocked, the display moves to the next wallpaper. |
+| **Rotate wallpapers** | **Wallpapers** (All wallpapers, Favorites, This display's list, **Smart playlist**, or a local collection), **Order** (In order, Shuffle, with optional **Prefer higher-rated wallpapers**), **Skip recently used** (Off, 1, 3, 7 or 30 days), **How often** (every 5, 10, 15 or 30 minutes, every hour, every 2, 3, 6 or 12 hours, every day, **Each time the Mac is unlocked**, or **Custom**: any whole number of minutes from 1 to 10,080, one week), and for a time, **Wait for the video to finish** | After each interval, or each time the Mac is unlocked, the display moves to the next wallpaper. |
 | **Day and night** | **Day wallpaper**, **Day starts at**, **Night wallpaper**, **Night starts at** | The day wallpaper takes over at the day time and the night wallpaper at the night time. |
 
 A new rotation defaults to every 30 minutes, in order, and does not wait for videos; day
@@ -88,6 +88,51 @@ Local collections are created and filled from Installed (see
 A collection can feed more than one display, and membership changes are read when the
 next switch is chosen. Removing a wallpaper from the library removes it from
 collections and saved playlists too.
+
+### Smart Dynamic Playlists, ratings, custom tags and exclusions
+
+Choosing **Wallpapers → Smart playlist** turns a display's rotation into a live rule-based
+query (`SmartPlaylistQuery`) evaluated in memory whenever a switch picks the next wallpaper,
+with zero background polling. Rules can filter by:
+
+- **Types**: Scene, Video, Web, or Still image (imported pictures and pixiv works); leaving
+  all unselected allows every playable type.
+- **Must have tags** and **Exclude tags**: matched case-insensitively across both the
+  wallpaper's manifest tags (`project.json`) and your own **Custom tags**.
+- **Minimum rating**: 1–5 stars, assigned in the wallpaper's **Rating & tags** inspector card.
+- **Maximum energy**: Low only or Low & Medium, read from `WallpaperEnergyRatings`. Only
+  wallpapers with a recorded energy rating match an explicit energy limit.
+- **Favorites only** and **Exclude mature** (omitting wallpapers tagged Mature or R-18).
+
+Settings shows a live match count under **Wallpapers**, computed strictly in memory. When the
+app launches at login without opening the Control Panel, `PlaylistScheduler` evaluates rules
+directly from bridge entries, user metadata and `WallpaperEnergyRatings`, reading only
+`project.json` tags off the main actor via `SmartPlaylistManifestCache` if the query requires
+manifest tags or Mature filtering.
+
+Each installed wallpaper's **Rating & tags** inspector card (`MetadataCard`, collapsed by
+default until metadata is set) lets you assign a 1–5 star rating (clicking the active star
+clears it), add or remove custom tags, save an optional short note, and toggle **Exclude from
+playlists & random**. Excluded wallpapers are skipped by **All wallpapers**, **Favorites**,
+**Smart playlist** and **Random Wallpaper**, while explicit display lists and local collections
+still play what you explicitly added to them.
+
+Rotating playlists also support:
+
+- **Prefer higher-rated wallpapers** (when **Order** is **Shuffle**): draws with star-rating
+  weights (4- and 5-star wallpapers weighted higher than unrated or low-rated ones) rather than
+  a uniform full-round cycle, while never repeating the wallpaper currently on screen.
+- **Skip recently used** (Off, 1 day, 3 days, 7 days or 30 days): filters out wallpapers used
+  within that window via `WallpaperHistoryStore.lastUsedDates()`, automatically falling back to
+  the full candidate pool when every alternative candidate was used recently.
+
+### Sleep Timer
+
+The Now Playing **Playlist** popover includes a session-only one-shot **Sleep timer** (15
+minutes, 30 minutes, 1 hour, 2 hours, or Off). `PlaylistScheduler` arms a single one-shot task
+with zero background polling; when it expires, it clears the deadline and pauses wallpaper
+playback. You can cancel it at any time from the popover, and manually pausing playback clears
+it automatically.
 
 Each display's Playlist disclosure has **Saved playlist** and **Save as…**.
 Saving keeps a named copy of the mode, source, order, trigger, interval and day/night
@@ -211,6 +256,11 @@ state that is never saved; it posts `PlaylistStore.clipWaitsDidChangeNotificatio
 the panel follows, so noting a wait never runs the scheduler's evaluation again from inside
 itself.
 
+The menu bar panel's playlist menu can pause an individual rotation or Day and night schedule.
+Its wallpaper stays on screen and continues playing. The pause survives relaunch and appears in
+Settings → Displays and Now Playing, where **Resume playlist** also works. Choosing a saved
+playlist starts it on the selected display. **Stop** turns that display's playlist off.
+
 ### A display you cleared
 
 Taking the wallpaper off a display (**Eject** in Settings → Displays, **Remove from
@@ -240,6 +290,18 @@ restoring after a Focus) never do, and a change already waiting in the command q
 when the display is emptied finds the hold and leaves the display empty. The hold is
 kept across launches, so a relaunch does not fill a display that was cleared. It is
 run state like the shuffle round: it is not part of a backup.
+
+Deleting a wallpaper that was playing continues its playlist inside the deletion
+command. A rotation uses the item's position in the source before the deletion
+to choose its next remaining item; a shuffle preserves its round. Items requested
+in the same deletion batch and those cooling down after a playback failure are
+excluded. This replacement also runs while playback is paused, preserving that
+pause and starting a fresh timer interval. A rotation triggered by unlock waits
+for the next unlock afterwards. Day and night uses the current period's choice,
+or leaves the display empty when that choice was deleted. An empty playlist does
+not substitute an unrelated wallpaper from history. Failed replacements report
+their error and wait for the next normal change instead of trying a series of
+wallpapers during the delete command.
 
 ### Each time the Mac is unlocked
 
@@ -277,7 +339,9 @@ is forgotten, so choosing the setting later never acts on an unlock that is over
 ## Random Wallpaper
 
 **Random Wallpaper** is a command, not a playlist mode: the menu bar (after **Next
-Wallpaper**, for the display whose menu it is), a `wallpapermachine://random` link, the
+Wallpaper**, for the display whose menu it is), the control panel's Now Playing bar
+(**Random wallpaper**, for the target display, from the whole library;
+[Now Playing](control-panel.md#now-playing)), a `wallpapermachine://random` link, the
 Shortcuts app and an optional shortcut key change a display to a random wallpaper other
 than the one it shows ([automation](automation.md#commands)). It draws from every
 wallpaper that can play, or from the favorites only (`from=favorites`, **Choose from** in
@@ -295,16 +359,22 @@ chosen by hand and lifts a hold left by removing the wallpaper
 in the command queue comes, from whatever the display shows then, and the round only
 remembers a pick once it has been shown, so one that failed to load can come up again. When
 the pool holds nothing but the wallpaper on screen, the command fails with a message
-instead of changing nothing; the menu leaves **Random Wallpaper** out in that case.
+instead of changing nothing; the menu leaves **Random Wallpaper** out in that case, and the
+Now Playing bar's **Random wallpaper** is unavailable.
 
 ## Storage
 
 `PlaylistStore` keeps every display's playlist in the `WallpaperMachine.playlists`
 default (JSON; missing fields decode with defaults, so a playlist saved before the
 trigger existed rotates on its interval, one saved before **Wait for the video to finish**
-existed does not wait, and an interval outside 1–10,080 minutes falls back to 30) and each display's next change in
+existed does not wait, older playlists decode with `skipRecentDays = 0`,
+`preferHigherRated = false` and no `smartQuery`, and an interval outside 1–10,080 minutes falls back to 30) and each display's next change in
 `WallpaperMachine.playlistNextChange`, so a relaunch neither restarts a long interval
-nor skips a change that fell due while the app was closed. A display whose playlist is
+nor skips a change that fell due while the app was closed. User wallpaper metadata (custom
+tags, 1–5 star ratings, notes and rotation exclusions) lives in
+`WallpaperMachine.wallpaperMetadata` via `PreservedJSON`, pruning entries when every field
+returns to default and included in `.wmbackup` backups. The Sleep Timer deadline is
+session-only run state and is never persisted or backed up. A display whose playlist is
 waiting after the user removed its wallpaper is kept in `WallpaperMachine.playlistHolds`,
 so a relaunch leaves it empty.
 
@@ -342,25 +412,27 @@ left out of a backup too.
 
 | Part | Where |
 | --- | --- |
-| Model | `App/Services/Playlist/WallpaperPlaylist.swift` |
-| Candidates, next pick, day and night | `App/Services/Playlist/PlaylistPlanner.swift` |
+| Model | `App/Services/Playlist/WallpaperPlaylist.swift`, `App/Services/Library/WallpaperMetadataStore.swift` |
+| Candidates, next pick, day and night | `App/Services/Playlist/PlaylistPlanner.swift`, `App/Services/Playlist/SmartPlaylistManifestCache.swift` |
 | Persistence and dates | `App/Services/Playlist/PlaylistStore.swift` |
-| Timer and switching | `App/Services/Playlist/PlaylistScheduler.swift`, wired in `AppDelegate.startPlaylistScheduler` |
+| Timer and switching | `App/Services/Playlist/PlaylistScheduler.swift`, wired in `AppDelegate.startPlaylistScheduler`; what one evaluation does for a timed rotation in `PlaylistRotationStep.swift`, and whether a change that waited for its turn is still made in `PlaylistChangeReason.swift` |
 | The end of a video's pass | `NativeVideoWallpaperHost.watchClipEnd`, and `watchNextLoop` in `NativeVideoPlayer.swift` and `Shared/WebMPlayer.swift` |
-| Panel actions | `editPlaylist`, `playPlaylist`, `addToPlaylist`, `removeFromPlaylist`, `reorderPlaylist`, `clearPlaylistFailures`, `skipPlaylist`, `resumePlaylist` in `App/Views/ControlPanel/Model/PanelController+Playlists.swift`; the menus' rules in `Model/PlaylistEdit.swift` |
-| Panel | Settings → Displays in `App/Views/ControlPanel/Settings/Sections/DisplaysPlaylistRows.swift`, with drag and button ordering in `DisplaysOrderEditor.swift` and the page state in `Settings/DisplaysSettingsModel.swift`; the inspector's playlist item and Installed's **Add to playlist** in `Inspector/` and `Library/`; Installed's Play and its order menu in `Library/InstalledScopeBar.swift`, the collection's Play and Shuffle in `Library/CollectionsFilterGroup.swift`; Now Playing's playlist in `Shell/NowPlayingPlaylist.swift` |
+| Panel actions | `editPlaylist`, `playPlaylist`, `addToPlaylist`, `removeFromPlaylist`, `reorderPlaylist`, `clearPlaylistFailures`, `skipPlaylist`, `resumePlaylist`, `setSleepTimer` in `App/Views/ControlPanel/Model/PanelController+Playlists.swift`; metadata actions in `Model/PanelController+Metadata.swift`; the menus' rules in `Model/PlaylistEdit.swift` |
+| Panel | Settings → Displays in `App/Views/ControlPanel/Settings/Sections/DisplaysPlaylistRows.swift` and `DisplaysSmartPlaylistRows.swift`, with drag and button ordering in `DisplaysOrderEditor.swift` and the page state in `Settings/DisplaysSettingsModel.swift`; the inspector's **Rating & tags** card in `Inspector/MetadataCard.swift` and playlist item / Installed's **Add to playlist** in `Inspector/` and `Library/`; Installed's Play and its order menu in `Library/InstalledScopeBar.swift`, the collection's Play and Shuffle in `Library/CollectionsFilterGroup.swift`; Now Playing's playlist and Sleep Timer in `Shell/NowPlayingPlaylist.swift` |
 | Collections and saved-plan actions | `WallpaperCollectionStore.swift`; `createCollection` … `removeFromCollection` in `Model/PanelController+Collections.swift` and `savePlaylistPlan` … `applyPlaylistPlan` in `Model/PanelController+Playlists.swift`; the sidebar's `Library/CollectionsFilterGroup.swift` and the Saved playlists group in `Settings/Sections/DisplaysGroups.swift` |
 
 ## Verification
 
 `PlaylistPlannerTests` (candidates, order, shuffle rounds, day and night
 boundaries including a wrap past midnight and a daylight-saving day, decoding),
-`PlaylistStoreTests` (persistence, a fresh wait after a new rhythm, removal from
-every playlist, re-dating without a change, persisted reorder and stale-order
+`PlaylistStoreTests` (persistence, a fresh wait after a new rhythm and, field by field, which
+edit restarts the wait and which the shuffle round, removal from every playlist with a new
+revision only for the displays that named the wallpaper, re-dating without a change, persisted reorder and stale-order
 rejection, a shuffle round surviving a relaunch and being dropped when its source,
 collection, order or mode changes, when the playlist behind it is gone or was
 restored, and for an in-order rotation, pruned for deleted wallpapers, capped, and
-ignored when unreadable), `PlaylistSchedulerTests` (a waited interval, a change that fell due
+ignored when unreadable), `DisplayPlaylistTests` (the same rows asked of the playlist
+itself: what an edit restarts and what deleting wallpapers leaves of it), `PlaylistSchedulerTests` (a waited interval, a change that fell due
 while paused happening once, day and night with
 a manual choice left alone, Change now, nothing playable, bounded failure skipping,
 cooldown expiry, cancellation, manual-command precedence and a rotation giving
@@ -381,7 +453,14 @@ Change now or turning the option off ending it, and one change per display for o
 `PanelPlaylistActionsTests` and `PanelPlanActionsTests` (the actions' validation, the trigger
 and the held state, Next change naming the latest time while a change waits for a video, and
 Play: the source, order and kept interval, the change at once, an emptied
-display filled, and a source with nothing that can play refused) with `PanelLibraryActionsTests` (Now Playing's Next wallpaper). `WallpaperPresentationPolicyTests` checks the unlock edge: once per unlock, also
+display filled, and a source with nothing that can play refused) with `PanelLibraryActionsTests` (Now Playing's Next wallpaper).
+`PlaylistSchedulerRotationTests` drives one evaluation of a timed rotation through the real
+scheduler with a command slot the test holds, two displays due in the same pass included, and
+checks, for every reason a change is made against everything its turn can find, whether a change
+that waited for its turn is still made. `PlaylistRotationStepTests` takes the step itself through
+every deadline and state, and asks whether a display is out of sight only when the answer decides
+it. `PlaylistChangeReasonTests` does the same for why a change is made: every reason against
+everything its turn can find, and what each reason asks to know. `WallpaperPresentationPolicyTests` checks the unlock edge: once per unlock, also
 when the notification was missed, after a wake or a user switch, and never at start or
 stop. `WallpaperBackupTests` checks that a backup carries the trigger and the video option and
 rejects an unknown trigger or an option that is not a yes or no. `NativeVideoWallpaperHostTests`

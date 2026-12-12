@@ -12,6 +12,7 @@
 #include "Media/IsoBmff/IsoBmffReader.hpp"
 #include "Media/Matroska/MatroskaReader.hpp"
 #include "Media/SampleOrder.hpp"
+#include "Media/tests/mp4_builder.hpp"
 #include "embedded_clips.hpp"
 #include "synthetic_video.hpp"
 
@@ -25,13 +26,16 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -988,6 +992,558 @@ TEST_F(VtFrameDecoderTest, AStatedContentLightLevelIsReportedWhereTheDecoderCarr
     const auto* bytes = CFDataGetBytePtr(static_cast<CFDataRef>(light));
     EXPECT_EQ(bytes[0] << 8 | bytes[1], 600);
     CFRelease(light);
+}
+
+TEST_F(VtFrameDecoderTest, ForwardsMdcvAndClliExtensionsToVideoFormatDescription)
+{
+    const std::array<std::uint8_t, 24> expectedMdcv {
+        0x34, 0x58, 0x86, 0xC4, 0x1D, 0x4C, 0x0B, 0xB8, 0x8A, 0x48, 0x39, 0x08,
+        0x3D, 0x13, 0x40, 0x42, 0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x32,
+    };
+    const std::array<std::uint8_t, 4> expectedClli { 0x03, 0xE8, 0x01, 0x90 };  // 1000 / 400 nits
+
+    // Use a real hvcC record from the embedded HEVC clip wrapped in an MP4 carrying colr + mdcv + clli.
+    Error sourceError;
+    auto  hevcSource = IsoBmffReader::Open(
+        MakeMemoryByteSource(std::vector<std::uint8_t>(tm::kHevcFullRangeMp4, tm::kHevcFullRangeMp4 + sizeof(tm::kHevcFullRangeMp4))),
+        &sourceError);
+    ASSERT_NE(hevcSource, nullptr) << Describe(sourceError);
+
+    namespace mt = wallpaper::media::testing;
+    mt::Mp4Spec spec;
+    spec.entry         = "hvc1";
+    spec.width         = hevcSource->info().codedWidth;
+    spec.height        = hevcSource->info().codedHeight;
+    spec.config        = hevcSource->info().codecConfig;
+    spec.samples       = mt::Samples(2);
+    spec.entryChildren = { mt::ColrNclx(9, 16, 9, false), mt::Mdcv(expectedMdcv), mt::Clli(1000, 400) };
+
+    Error openError;
+    auto  reader = IsoBmffReader::Open(MakeMemoryByteSource(mt::BuildMp4(spec).bytes), &openError);
+    ASSERT_NE(reader, nullptr) << Describe(openError);
+    ASSERT_EQ(reader->info().masteringDisplayColorVolume, std::optional { expectedMdcv });
+    ASSERT_EQ(reader->info().contentLightLevelInfo, std::optional { expectedClli });
+
+    StreamFormat format;
+    std::string  why;
+    ASSERT_TRUE(MakeStreamFormat(reader->info(), nullptr, nullptr, 0, &format, &why)) << why;
+    auto* desc = static_cast<CMVideoFormatDescriptionRef>(format.description.get());
+    ASSERT_NE(desc, nullptr);
+
+    // Colour extensions remain present alongside the HDR mastering and light-level extensions.
+    CFTypeRef primaries = CMFormatDescriptionGetExtension(desc, kCMFormatDescriptionExtension_ColorPrimaries);
+    CFTypeRef transfer  = CMFormatDescriptionGetExtension(desc, kCMFormatDescriptionExtension_TransferFunction);
+    CFTypeRef matrix    = CMFormatDescriptionGetExtension(desc, kCMFormatDescriptionExtension_YCbCrMatrix);
+    ASSERT_NE(primaries, nullptr);
+    ASSERT_NE(transfer, nullptr);
+    ASSERT_NE(matrix, nullptr);
+    EXPECT_TRUE(CFEqual(primaries, kCMFormatDescriptionColorPrimaries_ITU_R_2020));
+    EXPECT_TRUE(CFEqual(transfer, kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ));
+    EXPECT_TRUE(CFEqual(matrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_2020));
+
+    CFTypeRef mdcvExt = CMFormatDescriptionGetExtension(desc, kCMFormatDescriptionExtension_MasteringDisplayColorVolume);
+    ASSERT_NE(mdcvExt, nullptr);
+    ASSERT_EQ(CFGetTypeID(mdcvExt), CFDataGetTypeID());
+    ASSERT_EQ(CFDataGetLength(static_cast<CFDataRef>(mdcvExt)), 24);
+    EXPECT_EQ(std::memcmp(CFDataGetBytePtr(static_cast<CFDataRef>(mdcvExt)), expectedMdcv.data(), expectedMdcv.size()), 0);
+
+    CFTypeRef clliExt = CMFormatDescriptionGetExtension(desc, kCMFormatDescriptionExtension_ContentLightLevelInfo);
+    ASSERT_NE(clliExt, nullptr);
+    ASSERT_EQ(CFGetTypeID(clliExt), CFDataGetTypeID());
+    ASSERT_EQ(CFDataGetLength(static_cast<CFDataRef>(clliExt)), 4);
+    EXPECT_EQ(std::memcmp(CFDataGetBytePtr(static_cast<CFDataRef>(clliExt)), expectedClli.data(), expectedClli.size()), 0);
+
+    // Absent mdcv/clli boxes must not attach empty or stale extensions.
+    VideoStreamInfo withoutHdr = reader->info();
+    withoutHdr.masteringDisplayColorVolume.reset();
+    withoutHdr.contentLightLevelInfo.reset();
+    StreamFormat plainFormat;
+    ASSERT_TRUE(MakeStreamFormat(withoutHdr, nullptr, nullptr, 0, &plainFormat, &why)) << why;
+    auto* plainDesc = static_cast<CMVideoFormatDescriptionRef>(plainFormat.description.get());
+    ASSERT_NE(plainDesc, nullptr);
+    EXPECT_EQ(CMFormatDescriptionGetExtension(plainDesc, kCMFormatDescriptionExtension_MasteringDisplayColorVolume), nullptr);
+    EXPECT_EQ(CMFormatDescriptionGetExtension(plainDesc, kCMFormatDescriptionExtension_ContentLightLevelInfo), nullptr);
+}
+
+// --- What each accepted stream is described as -----------------------------------
+
+const std::array<std::uint8_t, 24> kMdcv {
+    0x34, 0x58, 0x86, 0xC4, 0x1D, 0x4C, 0x0B, 0xB8, 0x8A, 0x48, 0x39, 0x08,
+    0x3D, 0x13, 0x40, 0x42, 0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x32,
+};
+
+std::unique_ptr<IsoBmffReader> OpenEmbedded(const unsigned char* bytes, std::size_t size)
+{
+    Error error;
+    auto  reader = IsoBmffReader::Open(MakeMemoryByteSource(std::vector<std::uint8_t>(bytes, bytes + size)), &error);
+    EXPECT_NE(reader, nullptr) << Describe(error);
+    return reader;
+}
+
+/// The embedded HEVC clip's record in an MP4 that adds BT.2020 PQ colour, the
+/// mastering display kMdcv and a content light level of 1000 / 400 nits.
+std::unique_ptr<IsoBmffReader> OpenHdrHevc(const IsoBmffReader& hevc)
+{
+    namespace mt = wallpaper::media::testing;
+    mt::Mp4Spec spec;
+    spec.entry         = "hvc1";
+    spec.width         = hevc.info().codedWidth;
+    spec.height        = hevc.info().codedHeight;
+    spec.config        = hevc.info().codecConfig;
+    spec.samples       = mt::Samples(2);
+    spec.entryChildren = { mt::ColrNclx(9, 16, 9, false), mt::Mdcv(kMdcv), mt::Clli(1000, 400) };
+    Error error;
+    auto  reader = IsoBmffReader::Open(MakeMemoryByteSource(mt::BuildMp4(spec).bytes), &error);
+    EXPECT_NE(reader, nullptr) << Describe(error);
+    return reader;
+}
+
+/// The sequence and picture parameter sets an avcC record lists, in its order.
+std::vector<std::vector<std::uint8_t>> AvcCParameterSets(const std::vector<std::uint8_t>& record)
+{
+    std::vector<std::vector<std::uint8_t>> sets;
+    std::size_t at = 6;
+    for (int list = 0; list < 2; ++list) {
+        const std::size_t count = list == 0 ? (record[5] & 0x1FU) : record[at++];
+        for (std::size_t index = 0; index < count; ++index) {
+            const std::size_t length = (static_cast<std::size_t>(record[at]) << 8) | record[at + 1];
+            sets.emplace_back(record.begin() + static_cast<std::ptrdiff_t>(at + 2),
+                              record.begin() + static_cast<std::ptrdiff_t>(at + 2 + length));
+            at += 2 + length;
+        }
+    }
+    return sets;
+}
+
+/// The video, sequence and picture parameter sets an hvcC record lists, in its
+/// order; its other arrays (SEI) are left out.
+std::vector<std::vector<std::uint8_t>> HvcCParameterSets(const std::vector<std::uint8_t>& record)
+{
+    std::vector<std::vector<std::uint8_t>> sets;
+    std::size_t at = 23;
+    for (unsigned array = 0; array < record[22]; ++array) {
+        const unsigned    type  = record[at] & 0x3FU;
+        const std::size_t count = (static_cast<std::size_t>(record[at + 1]) << 8) | record[at + 2];
+        at += 3;
+        for (std::size_t index = 0; index < count; ++index) {
+            const std::size_t length = (static_cast<std::size_t>(record[at]) << 8) | record[at + 1];
+            if (type >= 32 && type <= 34) {
+                sets.emplace_back(record.begin() + static_cast<std::ptrdiff_t>(at + 2),
+                                  record.begin() + static_cast<std::ptrdiff_t>(at + 2 + length));
+            }
+            at += 2 + length;
+        }
+    }
+    return sets;
+}
+
+unsigned HvcCLengthSize(const std::vector<std::uint8_t>& record)
+{
+    return (record[21] & 0x03U) + 1U;
+}
+
+/// A key frame as avc3 and hev1 files carry it: the parameter sets in front of
+/// the picture, each after a big-endian length of lengthSize bytes.
+std::vector<std::uint8_t> WithParameterSets(const std::vector<std::vector<std::uint8_t>>& sets, unsigned lengthSize,
+                                            const std::vector<std::uint8_t>& picture)
+{
+    std::vector<std::uint8_t> frame;
+    for (const auto& set : sets) {
+        for (unsigned shift = lengthSize * 8; shift > 0; shift -= 8) {
+            frame.push_back(static_cast<std::uint8_t>(set.size() >> (shift - 8)));
+        }
+        frame.insert(frame.end(), set.begin(), set.end());
+    }
+    frame.insert(frame.end(), picture.begin(), picture.end());
+    return frame;
+}
+
+/// The stream as an avc3 file states it: an avcC record that lists no parameter set.
+VideoStreamInfo AsAvc3(VideoStreamInfo info)
+{
+    const std::vector<std::uint8_t>& record = info.codecConfig;
+    info.codecFourcc = FourCC('a', 'v', 'c', '3');
+    info.codecConfig = { record[0], record[1], record[2], record[3], record[4], 0xE0, 0 };
+    return info;
+}
+
+/// The stream as an hev1 file states it: an hvcC record without parameter-set arrays.
+VideoStreamInfo AsHev1(VideoStreamInfo info)
+{
+    info.codecFourcc = FourCC('h', 'e', 'v', '1');
+    info.codecConfig.resize(23);
+    info.codecConfig[22] = 0;
+    return info;
+}
+
+NSData* DataOf(const std::vector<std::uint8_t>& bytes)
+{
+    return [NSData dataWithBytes:bytes.data() length:bytes.size()];
+}
+
+/// The extensions of a description made from a configuration record: the record
+/// as the sample description atom named atom, beside colour.
+NSDictionary* RecordExtensions(NSString* atom, const std::vector<std::uint8_t>& record, NSDictionary* colour)
+{
+    NSMutableDictionary* extensions = [colour mutableCopy];
+    extensions[(__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] =
+        @{ atom : DataOf(record) };
+    return extensions;
+}
+
+/// The extensions Core Media gives a description made from these parameter
+/// sets, with extensions beside them for HEVC (H.264's takes none).
+NSDictionary* ParameterSetExtensions(CMVideoCodecType codec, const std::vector<std::vector<std::uint8_t>>& sets,
+                                     unsigned lengthSize, NSDictionary* extensions)
+{
+    std::vector<const std::uint8_t*> pointers;
+    std::vector<std::size_t>         sizes;
+    for (const auto& set : sets) {
+        pointers.push_back(set.data());
+        sizes.push_back(set.size());
+    }
+    CMVideoFormatDescriptionRef made = nullptr;
+    const int length = static_cast<int>(lengthSize);
+    const OSStatus status =
+        codec == kCMVideoCodecType_HEVC
+            ? CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, sets.size(), pointers.data(),
+                                                                  sizes.data(), length,
+                                                                  (__bridge CFDictionaryRef)extensions, &made)
+            : CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, sets.size(), pointers.data(),
+                                                                  sizes.data(), length, &made);
+    EXPECT_EQ(status, noErr);
+    if (made == nullptr) return nil;
+    NSDictionary* madeExtensions = [(__bridge NSDictionary*)CMFormatDescriptionGetExtensions(made) copy];
+    CFRelease(made);
+    return madeExtensions;
+}
+
+NSDictionary* Bt709()
+{
+    return @{
+        (__bridge NSString*)kCMFormatDescriptionExtension_ColorPrimaries :
+            (__bridge NSString*)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+        (__bridge NSString*)kCMFormatDescriptionExtension_TransferFunction :
+            (__bridge NSString*)kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+        (__bridge NSString*)kCMFormatDescriptionExtension_YCbCrMatrix :
+            (__bridge NSString*)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
+    };
+}
+
+/// What OpenHdrHevc's boxes become: BT.2020 PQ colour with its mastering
+/// display and content light level.
+NSDictionary* Bt2020PqWithLightLevels()
+{
+    const std::array<std::uint8_t, 4> clli { 0x03, 0xE8, 0x01, 0x90 };
+    return @{
+        (__bridge NSString*)kCMFormatDescriptionExtension_ColorPrimaries :
+            (__bridge NSString*)kCMFormatDescriptionColorPrimaries_ITU_R_2020,
+        (__bridge NSString*)kCMFormatDescriptionExtension_TransferFunction :
+            (__bridge NSString*)kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ,
+        (__bridge NSString*)kCMFormatDescriptionExtension_YCbCrMatrix :
+            (__bridge NSString*)kCMFormatDescriptionYCbCrMatrix_ITU_R_2020,
+        (__bridge NSString*)kCMFormatDescriptionExtension_MasteringDisplayColorVolume :
+            [NSData dataWithBytes:kMdcv.data() length:kMdcv.size()],
+        (__bridge NSString*)kCMFormatDescriptionExtension_ContentLightLevelInfo :
+            [NSData dataWithBytes:clli.data() length:clli.size()],
+    };
+}
+
+/// A stream MakeStreamFormat accepts, and the codec, pixel format and whole
+/// extension dictionary its description must come out with.
+struct AcceptedStream {
+    std::string                   name;
+    VideoStreamInfo               info;
+    std::optional<Vp9FrameHeader> vp9;
+    std::vector<std::uint8_t>     keyFrame;
+    CMVideoCodecType              codec;
+    OSType                        pixelFormat;
+    NSDictionary*                 extensions;
+};
+
+void ExpectDescribedAsStated(const std::vector<AcceptedStream>& streams)
+{
+    for (const AcceptedStream& stream : streams) {
+        SCOPED_TRACE(stream.name);
+        StreamFormat format;
+        std::string  why;
+        ASSERT_TRUE(MakeStreamFormat(stream.info, stream.vp9 ? &*stream.vp9 : nullptr,
+                                     stream.keyFrame.empty() ? nullptr : stream.keyFrame.data(), stream.keyFrame.size(),
+                                     &format, &why))
+            << why;
+        EXPECT_EQ(format.codecType, static_cast<std::uint32_t>(stream.codec));
+        EXPECT_EQ(format.pixelFormat, static_cast<std::uint32_t>(stream.pixelFormat));
+        NSDictionary* extensions = (__bridge NSDictionary*)CMFormatDescriptionGetExtensions(
+            static_cast<CMFormatDescriptionRef>(format.description.get()));
+        EXPECT_TRUE([extensions isEqualToDictionary:stream.extensions])
+            << extensions.description.UTF8String << "\ninstead of\n" << stream.extensions.description.UTF8String;
+    }
+}
+
+TEST_F(VtFrameDecoderTest, ParameterSetsInAnHevcKeyFrameStandInForAnEmptyRecord)
+{
+    auto reader = OpenEmbedded(tm::kHevcFullRangeMp4, sizeof tm::kHevcFullRangeMp4);
+    ASSERT_NE(reader, nullptr);
+    const VideoStreamInfo& info = reader->info();
+    ASSERT_EQ(info.configFourcc, FourCC('h', 'v', 'c', 'C'));
+    std::vector<std::uint8_t> picture;
+    ASSERT_TRUE(reader->readSample(0, &picture, nullptr));
+    const VideoStreamInfo hev1     = AsHev1(info);
+    const auto            keyFrame = WithParameterSets(HvcCParameterSets(info.codecConfig), HvcCLengthSize(info.codecConfig), picture);
+
+    StreamFormat format;
+    std::string  why;
+    EXPECT_FALSE(MakeStreamFormat(hev1, nullptr, picture.data(), picture.size(), &format, &why))
+        << "a stream with no parameter sets anywhere was accepted";
+    EXPECT_EQ(why.find("format not supported"), std::string::npos) << "the file is at fault, not this Mac: " << why;
+    ASSERT_TRUE(MakeStreamFormat(hev1, nullptr, keyFrame.data(), keyFrame.size(), &format, &why)) << why;
+
+    std::string error;
+    auto        decoder = VtFrameDecoder::Create(std::move(format), info.timescale, ReorderDepth(reader->samples()), {}, &error);
+    ASSERT_NE(decoder, nullptr) << error;
+    EXPECT_EQ(Run(*reader, *decoder, 0, reader->samples().size(), true).size(), static_cast<std::size_t>(tm::kFullRangeMp4Frames));
+}
+
+TEST_F(VtFrameDecoderTest, EachAcceptedH264RecordComesOutWithItsCodecPixelFormatAndExtensions)
+{
+    const auto path = directory / "plain.mp4";
+    ASSERT_TRUE(tm::WriteSyntheticVideo(path, 1, "described"));
+    auto plain = OpenReader(path);
+    auto ramp  = OpenEmbedded(tm::kH264FullRangeMp4, sizeof tm::kH264FullRangeMp4);
+    ASSERT_NE(plain, nullptr);
+    ASSERT_NE(ramp, nullptr);
+    const std::vector<std::uint8_t>& avcC      = plain->info().codecConfig;
+    const std::vector<std::uint8_t>& rampAvcC  = ramp->info().codecConfig;
+    NSDictionary* const              fullRange = @{ (__bridge NSString*)kCMFormatDescriptionExtension_FullRangeVideo : @YES };
+
+    VideoStreamInfo containerFull = plain->info();
+    containerFull.colour.source    = ColourDescription::Source::ContainerNclx;
+    containerFull.colour.fullRange = true;
+    VideoStreamInfo tenBitFull = containerFull;
+    tenBitFull.bitDepth        = 10;
+    VideoStreamInfo tenBit = plain->info();
+    tenBit.bitDepth        = 10;
+    VideoStreamInfo ramp709 = ramp->info();
+    ramp709.colour.source    = ColourDescription::Source::ContainerNclx;
+    ramp709.colour.fullRange = false;
+    ramp709.colour.primaries = ramp709.colour.transfer = ramp709.colour.matrix = 1;
+
+    ExpectDescribedAsStated({
+        { "an avcC record", plain->info(), {}, {}, kCMVideoCodecType_H264,
+          kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, RecordExtensions(@"avcC", avcC, @{}) },
+        { "the container says full range", containerFull, {}, {}, kCMVideoCodecType_H264,
+          kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, RecordExtensions(@"avcC", avcC, fullRange) },
+        { "10-bit, the container says full range", tenBitFull, {}, {}, kCMVideoCodecType_H264,
+          kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, RecordExtensions(@"avcC", avcC, fullRange) },
+        { "10-bit", tenBit, {}, {}, kCMVideoCodecType_H264,
+          kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, RecordExtensions(@"avcC", avcC, @{}) },
+        { "only the parameter sets say full range", ramp->info(), {}, {}, kCMVideoCodecType_H264,
+          kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, RecordExtensions(@"avcC", rampAvcC, @{}) },
+        { "the container's BT.709 video range outranks the parameter sets", ramp709, {}, {}, kCMVideoCodecType_H264,
+          kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, RecordExtensions(@"avcC", rampAvcC, Bt709()) },
+    });
+}
+
+TEST_F(VtFrameDecoderTest, EachAcceptedHevcAndVp9RecordComesOutWithItsCodecPixelFormatAndExtensions)
+{
+    auto hevc = OpenEmbedded(tm::kHevcFullRangeMp4, sizeof tm::kHevcFullRangeMp4);
+    ASSERT_NE(hevc, nullptr);
+    auto hdr = OpenHdrHevc(*hevc);
+    ASSERT_NE(hdr, nullptr);
+    VideoStreamInfo vp9;
+    vp9.codecFourcc = FourCC('v', 'p', '0', '9');
+    vp9.codedWidth  = 640;
+    vp9.codedHeight = 360;
+    vp9.timescale   = 1000000000;
+    Vp9FrameHeader bt709KeyFrame;
+    bt709KeyFrame.keyFrame        = true;
+    bt709KeyFrame.hasColourConfig = true;
+    bt709KeyFrame.bitDepth        = 8;
+    bt709KeyFrame.colourSpace     = 2;
+    bt709KeyFrame.width           = 640;
+    bt709KeyFrame.height          = 360;
+    // Version 1, profile 0, level 4.1, 8-bit 4:2:0 video range, BT.709 primaries, transfer and matrix.
+    const std::vector<std::uint8_t> vpcC { 1, 0, 0, 0, 0, 41, 0x82, 1, 1, 1, 0, 0 };
+    namespace mt = wallpaper::media::testing;
+    // Version 1, profile 0, level 3.1, 8-bit 4:2:0 full range, BT.709 primaries, transfer and matrix.
+    const std::vector<std::uint8_t> ownVpcC { 1, 0, 0, 0, 0, 31, 0x83, 1, 1, 1, 0, 0 };
+    mt::Mp4Spec spec;
+    spec.entry   = "vp09";
+    spec.config  = ownVpcC;
+    spec.samples = mt::Samples(2);
+    Error error;
+    auto  vp9Mp4 = IsoBmffReader::Open(MakeMemoryByteSource(mt::BuildMp4(spec).bytes), &error);
+    ASSERT_NE(vp9Mp4, nullptr) << Describe(error);
+    NSMutableDictionary* fullRangeBt709 = [Bt709() mutableCopy];
+    fullRangeBt709[(__bridge NSString*)kCMFormatDescriptionExtension_FullRangeVideo] = @YES;
+
+    ExpectDescribedAsStated({
+        { "an hvcC record whose parameter sets say full range", hevc->info(), {}, {}, kCMVideoCodecType_HEVC,
+          kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, RecordExtensions(@"hvcC", hevc->info().codecConfig, @{}) },
+        { "an hvcC record with BT.2020 PQ colour, mdcv and clli", hdr->info(), {}, {}, kCMVideoCodecType_HEVC,
+          kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+          RecordExtensions(@"hvcC", hdr->info().codecConfig, Bt2020PqWithLightLevels()) },
+        { "a vpcC record made from a BT.709 key frame header", vp9, bt709KeyFrame, {}, kCMVideoCodecType_VP9,
+          kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, RecordExtensions(@"vpcC", vpcC, Bt709()) },
+        { "an MP4's own vpcC record stating full-range BT.709", vp9Mp4->info(), {}, {}, kCMVideoCodecType_VP9,
+          kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, RecordExtensions(@"vpcC", ownVpcC, fullRangeBt709) },
+    });
+}
+
+TEST_F(VtFrameDecoderTest, EachAcceptedAv1RecordComesOutWithItsCodecPixelFormatAndExtensions)
+{
+    if (! VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) {
+        GTEST_SKIP() << "no AV1 hardware decoder on this Mac, so AV1 streams are refused before they are described";
+    }
+    std::vector<AcceptedStream> streams;
+    for (const bool full : { true, false }) {
+        VideoStreamInfo av1;
+        av1.codecFourcc  = FourCC('a', 'v', '0', '1');
+        av1.configFourcc = FourCC('a', 'v', '1', 'C');
+        av1.codedWidth   = 128;
+        av1.codedHeight  = 96;
+        av1.timescale    = 1000;
+        av1.codecConfig  = { 0x81, 0x00, 0x0c, 0x00, 0x0a, 0x0b, 0x02, 0x00, 0x00, 0x05, 0x59, 0xbf, 0xdf, 0x00, 0xbe,
+                             static_cast<std::uint8_t>(full ? 0x02 : 0x00), 0x10 };
+        streams.push_back({ full ? "an av1C record stating full range" : "an av1C record stating video range", av1, {}, {},
+                            kCMVideoCodecType_AV1,
+                            full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                            RecordExtensions(@"av1C", av1.codecConfig, @{}) });
+    }
+    ExpectDescribedAsStated(streams);
+}
+
+TEST_F(VtFrameDecoderTest, EachKeyFrameCarryingItsParameterSetsComesOutWithItsCodecPixelFormatAndExtensions)
+{
+    const auto path = directory / "plain.mp4";
+    ASSERT_TRUE(tm::WriteSyntheticVideo(path, 1, "in-band"));
+    auto plain = OpenReader(path);
+    auto hevc  = OpenEmbedded(tm::kHevcFullRangeMp4, sizeof tm::kHevcFullRangeMp4);
+    ASSERT_NE(plain, nullptr);
+    ASSERT_NE(hevc, nullptr);
+    auto hdr = OpenHdrHevc(*hevc);
+    ASSERT_NE(hdr, nullptr);
+    std::vector<std::uint8_t> avcPicture;
+    std::vector<std::uint8_t> hevcPicture;
+    ASSERT_TRUE(plain->readSample(0, &avcPicture, nullptr));
+    ASSERT_TRUE(hevc->readSample(0, &hevcPicture, nullptr));
+    const auto     avcSets  = AvcCParameterSets(plain->info().codecConfig);
+    const auto     hevcSets = HvcCParameterSets(hevc->info().codecConfig);
+    const unsigned hevcLengthSize = HvcCLengthSize(hevc->info().codecConfig);
+    const auto     hevcKeyFrame   = WithParameterSets(hevcSets, hevcLengthSize, hevcPicture);
+
+    ExpectDescribedAsStated({
+        { "avc3: the sets alone describe it", AsAvc3(plain->info()), {}, WithParameterSets(avcSets, 4, avcPicture),
+          kCMVideoCodecType_H264, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+          ParameterSetExtensions(kCMVideoCodecType_H264, avcSets, 4, nil) },
+        { "hev1: the sets say full range", AsHev1(hevc->info()), {}, hevcKeyFrame, kCMVideoCodecType_HEVC,
+          kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+          ParameterSetExtensions(kCMVideoCodecType_HEVC, hevcSets, hevcLengthSize, @{}) },
+        { "hev1 with BT.2020 PQ colour, mdcv and clli", AsHev1(hdr->info()), {}, hevcKeyFrame, kCMVideoCodecType_HEVC,
+          kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+          ParameterSetExtensions(kCMVideoCodecType_HEVC, hevcSets, hevcLengthSize, Bt2020PqWithLightLevels()) },
+    });
+}
+
+/// A stream as ChooseCodec reads it: the sample entry, its record if any and the
+/// depth the container states (0 for none).
+VideoStreamInfo SampleEntry(const char* codec, const char* config = "", std::vector<std::uint8_t> record = {},
+                            std::uint8_t bitDepth = 0)
+{
+    const auto code = [](const char* name) {
+        return std::strlen(name) == 4 ? FourCC(name[0], name[1], name[2], name[3]) : 0U;
+    };
+    VideoStreamInfo info;
+    info.codecFourcc  = code(codec);
+    info.configFourcc = code(config);
+    info.codecConfig  = std::move(record);
+    info.bitDepth     = bitDepth;
+    return info;
+}
+
+/// An hvcC record that lists no parameter sets and states `chromaFormatIdc`.
+std::vector<std::uint8_t> HvcCStating(std::uint8_t chromaFormatIdc)
+{
+    std::vector<std::uint8_t> record(23, 0);
+    record[0]  = 1;
+    record[16] = static_cast<std::uint8_t>(0xFC | chromaFormatIdc);
+    return record;
+}
+
+Vp9FrameHeader Vp9KeyFrame(std::uint8_t bitDepth, std::uint8_t subsampling)
+{
+    Vp9FrameHeader header;
+    header.keyFrame        = true;
+    header.hasColourConfig = true;
+    header.bitDepth        = bitDepth;
+    header.subsamplingX    = subsampling;
+    header.subsamplingY    = subsampling;
+    return header;
+}
+
+const std::vector<std::uint8_t> kAv1C420 { 0x81, 0x00, 0x0C, 0x00 };
+const std::vector<std::uint8_t> kAv1C422 { 0x81, 0x40, 0x08, 0x00 };
+const std::vector<std::uint8_t> kAv1C444 { 0x81, 0x20, 0x00, 0x00 };
+const std::vector<std::uint8_t> kAv1CMonochrome { 0x81, 0x00, 0x1C, 0x00 };
+
+TEST(ChooseCodec, EachSampleEntryGetsItsDecoderAndDepthOrTheFirstReasonThisMacCannotDecodeIt)
+{
+    const auto refused = [](const char* reason) { return CodecChoice { 0, 0, reason }; };
+    const std::vector<std::uint8_t> baseline { 1, 66, 0, 30, 0xFF, 0xE0, 0 };
+    const std::vector<std::uint8_t> high422 { 1, 122, 0, 30, 0xFF, 0xE0, 0, 0xFC | 2, 0xF8, 0xF8, 0 };
+    const CodecChoice av1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
+                                ? CodecChoice { kCMVideoCodecType_AV1, 8, {} }
+                                : refused("AV1 video needs a Mac with an AV1 hardware decoder (M3 or later)");
+    const struct {
+        const char*                   name;
+        VideoStreamInfo               info;
+        std::optional<Vp9FrameHeader> vp9;
+        CodecChoice                   expected;
+    } rows[] = {
+        { "avc1 stating no depth", SampleEntry("avc1", "avcC", baseline), {}, { kCMVideoCodecType_H264, 8, {} } },
+        { "avc3", SampleEntry("avc3", "avcC", baseline), {}, { kCMVideoCodecType_H264, 8, {} } },
+        { "hvc1 Main10", SampleEntry("hvc1", "hvcC", HvcCStating(1), 10), {}, { kCMVideoCodecType_HEVC, 10, {} } },
+        { "hev1", SampleEntry("hev1", "hvcC", HvcCStating(1)), {}, { kCMVideoCodecType_HEVC, 8, {} } },
+        { "vp09 from WebM, 10-bit by its key frame header", SampleEntry("vp09"), Vp9KeyFrame(10, 1),
+          { kCMVideoCodecType_VP9, 10, {} } },
+        { "vp09 whose container states a depth over the key frame header's", SampleEntry("vp09", "", {}, 8),
+          Vp9KeyFrame(10, 1), { kCMVideoCodecType_VP9, 8, {} } },
+        { "av01 4:2:0", SampleEntry("av01", "av1C", kAv1C420), {}, av1 },
+        { "monochrome AV1", SampleEntry("av01", "av1C", kAv1CMonochrome), {}, av1 },
+        { "VP8", SampleEntry("vp08"), {}, refused("VP8 video") },
+        { "an unknown sample entry", SampleEntry("mp4v"), {}, refused("video codec 'mp4v'") },
+        { "VP8 is refused before its depth", SampleEntry("vp08", "", {}, 12), {}, refused("VP8 video") },
+        { "High 4:2:2 H.264", SampleEntry("avc1", "avcC", high422), {}, refused("4:2:2 chroma video") },
+        { "4:4:4 HEVC", SampleEntry("hvc1", "hvcC", HvcCStating(3)), {}, refused("4:4:4 chroma video") },
+        { "4:2:2 AV1", SampleEntry("av01", "av1C", kAv1C422), {}, refused("4:2:2 chroma video") },
+        { "4:4:4 AV1", SampleEntry("av01", "av1C", kAv1C444), {}, refused("4:4:4 chroma video") },
+        { "4:4:4 VP9 by its key frame header", SampleEntry("vp09"), Vp9KeyFrame(8, 0), refused("4:4:4 chroma video") },
+        { "chroma is refused before depth", SampleEntry("hvc1", "hvcC", HvcCStating(2), 12), {},
+          refused("4:2:2 chroma video") },
+        { "12-bit H.264", SampleEntry("avc1", "avcC", baseline, 12), {}, refused("12-bit video") },
+        { "12-bit VP9 by its key frame header", SampleEntry("vp09"), Vp9KeyFrame(12, 1), refused("12-bit video") },
+        { "depth is refused before the decoder is asked", SampleEntry("av01", "av1C", kAv1C420, 12), {},
+          refused("12-bit video") },
+    };
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        const CodecChoice choice = ChooseCodec(row.info, row.vp9 ? &*row.vp9 : nullptr);
+        EXPECT_EQ(choice.refusal, row.expected.refusal);
+        if (! row.expected.refusal.empty()) continue;
+        EXPECT_EQ(choice.codecType, row.expected.codecType);
+        EXPECT_EQ(choice.bitDepth, row.expected.bitDepth);
+    }
+}
+
+TEST(ChromaSubsamplingOf, EachAv1RecordReadsAsTheChromaItsFlagsState)
+{
+    const auto chromaOf = [](const std::vector<std::uint8_t>& record) {
+        return ChromaSubsamplingOf(SampleEntry("av01", "av1C", record), nullptr);
+    };
+    EXPECT_EQ(chromaOf(kAv1C420), ChromaSubsampling::Yuv420);
+    EXPECT_EQ(chromaOf(kAv1C422), ChromaSubsampling::Yuv422);
+    EXPECT_EQ(chromaOf(kAv1C444), ChromaSubsampling::Yuv444);
+    EXPECT_EQ(chromaOf(kAv1CMonochrome), ChromaSubsampling::Monochrome);
 }
 
 } // namespace

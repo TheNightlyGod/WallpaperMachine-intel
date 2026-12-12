@@ -626,8 +626,187 @@ final class PlaylistStoreTests: XCTestCase {
         XCTAssertEqual(store.plans, [plan])
         XCTAssertEqual(PlaylistStore(defaults: defaults).plans, [plan])
     }
+
+    func testChangingSmartQueryClearsShuffleRoundAndUpdatesSavedSignature() {
+        let store = PlaylistStore(defaults: defaults)
+        store.update("primary") {
+            $0.mode = .rotate
+            $0.source = .smart
+            $0.order = .shuffle
+            $0.smartQuery = SmartPlaylistQuery(requiredTags: ["Calm"])
+        }
+        store.recordPick("a", on: "primary", candidates: ["a", "b"])
+        XCTAssertEqual(PlaylistStore(defaults: defaults).recent["primary"], ["a"])
+
+        store.update("primary") {
+            $0.smartQuery = SmartPlaylistQuery(requiredTags: ["Energetic"])
+        }
+        XCTAssertNil(store.recent["primary"])
+        XCTAssertNil(PlaylistStore(defaults: defaults).recent["primary"])
+    }
+
+    func testSleepTimerSetsDeadlinePostsDedicatedNotificationAndIsSessionOnly() {
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = PlaylistStore(defaults: defaults, now: { now })
+        let playlistPosts = PostCount()
+        let sleepPosts = PostCount()
+        let t1 = NotificationCenter.default.addObserver(forName: PlaylistStore.didChangeNotification, object: store, queue: nil) { _ in
+            playlistPosts.value += 1
+        }
+        let t2 = NotificationCenter.default.addObserver(forName: PlaylistStore.sleepTimerDidChangeNotification, object: store, queue: nil) { _ in
+            sleepPosts.value += 1
+        }
+        defer {
+            NotificationCenter.default.removeObserver(t1)
+            NotificationCenter.default.removeObserver(t2)
+        }
+
+        store.setSleepTimer(minutes: 30)
+        XCTAssertEqual(store.sleepTimerEnd, now.addingTimeInterval(30 * 60))
+        XCTAssertEqual(sleepPosts.value, 1)
+        XCTAssertEqual(playlistPosts.value, 0, "sleep timer never triggers a playlist rotation change")
+        XCTAssertNil(PlaylistStore(defaults: defaults).sleepTimerEnd, "sleep timer is session-only")
+
+        now.addTimeInterval(60)
+        store.setSleepTimer(minutes: nil)
+        XCTAssertNil(store.sleepTimerEnd)
+        XCTAssertEqual(sleepPosts.value, 2)
+    }
+
+    // MARK: What an edit and a deleted wallpaper change
+
+    /// Runs `body` and answers how many times the store posted its change notification meanwhile.
+    private func posts(of store: PlaylistStore, during body: () throws -> Void) rethrows -> Int {
+        let posts = PostCount()
+        let token = NotificationCenter.default.addObserver(
+            forName: PlaylistStore.didChangeNotification, object: store, queue: nil
+        ) { _ in posts.value += 1 }
+        defer { NotificationCenter.default.removeObserver(token) }
+        try body()
+        return posts.value
+    }
+
+    /// Field by field: a new mode, trigger, interval or day and night time starts a fresh wait, and
+    /// a new mode, source, collection, order or (on a smart playlist) query starts a fresh round.
+    func testEditingAFieldRestartsTheDeadlineTheRoundBothOrNeither() {
+        let store = PlaylistStore(defaults: defaults)
+        let due = Date(timeIntervalSince1970: 1_800_000_000)
+        for (index, row) in DisplayPlaylistFixtures.fieldEdits.enumerated() {
+            let display = "display-\(index)"
+            store.update(display) { $0 = row.playlistBefore }
+            store.schedule(display, at: due)
+            store.recordPick("a", on: display, candidates: library)
+            let posted = posts(of: store) { store.update(display, row.edit) }
+            XCTAssertEqual(posted, 1, row.name)
+            XCTAssertEqual(store.nextChange[display] == nil, row.restartsDeadline, "\(row.name): the deadline")
+            XCTAssertEqual(store.recent[display] == nil, row.restartsRound, "\(row.name): the round")
+        }
+    }
+
+    /// What an observer of the store's notification finds for a display when it is posted.
+    private struct Posted: Equatable {
+        var playlist: DisplayPlaylist
+        var saved: DisplayPlaylist
+        var revision: UInt64?
+        var hold: PlaylistStore.Hold?
+        var nextChange: Date?
+        var round: [String]?
+    }
+
+    private func found(for display: String, in store: PlaylistStore) -> Posted {
+        Posted(
+            playlist: store.playlist(for: display), saved: PlaylistStore(defaults: defaults).playlist(for: display),
+            revision: store.revisions[display], hold: store.holds[display],
+            nextChange: store.nextChange[display], round: store.recent[display])
+    }
+
+    /// The scheduler and the panel read the store when it posts. By then an edit has detached the
+    /// saved playlist, moved the revision on, ended the wait of a playlist turned off, and dropped
+    /// the deadline and the round, and all of it is saved.
+    func testAnEditHasEveryEffectByTheTimeItIsPosted() throws {
+        let store = PlaylistStore(defaults: defaults)
+        store.update("primary") { $0 = DisplayPlaylistFixtures.rotation() }
+        let plan = try store.savePlan(from: "primary", name: "Rotation")
+        try store.applyPlan(plan.id, to: "primary")
+        store.setHold(.removedWallpaper, on: "primary")
+        store.schedule("primary", at: Date(timeIntervalSince1970: 1_800_000_000))
+        store.recordPick("a", on: "primary", candidates: library)
+        let revision = try XCTUnwrap(store.revisions["primary"])
+        XCTAssertEqual(store.playlist(for: "primary").planID, plan.id)
+
+        let posted = PostRecorder { self.found(for: "primary", in: store) }
+        let token = NotificationCenter.default.addObserver(
+            forName: PlaylistStore.didChangeNotification, object: store, queue: nil
+        ) { _ in posted.record() }
+        defer { NotificationCenter.default.removeObserver(token) }
+        store.update("primary") { $0.mode = .off }
+
+        let off = DisplayPlaylistFixtures.rotation { $0.mode = .off }
+        XCTAssertEqual(posted.values, [Posted(playlist: off, saved: off, revision: revision + 1)])
+    }
+
+    /// A deleted wallpaper leaves the list and the day and night choice of every display that
+    /// named it, and only those displays get a new revision.
+    func testADeletedWallpaperLeavesTheDisplaysThatNamedItAndOnlyTheirRevisionsMoveOn() {
+        let store = PlaylistStore(defaults: defaults)
+        let removals = DisplayPlaylistFixtures.removals
+        for removal in removals { store.update(removal.name) { $0 = removal.playlist } }
+        let before = store.revisions
+
+        XCTAssertEqual(posts(of: store) { store.forget(["gone"]) }, 1, "one notification for all of them")
+        for removal in removals {
+            XCTAssertEqual(store.playlist(for: removal.name), removal.kept, removal.name)
+            let moved: UInt64 = removal.kept == removal.playlist ? 0 : 1
+            XCTAssertEqual(store.revisions[removal.name], before[removal.name].map { $0 + moved },
+                           "\(removal.name): its revision")
+        }
+        XCTAssertEqual(PlaylistStore(defaults: defaults).playlists, store.playlists, "and it is saved")
+    }
+
+    /// A saved playlist loses the wallpaper the same way. It has no revision, and no display's
+    /// revision moves for it.
+    func testADeletedWallpaperLeavesTheSavedPlaylistsThatNamedItAndNoRevisionMoves() throws {
+        let store = PlaylistStore(defaults: defaults)
+        store.update("primary") { $0 = DisplayPlaylistFixtures.rotation() }
+        let removals = DisplayPlaylistFixtures.removals
+        for removal in removals { try store.savePlan(name: removal.name, playlist: removal.playlist) }
+        let before = store.revisions
+
+        XCTAssertEqual(posts(of: store) { store.forget(["gone"]) }, 1)
+        XCTAssertEqual(store.plans.map(\.playlist), removals.map(\.kept))
+        XCTAssertEqual(PlaylistStore(defaults: defaults).plans, store.plans, "the saved playlists are written too")
+        XCTAssertEqual(store.revisions, before)
+    }
+
+    /// Deleting a wallpaper no playlist names is not a change of any playlist: nothing is posted
+    /// and no revision moves, even when a shuffle round had shown it.
+    func testAWallpaperNoPlaylistNamesIsForgottenWithoutAChange() throws {
+        let store = PlaylistStore(defaults: defaults)
+        store.update("primary") { $0 = DisplayPlaylistFixtures.rotation() }
+        try store.savePlan(name: "Rotation", playlist: DisplayPlaylistFixtures.rotation { $0.wallpaperIDs = ["a"] })
+        store.recordPick("gone", on: "primary", candidates: library + ["gone"])
+        let before = store.revisions
+
+        XCTAssertEqual(posts(of: store) { store.forget(["gone"]) }, 0)
+        XCTAssertEqual(store.revisions, before)
+        XCTAssertEqual(store.recent["primary"], [], "the round still forgets it")
+    }
 }
 
 private final class PostCount: @unchecked Sendable {
     var value = 0
+}
+
+/// Keeps what `read` answers each time the store posts.
+private final class PostRecorder<Value>: @unchecked Sendable {
+    private let read: @MainActor () -> Value
+    private(set) var values: [Value] = []
+
+    init(_ read: @escaping @MainActor () -> Value) {
+        self.read = read
+    }
+
+    func record() {
+        MainActor.assumeIsolated { values.append(read()) }
+    }
 }

@@ -41,10 +41,10 @@ final class StatusMenuModelTests: XCTestCase {
 
     private func display(
         _ id: String, title: String? = nil, shows wallpaper: String? = nil, previous: Bool = false, next: Bool = false,
-        random: Bool = false, recent: [String] = []
+        random: Bool = false, browse: Bool = false, recent: [String] = []
     ) -> StatusMenuModel.Display {
         .init(id: id, title: title ?? "Display \(id)", wallpaperID: wallpaper, canPrevious: previous, canNext: next,
-              canRandom: random, recent: recent.map { .init(id: $0, title: "Wallpaper \($0)") })
+              canRandom: random, canBrowse: browse, recent: recent.map { .init(id: $0, title: "Wallpaper \($0)") })
     }
 
     private func input(
@@ -190,12 +190,13 @@ final class StatusMenuModelTests: XCTestCase {
 
     func testEveryCommandInASubmenuNamesTheSubmenusDisplay() {
         let entries = StatusMenuModel.entries(for: input(displays: ["1", "2", "3"].map {
-            display($0, shows: $0 == "2" ? nil : "a", previous: true, next: true, random: true, recent: ["a", "b"])
+            display($0, shows: $0 == "2" ? nil : "a", previous: true, next: true, random: true, browse: true,
+                    recent: ["a", "b"])
         }))
 
         func displayOf(_ command: Command) -> String? {
             switch command {
-            case .previous(let id), .next(let id), .random(let id), .remove(let id), .openInPanel(let id),
+            case .previous(let id), .next(let id), .random(let id), .carousel(let id), .remove(let id), .openInPanel(let id),
                  .apply(_, let id), .startAgain(_, let id): return id
             case .openControlPanel, .openDownloads, .playPause, .toggleMute, .batteryMode, .otherAppInFront,
                  .toggleDesktopIcons, .lockScreen: return nil
@@ -266,6 +267,49 @@ final class StatusMenuModelTests: XCTestCase {
         let inner = submenus(in: several)
         XCTAssertFalse(commands(in: inner[0]).contains(.random(display: "primary")), "this display shows the only wallpaper")
         XCTAssertTrue(commands(in: inner[1]).contains(.random(display: "7")), "the other display can still be changed")
+    }
+
+    // MARK: Wallpaper Carousel
+
+    func testWallpaperCarouselSitsAfterRandomWallpaperAndBeforeRecentlyUsed() {
+        let entries = StatusMenuModel.entries(for: input(
+            displays: [display("primary", shows: "b", next: true, random: true, browse: true, recent: ["b"])]))
+
+        XCTAssertEqual(shape(entries), [
+            .command(.openControlPanel, checked: false),
+            .separator,
+            .command(.playPause, checked: false),
+            .command(.toggleMute, checked: false),
+            .command(.next(display: "primary"), checked: false),
+            .command(.random(display: "primary"), checked: false),
+            .command(.carousel(display: "primary"), checked: false),
+            .submenu([.command(.apply(wallpaper: "b", display: "primary"), checked: true)]),
+            .command(.lockScreen, checked: false),
+        ])
+    }
+
+    func testEverySubmenuOpensTheCarouselOverItsOwnDisplay() {
+        let entries = StatusMenuModel.entries(for: input(displays: [
+            display("primary", shows: "a", browse: true), display("7", shows: nil, browse: true),
+        ]))
+
+        let inner = submenus(in: entries)
+        XCTAssertEqual(commands(in: inner[0]), [
+            .carousel(display: "primary"), .remove(display: "primary"), .openInPanel(display: "primary"),
+        ], "a display showing the only wallpaper can still open the carousel, where Random has nothing to pick")
+        XCTAssertEqual(commands(in: inner[1]), [.carousel(display: "7"), .openInPanel(display: "7")],
+                       "an empty display can be given a wallpaper from the carousel")
+    }
+
+    func testWallpaperCarouselIsLeftOutWithNothingThatCanPlay() {
+        let flat = StatusMenuModel.entries(for: input(displays: [display("primary", shows: nil, browse: false)]))
+        XCTAssertFalse(shape(flat).contains(.command(.carousel(display: "primary"), checked: false)))
+    }
+
+    func testTheWallpaperMenuKeepsTheCarousel() {
+        let entries = StatusMenuModel.wallpaperMenuEntries(for: input(displays: [display("primary", shows: "a", browse: true)]))
+        XCTAssertTrue(shape(entries).contains(.command(.carousel(display: "primary"), checked: false)),
+                      "it opens over the display, not in the panel that is already in front")
     }
 
     // MARK: Mute Wallpapers
@@ -632,7 +676,7 @@ final class StatusMenuModelTests: XCTestCase {
     /// until its sample says what it runs; `allCases` then puts that sample in the test below.
     private enum Kind: CaseIterable {
         case openControlPanel, openDownloads, playPause, toggleMute, batteryMode, otherAppInFront, previous,
-             next, random, apply, remove, startAgain, openInPanel, toggleDesktopIcons, lockScreen
+             next, random, carousel, apply, remove, startAgain, openInPanel, toggleDesktopIcons, lockScreen
     }
 
     private func kind(of command: Command) -> Kind {
@@ -646,6 +690,7 @@ final class StatusMenuModelTests: XCTestCase {
         case .previous: .previous
         case .next: .next
         case .random: .random
+        case .carousel: .carousel
         case .apply: .apply
         case .remove: .remove
         case .startAgain: .startAgain
@@ -667,6 +712,7 @@ final class StatusMenuModelTests: XCTestCase {
         case .previous: (.previous(display: "2"), .previous(display: "2"))
         case .next: (.next(display: "2"), .next(display: "2"))
         case .random: (.random(display: "2"), .random(display: "2", pool: .all))
+        case .carousel: (.carousel(display: "2"), .showCarousel(display: "2"))
         case .apply: (.apply(wallpaper: "w", display: "2"), .apply(wallpaperID: "w", display: "2"))
         case .remove: (.remove(display: "2"), .removeWallpaper(display: "2"))
         case .startAgain: (.startAgain(wallpaper: "w", display: "2"), .apply(wallpaperID: "w", display: "2"))

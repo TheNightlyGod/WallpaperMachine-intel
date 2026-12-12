@@ -76,36 +76,36 @@ final class ShellModelTests: PanelTestCase {
       XCTAssertEqual(panel.navigation.targetDisplayID, "primary")
       XCTAssertNotNil(panel.controller.errors.message)
       XCTAssertEqual(
-        panel.controller.targetDisplays[1].menuLabel, L("\(panel.controller.targetDisplays[1].title) (mirrored)"))
+        panel.controller.targetDisplays[1].fullLabel, L("\(panel.controller.targetDisplays[1].title) (mirrored)"))
       panel.store.settingsSnapshot.displays[1].mode = .standalone
       panel.store.settingsSnapshot.displays[1].enabled = false
       XCTAssertEqual(
-        panel.controller.targetDisplays[1].menuLabel, L("\(panel.controller.targetDisplays[1].title) (disabled)"))
-      XCTAssertEqual(panel.controller.targetDisplays[0].menuLabel, panel.controller.targetDisplays[0].title)
+        panel.controller.targetDisplays[1].fullLabel, L("\(panel.controller.targetDisplays[1].title) (disabled)"))
+      XCTAssertEqual(panel.controller.targetDisplays[0].fullLabel, panel.controller.targetDisplays[0].title)
     }
   }
 
   func testTheToolbarNamesTheTargetByItsScreenNameUnlessAnotherDisplaySharesIt() async throws {
     try await withPanel { panel in
       panel.store.settingsSnapshot.displays = [
-        ShellFixtures.display("primary", "Studio Display (primary - Primary)"),
-        ShellFixtures.display("secondary", "Built-in Retina Display (secondary - Secondary)"),
+        ShellFixtures.display("primary", "Studio Display (1 - Primary)"),
+        ShellFixtures.display("secondary", "Built-in Retina Display (42)"),
       ]
       let displays = panel.controller.targetDisplays
       XCTAssertEqual(displays[0].shortLabel(among: displays), "Studio Display")
       XCTAssertEqual(displays[1].shortLabel(among: displays), "Built-in Retina Display")
       XCTAssertEqual(
-        displays[0].menuLabel, "Studio Display (primary - Primary)", "the menu keeps the full title")
+        displays[0].fullLabel, "Studio Display (1 - Primary)", "help and VoiceOver keep the full title")
 
       // Two monitors of one model: only the renderer's group tells them apart.
       panel.store.settingsSnapshot.displays = [
         ShellFixtures.display("1", "DELL U2720Q (1 - Primary)"),
-        ShellFixtures.display("2", "DELL U2720Q (2 - Secondary)", enabled: false),
+        ShellFixtures.display("2", "DELL U2720Q (2)", enabled: false),
       ]
       let twins = panel.controller.targetDisplays
       XCTAssertEqual(twins[0].shortLabel(among: twins), "DELL U2720Q (1 - Primary)")
       XCTAssertEqual(
-        twins[1].shortLabel(among: twins), L("\("DELL U2720Q (2 - Secondary)") (disabled)"),
+        twins[1].shortLabel(among: twins), L("\("DELL U2720Q (2)") (disabled)"),
         "a disabled display still says so")
     }
   }
@@ -114,9 +114,43 @@ final class ShellModelTests: PanelTestCase {
     XCTAssertEqual(TargetDisplayOption.name(of: "Studio Display (2 - Primary)"), "Studio Display")
     XCTAssertEqual(
       TargetDisplayOption.name(of: "LG HDR 4K (DisplayPort) (3 - Secondary)"), "LG HDR 4K (DisplayPort)")
-    XCTAssertEqual(TargetDisplayOption.name(of: "Projector (2)"), "Projector (2)", "not a renderer group")
+    XCTAssertEqual(TargetDisplayOption.name(of: "Projector (2)"), "Projector")
+    XCTAssertEqual(TargetDisplayOption.name(of: "Projector (HDR - Cinema)"), "Projector (HDR - Cinema)")
+    XCTAssertEqual(TargetDisplayOption.name(of: "Projector (2) (42)"), "Projector (2)")
     XCTAssertEqual(TargetDisplayOption.name(of: "(1 - Primary)"), "(1 - Primary)", "nothing in front of it")
     XCTAssertEqual(TargetDisplayOption.name(of: "primary"), "primary")
+  }
+
+  func testTargetDisplayMenuLabelIncludesCurrentWallpaperTitleAndAbbreviatesLongTitles()
+    async throws
+  {
+    let displays = [
+      TargetDisplayOption(
+        id: "primary", title: "Studio Display (1 - Primary)", isEnabled: true, isMirror: false,
+        wallpaperID: "w1", wallpaperTitle: "Aurora Drift"),
+      TargetDisplayOption(
+        id: "secondary", title: "Built-in Retina Display (2)", isEnabled: true, isMirror: false,
+        wallpaperID: "w2",
+        wallpaperTitle: "A very long wallpaper title that should be abbreviated neatly in the menu"),
+      TargetDisplayOption(
+        id: "off", title: "Projector (3)", isEnabled: false, isMirror: false,
+        wallpaperID: "w1", wallpaperTitle: "Aurora Drift"),
+    ]
+    XCTAssertEqual(displays[0].menuLabel(among: displays), "Studio Display · Aurora Drift")
+    let abbreviated = displays[1].menuLabel(among: displays)
+    XCTAssertTrue(abbreviated.hasPrefix("Built-in Retina Display · "))
+    XCTAssertTrue(abbreviated.hasSuffix("…"))
+    XCTAssertLessThanOrEqual(
+      TargetDisplayOption.abbreviatedWallpaperTitle(displays[1].wallpaperTitle!).count, 40)
+    XCTAssertEqual(
+      displays[2].menuLabel(among: displays), L("\("Projector") (disabled)"),
+      "disabled displays do not claim a running wallpaper title")
+
+    try await withPanel { panel in
+      try await ShellFixtures.seed(panel.store, bridge: panel.bridge)
+      let populated = panel.controller.targetDisplays
+      XCTAssertEqual(populated.first { $0.id == "primary" }?.wallpaperTitle, ShellFixtures.titles[0])
+    }
   }
 
   func testTheArtworkOpensInstalledWithTheWallpaperSelected() async throws {
@@ -324,6 +358,30 @@ final class ShellModelTests: PanelTestCase {
       shell.toggleInspector()
       XCTAssertTrue(shell.isInspectorShown)
       XCTAssertFalse(shell.areFiltersShown, "and opening the inspector closes the filters")
+    }
+  }
+
+  func testTheViewMenusColumnTogglesActOnlyWhereThePageHasTheColumnAndNeverUnderTheGuide() async throws {
+    try await withPanel { panel in
+      let shell = panel.controller.shell
+      shell.windowWidthChanged(.regular)
+      XCTAssertTrue(shell.canToggleFilters)
+      XCTAssertTrue(shell.canToggleInspector)
+      shell.toggleFilters()
+      XCTAssertTrue(shell.areFiltersShown)
+      let inspector = shell.isInspectorShown
+      shell.toggleInspector()
+      XCTAssertNotEqual(shell.isInspectorShown, inspector)
+
+      await shell.open(.settings).value
+      XCTAssertFalse(shell.canToggleFilters, "Settings has no filters")
+      XCTAssertFalse(shell.canToggleInspector, "nor an inspector")
+
+      await shell.open(.wallpaper).value
+      XCTAssertTrue(shell.canToggleFilters)
+      shell.isWelcomeRequested = true
+      XCTAssertFalse(shell.canToggleFilters, "the guide covers the sidebar")
+      XCTAssertFalse(shell.canToggleInspector, "and the inspector")
     }
   }
 

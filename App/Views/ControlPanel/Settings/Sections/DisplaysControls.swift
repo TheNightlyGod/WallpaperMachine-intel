@@ -1,7 +1,7 @@
 import SwiftUI
 
-// The controls the Displays page's rows hold (`DisplaysRow`): number fields, the Volume slider, the
-// naming form, result lines and menus of the user's own titles.
+// The controls the Displays page's rows hold (`DisplaysRow`): number fields, the Volume and Scale
+// percentage sliders, the naming form, result lines and menus of the user's own titles.
 
 /// A number field that commits when it is submitted or left, never per keystroke. A text that is not
 /// a number the control accepts sends nothing: it stays in the field, which says what it accepts
@@ -14,6 +14,10 @@ struct DisplaysNumberField: View {
   var digits = 2
   var width: CGFloat = 64
   var unit: String?
+  /// Changing this counter discards any uncommitted draft text (used when a paired slider commits).
+  var resetToken: UInt64 = 0
+  /// Accessibility label applied directly to the text field when shared inside a composite row.
+  var fieldAccessibilityLabel: String? = nil
   let accepts: (Double) -> Bool
   /// What the field accepts, said under it after a text it refused: "Enter a whole number from 1
   /// to 60."
@@ -52,8 +56,13 @@ struct DisplaysNumberField: View {
         .multilineTextAlignment(.trailing)
         .frame(width: width)
         .focused($isFocused)
+        .modifier(OptionalAccessibilityLabel(label: fieldAccessibilityLabel))
         .onSubmit { if !finish() { isFocused = true } }
         .onChange(of: isFocused) { _, focused in if !focused { finish() } }
+        .onChange(of: resetToken) { _, _ in
+          text = nil
+          isInvalid = false
+        }
         .onExitCommand {
           text = nil
           isInvalid = false
@@ -153,6 +162,83 @@ struct DisplaysVolumeSlider: View {
   }
 }
 
+/// Unified Scale control: combines the 10–100% percentage slider (`ScaleSlider`) with the
+/// numeric scale factor field (`> 0`), strictly preserving `> 1.0` zoom-in cropping input.
+///
+/// Both controls share one `RequestedValue` draft so an arrow key or drag on the slider updates the
+/// numeric field immediately, while typing a factor above 1.0 (such as `1.5`) commits directly and
+/// keeps the slider parked at 100% without clamping it back to 1.0.
+struct DisplaysScaleControl: View {
+  let factor: Double
+  /// What VoiceOver calls the slider: "Scale percentage for Studio Display".
+  let sliderLabel: String
+  /// What VoiceOver calls the numeric field: "Scale factor for Studio Display".
+  let fieldLabel: String
+  /// Starts the save of a factor and returns its task.
+  let commit: @MainActor (Double) -> Task<Void, Never>
+
+  @State private var dragged: Double?
+  @State private var draft = RequestedValue<Double>()
+  @State private var sliderEditToken: UInt64 = 0
+
+  var body: some View {
+    let effective = draft.shown(saved: factor)
+    let percent = dragged ?? ScaleSlider.percent(for: effective)
+    let readout = "\(Int(percent.rounded()))%"
+    let fieldValue = dragged.map { $0 / 100 } ?? effective
+    HStack(spacing: 8) {
+      PanelSlider(
+        value: percent, range: ScaleSlider.range, step: 1,
+        accessibilityLabel: sliderLabel, accessibilityValue: readout,
+        events: PanelSliderEvents(
+          onDrag: { dragged = $0 },
+          onRelease: { percent in
+            dragged = nil
+            sendFromSlider(percent)
+          },
+          onStep: sendFromSlider)
+      )
+      .frame(width: 112)
+      DisplaysNumberField(
+        value: fieldValue, digits: 4, unit: "×",
+        resetToken: sliderEditToken,
+        fieldAccessibilityLabel: fieldLabel,
+        accepts: { $0 > 0 }, invalidMessage: L("Enter a number greater than 0."),
+        commit: { typed in
+          draft.ask(typed)
+          let task = commit(typed)
+          await task.value
+          draft.answered(typed)
+        })
+    }
+    .accessibilityElement(children: .contain)
+  }
+
+  private func sendFromSlider(_ percent: Double) {
+    guard let chosen = ScaleSlider.factor(for: percent, current: draft.shown(saved: factor))
+    else { return }
+    sliderEditToken &+= 1
+    draft.ask(chosen)
+    let task = commit(chosen)
+    Task { @MainActor in
+      await task.value
+      draft.answered(chosen)
+    }
+  }
+}
+
+private struct OptionalAccessibilityLabel: ViewModifier {
+  let label: String?
+
+  func body(content: Content) -> some View {
+    if let label {
+      content.accessibilityLabel(Text(verbatim: label))
+    } else {
+      content
+    }
+  }
+}
+
 /// The inline form that names something: a field, Cancel and Save. Escape cancels, Return saves.
 struct DisplaysNameFormRow: View {
   @Binding var form: DisplaysNameForm
@@ -172,6 +258,7 @@ struct DisplaysNameFormRow: View {
         .onExitCommand(perform: cancel)
         .accessibilityLabel(Text(verbatim: label))
       Button("Cancel", action: cancel)
+        .buttonStyle(.panelSecondary(size: .small))
       Button("Save", action: submit)
         .buttonStyle(.panelPrimary(size: .small))
         .disabled(!canSubmit)

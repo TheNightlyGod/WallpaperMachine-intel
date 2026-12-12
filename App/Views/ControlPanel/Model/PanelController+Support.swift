@@ -2,11 +2,13 @@ import Foundation
 
 /// What the user chooses in one of the one-time prompts.
 enum SupportPromptChoice: Sendable {
-  /// Not now: the prompt is spent and nothing opens.
+  /// Not now / Remind me later: the prompt is spent (or snoozed for the sponsor prompt) and nothing opens.
   case dismiss
+  /// Don’t ask again: dismisses the sponsor prompt for good and opens nothing.
+  case dontAskAgain
   /// Star the repository on GitHub (the support and star prompts).
   case star
-  /// **Sponsor on Open Collective**: MMFoundation's Open Collective (the support prompt).
+  /// **Sponsor on Open Collective**: MMFoundation's Open Collective (the support and sponsor prompts).
   case sponsor
   /// Turn on **Send performance data** (the performance data question).
   case enableTelemetry
@@ -58,21 +60,24 @@ struct BatteryQuestionFacts: Equatable {
   }
 }
 
-/// The one-time prompts: when one is pending, which, and what its buttons do.
+/// The panel's prompts: when one is pending, which, and what its buttons do.
 ///
 /// Whether a prompt may appear, and which, is the store's (`SupportPromptStore`: the performance
 /// data question, the battery question, the offer to import the Steam subscriptions, the support
-/// offer after a downloaded wallpaper is applied, the later star request, the still later Discord
-/// invitation, one a day).
+/// offer a day after a downloaded wallpaper is applied, the later star request, the still later
+/// Discord invitation, and the sponsor prompt after a month of use, one a day).
 /// Whether it is on screen is the panel's: a hidden or minimised panel must not report
-/// one, because showing it spends it.
+/// one, because showing it spends or snoozes it.
 extension PanelController {
   /// The prompt the store names now, whether or not anyone can see the panel. Without a telemetry
-  /// service there is nothing to offer, so the performance data question never comes up.
+  /// service there is nothing to offer, so the performance data question never comes up. The
+  /// support offer reads when the window was shown, so it waits for the window to be opened or
+  /// shown again rather than coming up in the middle of something.
   var duePrompt: SupportPromptStore.Prompt? {
     store.supportPrompt?.pendingPrompt(
       welcomeSeen: welcomeSeen, telemetryOn: store.telemetry?.isEnabled ?? true,
-      steamSignedIn: workshop.downloader.savedAccount != nil, battery: batteryPromptFacts)
+      steamSignedIn: workshop.downloader.savedAccount != nil, battery: batteryPromptFacts,
+      shownSince: presentation.shownSince)
   }
 
   /// What the battery question depends on: the battery the panel last read, the engine's power
@@ -118,24 +123,25 @@ extension PanelController {
     isStoreBusy || !store.waitingActivationIDs.isEmpty
   }
 
-  /// `supportPromptShown`: `prompt` is now on screen, so it is spent and never returns, even after a
-  /// restart. Does nothing while the panel is not visible, which keeps a hidden panel from consuming it.
+  /// `supportPromptShown`: `prompt` is now on screen, so one-time prompts are spent and never
+  /// return, even after a restart, while the sponsor prompt is snoozed until its next reminder.
+  /// Does nothing while the panel is not visible, which keeps a hidden panel from consuming it.
   func supportPromptShown(_ prompt: SupportPromptStore.Prompt = .support) {
     guard presentation.isVisible else { return }
     store.supportPrompt?.markPresented(prompt)
   }
 
-  /// `supportPromptChoice`. Star opens the repository and **Sponsor on Open Collective**
-  /// MMFoundation's Collective, in every language, through the `openSupportURL` seam and not the
-  /// external-link allowlist; a link counts as having chosen the star only when it is the
-  /// repository. **Join Discord** opens MMFoundation's invite through the same seam, after the
-  /// external-link allowlist.
+  /// `supportPromptChoice`. Star opens the repository through the `openSupportURL` seam and not
+  /// the external-link allowlist; a link counts as having chosen the star only when it is the
+  /// repository. **Sponsor on Open Collective** and **Join Discord** open MMFoundation's pages
+  /// through the same seam, after the external-link allowlist, in every language.
   /// **Send performance data** turns sending on and opens nothing. **Import my subscriptions** spends
   /// the prompt at once and goes on without it: Steam's sign-in window, then the downloads, whose
   /// failure (or finding nothing to download) reaches the banner. The battery question's three
   /// choices each make one setting through its Settings setter and open nothing; a setting the engine
-  /// refuses throws and keeps the sheet up. Not now (and the battery question's Keep running) spends
-  /// the prompt and opens nothing.
+  /// refuses throws and keeps the sheet up. **Don’t ask again** ends the sponsor prompt for good and
+  /// opens nothing. Not now / Remind me later (and the battery question's Keep running) spends or
+  /// snoozes the prompt and opens nothing.
   ///
   /// A link that cannot be opened throws and leaves the prompt available for another try or Escape, so
   /// call this directly from the prompt (not through `launch`) to keep the error in the dialog.
@@ -183,8 +189,14 @@ extension PanelController {
       return
     case (.support, .star), (.star, .star):
       url = AppUpdateConfiguration.repositoryURL
-    case (.support, .sponsor):
-      url = ExternalLink.openCollective
+    case (.support, .sponsor), (.sponsor, .sponsor):
+      try await sponsorOnOpenCollective()
+      store.supportPrompt?.markPresented(prompt)
+      return
+    case (.sponsor, .dontAskAgain):
+      store.supportPrompt?.recordSponsorDismissed()
+      store.supportPrompt?.markPresented(.sponsor)
+      return
     default:
       throw InvalidControlValue()
     }

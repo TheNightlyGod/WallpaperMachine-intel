@@ -10,7 +10,9 @@ extension PanelController {
   // MARK: State
 
   /// The page's list-level state: query, works, paging and the last load's outcome.
-  var pixivBrowse: PixivBrowseState { PixivBrowseState(pixiv) }
+  var pixivBrowse: PixivBrowseState {
+    PixivBrowseState(pixiv, isTranslatingSearch: pixivBrowser.searchTranslator.isTranslating)
+  }
 
   /// Who is signed in, and what that unlocks.
   var pixivAccount: PixivAccountState { PixivAccountState(pixiv) }
@@ -40,25 +42,38 @@ extension PanelController {
       ring: ring.map { PixivTile.Ring(state: $0.state, jobID: $0.jobID) })
   }
 
+  /// Queueing more missing pages than this asks the user for confirmation first so a large
+  /// multi-page manga/series cannot flood the download queue by accident.
+  static let pixivBatchDownloadConfirmationThreshold = 10
+
   /// The selected work as the inspector shows it, or nil when nothing is selected.
   var pixivSelection: PixivSelection? {
     guard let work = pixiv.selectedWork else { return nil }
     let index = pixiv.selectedPage
-    let page = pixiv.selectedPageList?.first { $0.index == index }
+    let pageList = pixiv.selectedPageList
+    let page = pageList?.first { $0.index == index }
     let pages: PixivSelection.Pages
     switch pixiv.selectedPages {
     case nil: pages = .loading
     case .success: pages = .loaded
     case .failure(let failure): pages = .failed(failure.localizedDescription)
     }
+    let count = pixiv.pageCount(of: work)
+    let previewsByIndex = Dictionary(
+      (pageList ?? []).map { ($0.index, $0.previewURL.map { PanelImageSource.pixivThumbnail($0) }) },
+      uniquingKeysWith: { first, _ in first })
+    let pagePreviews = (0..<max(0, count)).map { previewsByIndex[$0] ?? nil }
+    let pendingPages = Set(
+      pixiv.downloads.downloads.lazy.filter { $0.work.id == work.id && $0.isPending }.map(\.pageIndex))
     let libraryID = work.libraryID(page: index)
     let job = pixiv.downloads.download(for: libraryID).map(PixivDownloadRow.init)
     return PixivSelection(
-      work: work, pageIndex: index, pageCount: pixiv.pageCount(of: work), pages: pages,
+      work: work, pageIndex: index, pageCount: count, pages: pages,
       preview: page?.previewURL.map { .pixivThumbnail($0) }, thumbnail: work.thumbnail,
       pageWidth: page?.width ?? (index == 0 ? work.width : 0),
       pageHeight: page?.height ?? (index == 0 ? work.height : 0), libraryID: libraryID,
-      savedPages: pixivInstalledPages[work.id] ?? [], job: job)
+      savedPages: pixivInstalledPages[work.id] ?? [], job: job,
+      pagePreviews: pagePreviews, pendingPages: pendingPages)
   }
 
   /// What double-clicking a pixiv tile does.
@@ -79,12 +94,131 @@ extension PanelController {
   /// sanitizes it for the account: signed out, nothing R-18 is asked for. A repeat while one is
   /// pending should use `.latestWins`, so the newest query is the one on show.
   ///
-  /// Refused: a text of more than 256 characters, and a rating no box offers (R-18G).
-  func pixivSearch(_ query: PixivQuery, refresh: Bool = false) async throws {
+  /// Refused: a text of more than 256 characters, and a rating no box offers (R-18G). A search
+  /// whose typing pause ends after the window closed is dropped, so nothing reads a listing again
+  /// for a closed panel.
+  func pixivSearch(_ query: PixivQuery, refresh: Bool = false, generation: UInt64? = nil) async throws {
     guard query.text.count <= 256, query.ratings.isSubset(of: PixivQuery.offeredRatings) else {
       throw InvalidControlValue()
     }
-    try await run(.immediate) { pixiv.apply(query, refresh: refresh) }
+    if case .author(let id, let name) = query.scope {
+      guard PixivWork.isValidID(id), name.count <= 256 else { throw InvalidControlValue() }
+    }
+    let actionGeneration = generation ?? pixivBrowser.beginBrowseAction()
+    guard !isStopped, !Task.isCancelled, actionGeneration == pixivBrowser.browseGeneration else { return }
+    var effectiveQuery = query
+    let trimmed = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if query.scope == .explore, !trimmed.isEmpty, PixivLink.illustID(in: trimmed) == nil {
+      if trimmed == pixiv.declinedTranslationText {
+        effectiveQuery.translation = nil
+      } else if effectiveQuery.translation == nil {
+        effectiveQuery.translation = await pixivBrowser.translateSearch(
+          query.text, generation: actionGeneration)
+      }
+    } else {
+      effectiveQuery.translation = nil
+    }
+    guard !isStopped, !Task.isCancelled, actionGeneration == pixivBrowser.browseGeneration else { return }
+    try await run(.immediate) {
+      guard actionGeneration == pixivBrowser.browseGeneration else { return }
+      if pixiv.declinedTranslationText != trimmed { pixiv.declinedTranslationText = nil }
+      pixiv.apply(effectiveQuery, refresh: refresh)
+    }
+  }
+
+  /// **Search as typed**: searches `original` without Japanese translation and remembers the
+  /// choice while the search text stays unchanged.
+  func pixivSearchAsTyped(_ original: String, generation: UInt64? = nil) async throws {
+    let actionGeneration = generation ?? pixivBrowser.beginBrowseAction()
+    guard !isStopped, !Task.isCancelled, actionGeneration == pixivBrowser.browseGeneration else { return }
+    let trimmed = original.trimmingCharacters(in: .whitespacesAndNewlines)
+    let activeTranslations = [pixiv.committedQuery?.translation, pixiv.query.translation]
+    guard pixiv.query.text.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+      activeTranslations.contains(where: { $0?.original == trimmed })
+    else { return }
+    try await run(.immediate) {
+      guard actionGeneration == pixivBrowser.browseGeneration else { return }
+      pixiv.declinedTranslationText = trimmed
+      var next = pixiv.query
+      next.translation = nil
+      pixiv.apply(next, refresh: true)
+    }
+  }
+
+  /// Persists whether non-Japanese pixiv tag searches are translated into Japanese, and refreshes
+  /// the current tag search immediately when applicable.
+  func pixivSetTranslatesSearches(_ on: Bool, generation: UInt64? = nil) async throws {
+    let actionGeneration = generation ?? pixivBrowser.beginBrowseAction()
+    guard !isStopped, !Task.isCancelled, actionGeneration == pixivBrowser.browseGeneration else { return }
+    try await run(.immediate) {
+      guard actionGeneration == pixivBrowser.browseGeneration else { return }
+      pixivBrowser.searchTranslator.setEnabled(on)
+    }
+    guard !isStopped, !Task.isCancelled, actionGeneration == pixivBrowser.browseGeneration else { return }
+    let current = pixiv.query
+    let trimmed = current.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard current.scope == .explore, !trimmed.isEmpty, PixivLink.illustID(in: trimmed) == nil else {
+      return
+    }
+    if on {
+      try await run(.immediate) {
+        guard actionGeneration == pixivBrowser.browseGeneration else { return }
+        pixiv.declinedTranslationText = nil
+      }
+      guard !isStopped, !Task.isCancelled, actionGeneration == pixivBrowser.browseGeneration else { return }
+      var next = current
+      next.translation = nil
+      try await pixivSearch(next, refresh: true, generation: actionGeneration)
+    } else if current.translation != nil {
+      try await run(.immediate) {
+        guard actionGeneration == pixivBrowser.browseGeneration else { return }
+        var next = current
+        next.translation = nil
+        pixiv.apply(next, refresh: true)
+      }
+    }
+  }
+
+  /// Opens an artist's works page in-app, pushing the current browse snapshot onto the Back stack.
+  func pixivOpenAuthor(
+    id: String, name: String, leavingAt scrollOffset: Double = 0, generation: UInt64? = nil
+  ) async throws {
+    guard PixivWork.isValidID(id), name.count <= 256, scrollOffset.isFinite, scrollOffset >= 0 else {
+      throw InvalidControlValue()
+    }
+    let actionGeneration = generation ?? pixivBrowser.beginBrowseAction()
+    guard !isStopped, !Task.isCancelled, actionGeneration == pixivBrowser.browseGeneration else { return }
+    try await run(.immediate) {
+      guard actionGeneration == pixivBrowser.browseGeneration else { return }
+      pixiv.openAuthor(id: id, name: name, leavingAt: scrollOffset)
+    }
+  }
+
+  /// Pops the previous browse snapshot from the Back navigation stack and returns the scroll offset
+  /// captured when leaving (or nil if the previous listing had to be re-fetched).
+  @discardableResult
+  func pixivGoBack(generation: UInt64? = nil) async throws -> Double? {
+    let actionGeneration = generation ?? pixivBrowser.beginBrowseAction()
+    guard !isStopped, !Task.isCancelled, actionGeneration == pixivBrowser.browseGeneration else { return nil }
+    var offset: Double?
+    try await run(.immediate) {
+      guard actionGeneration == pixivBrowser.browseGeneration else { return }
+      offset = pixiv.goBack()
+    }
+    return offset
+  }
+
+  /// Switches to a top-level pixiv scope (Explore, Bookmarks, Following), clearing the Back stack.
+  func pixivOpenScope(_ scope: PixivBrowseScope, generation: UInt64? = nil) async throws {
+    if case .author(let id, let name) = scope {
+      guard PixivWork.isValidID(id), name.count <= 256 else { throw InvalidControlValue() }
+    }
+    let actionGeneration = generation ?? pixivBrowser.beginBrowseAction()
+    guard !isStopped, !Task.isCancelled, actionGeneration == pixivBrowser.browseGeneration else { return }
+    try await run(.immediate) {
+      guard actionGeneration == pixivBrowser.browseGeneration else { return }
+      pixiv.openScope(scope)
+    }
   }
 
   /// Loads a page of the listing on show. pixiv serves at most 1,000; a number outside them is
@@ -134,6 +268,51 @@ extension PanelController {
         (0...max(0, pixiv.pageCount(of: work) - 1)).contains(page)
       else { throw InvalidControlValue() }
       pixiv.requestDownload(work, page: page)
+    }
+  }
+
+  /// Saves every page of `workID` not already in the library or pending in the queue.
+  /// Asks for confirmation when queueing more than `pixivBatchDownloadConfirmationThreshold`
+  /// pages so a large multi-page series cannot flood the queue by accident. Answers how many
+  /// pages were queued.
+  @discardableResult
+  func pixivDownloadMissingPages(workID: String) async throws -> Int {
+    guard let work = pixiv.work(id: workID) else { throw InvalidControlValue() }
+    let missing = missingPixivPages(of: work)
+    guard !missing.isEmpty else { return 0 }
+    if missing.count > Self.pixivBatchDownloadConfirmationThreshold {
+      let confirmed = await dialogs.confirm(
+        L("Download \(missing.count) pages?"),
+        detail: L(
+          "This illustration has \(missing.count) pages not in your library yet. Queueing all of them adds \(missing.count) downloads to your queue."
+        ),
+        button: L("Download \(missing.count) Pages"))
+      guard confirmed else { return 0 }
+    }
+    var queued = 0
+    try await run(.immediate) {
+      guard let current = pixiv.work(id: workID) else { return }
+      for page in missingPixivPages(of: current) {
+        pixiv.requestDownload(current, page: page)
+        queued += 1
+      }
+    }
+    return queued
+  }
+
+  private func missingPixivPages(of work: PixivWork) -> [Int] {
+    let count = pixiv.pageCount(of: work)
+    guard count > 0 else { return [] }
+    let saved = Set(pixivInstalledPages[work.id] ?? [])
+    let pending = Set(
+      pixiv.downloads.downloads.lazy.filter { $0.work.id == work.id && $0.isPending }.map(\.pageIndex))
+    return (0..<count).filter { !saved.contains($0) && !pending.contains($0) }
+  }
+
+  /// **Download next**: moves a waiting pixiv save to the front of the line.
+  func pixivPrioritizeDownload(id: String) async throws {
+    try await run(.immediate) {
+      guard pixiv.downloads.prioritize(id) else { throw InvalidControlValue() }
     }
   }
 
@@ -187,6 +366,13 @@ extension PanelController {
   /// Forgets the session, here and in the keychain, and locks R-18 works again: an R-18 work that
   /// was selected is deselected, and the listing reloads as an anonymous visitor sees it.
   func pixivSignOut() async throws {
-    try await run(.immediate) { pixiv.signOut() }
+    try await run(.immediate) {
+      do {
+        try pixiv.signOut()
+      } catch {
+        // Still signed in, as the page keeps showing: the keychain kept the session.
+        throw WallpaperActionError(message: L("Could not log out of pixiv: \(error.localizedDescription)"))
+      }
+    }
   }
 }

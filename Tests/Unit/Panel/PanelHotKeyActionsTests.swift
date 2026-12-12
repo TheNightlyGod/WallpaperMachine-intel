@@ -44,6 +44,8 @@ final class PanelHotKeyActionsTests: PanelTestCase {
       [
         L("Play or pause wallpapers"), L("Mute or unmute wallpapers"), L("Previous wallpaper"), L("Next wallpaper"),
         L("Random wallpaper"), L("Open the control panel"),
+        L("Toggle desktop widgets"), L("Toggle desktop icons"), L("Presentation mode"),
+        L("Wallpaper carousel"),
       ])
     XCTAssertEqual(Set(titles).count, HotKeyAction.allCases.count)
   }
@@ -55,7 +57,9 @@ final class PanelHotKeyActionsTests: PanelTestCase {
     let unusable = String(localized: "This key can’t be used for a shortcut. Try a letter, a number or a function key.")
     let needsModifier = String(localized: "Hold ⌘, ⌥ or ⌃ with the key, so the shortcut doesn’t take it away from typing.")
     let attempts: [(UInt16, NSEvent.ModifierFlags, String)] = [
-      (UInt16(kVK_Escape), [.command], unusable), (UInt16(kVK_Tab), allThree, unusable),
+      (UInt16(kVK_Escape), [.command], unusable),
+      (UInt16(kVK_Tab), allThree, String(localized: "macOS keeps ⌘Tab for switching apps. Hold ⌥ or ⌃ with Tab instead.")),
+      (UInt16(kVK_Tab), [.shift], needsModifier),
       (UInt16(kVK_Delete), [.command], unusable), (UInt16(kVK_ANSI_Keypad5), [.command], unusable),
       (UInt16(kVK_ANSI_P), [], needsModifier), (UInt16(kVK_ANSI_P), [.shift], needsModifier),
       (UInt16(kVK_F5), [.shift], needsModifier),
@@ -160,5 +164,30 @@ final class PanelHotKeyActionsTests: PanelTestCase {
     }
     XCTAssertEqual(HotKeyRecording.press(keyCode: UInt16(kVK_ANSI_A), modifierFlags: []), .recorded)
     XCTAssertEqual(HotKeyRecording.press(keyCode: UInt16(kVK_Space), modifierFlags: [.command]), .recorded)
+  }
+
+  func testPresentationHideIconsPreferenceDefaultsOffAndLayoutHotKeysRecordClearAndPrune() async throws {
+    try await withTwoDisplayPanel { panel, _ in
+      let controller = panel.controller
+      XCTAssertFalse(controller.presentationHidesDesktopIcons, "hiding desktop icons in Presentation Mode is off by default")
+      try await controller.setPresentationHidesDesktopIcons(true)
+      XCTAssertTrue(controller.presentationHidesDesktopIcons)
+      try await controller.setPresentationHidesDesktopIcons(false)
+      XCTAssertFalse(controller.presentationHidesDesktopIcons)
+
+      let layout = try await controller.saveDisplayLayout(name: "Desk")
+      XCTAssertEqual(controller.displayLayoutHotKeyRows.map(\.layoutID), [layout.id])
+      try await controller.setLayoutHotKey(layout.id, keyCode: UInt16(kVK_ANSI_L), modifierFlags: allThree)
+      XCTAssertEqual(controller.displayLayoutHotKeyRows.first?.shortcut, "⌃⌥⌘L")
+
+      // Action shortcut cannot collide with a display layout shortcut.
+      do {
+        try await controller.setHotKey(.togglePresentationMode, keyCode: UInt16(kVK_ANSI_L), modifierFlags: allThree)
+        XCTFail("layout shortcut collision must be refused")
+      } catch {}
+
+      try await controller.deleteDisplayLayout(layout.id)
+      XCTAssertNil(controller.hotKeys.layoutBindings[layout.id], "deleting a layout removes its hotkey")
+    }
   }
 }

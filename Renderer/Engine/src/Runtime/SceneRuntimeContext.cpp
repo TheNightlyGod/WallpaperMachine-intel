@@ -34,7 +34,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <functional>
 #include <type_traits>
 #include <iterator>
@@ -48,60 +47,6 @@ namespace wallpaper
 
 namespace
 {
-// A script spells a path with either kind of separator; the registry keeps one spelling.
-std::string NormalizeTemplatePath(std::string_view value) {
-    if (value.empty()) return {};
-    std::string text(value);
-    std::replace(text.begin(), text.end(), '\\', '/');
-    std::string normal = std::filesystem::path(text).lexically_normal().generic_string();
-    // "." is what an empty-looking path normalises to.
-    return normal == "." ? std::string {} : normal;
-}
-
-// `<folder>/workshop/<id>/<rest>` split into its parts, when it is that.
-struct WorkshopPath {
-    std::string folder;
-    std::string id;
-    std::string rest;
-};
-std::optional<WorkshopPath> SplitWorkshopPath(std::string_view path) {
-    const auto first = path.find('/');
-    if (first == std::string_view::npos || first == 0) return std::nullopt;
-    constexpr std::string_view kMarker = "workshop/";
-    if (path.substr(first + 1, kMarker.size()) != kMarker) return std::nullopt;
-    const auto id_begin = first + 1 + kMarker.size();
-    const auto id_end   = path.find('/', id_begin);
-    if (id_end == std::string_view::npos || id_end == id_begin || id_end + 1 >= path.size()) {
-        return std::nullopt;
-    }
-    const auto id = path.substr(id_begin, id_end - id_begin);
-    if (! std::all_of(id.begin(), id.end(), [](char c) { return c >= '0' && c <= '9'; })) {
-        return std::nullopt;
-    }
-    return WorkshopPath { std::string(path.substr(0, first)), std::string(id),
-                          std::string(path.substr(id_end + 1)) };
-}
-
-// Where the editor puts an asset imported from the Workshop: `models/bar.json`
-// of item 123 lands at `models/workshop/123/bar.json`. Empty for anything that
-// is not a numeric item id or already names a workshop folder.
-std::string MakeWorkshopAssetPath(std::string_view asset_path, std::string_view workshop_id) {
-    if (workshop_id.empty() ||
-        ! std::all_of(workshop_id.begin(), workshop_id.end(), [](char c) {
-            return c >= '0' && c <= '9';
-        }))
-        return {};
-
-    const std::string normalized = NormalizeTemplatePath(asset_path);
-    const std::size_t slash      = normalized.find('/');
-    if (slash == std::string::npos || slash == 0 || slash + 1 >= normalized.size()) return {};
-
-    const std::string folder = normalized.substr(0, slash + 1);
-    const std::string rest   = normalized.substr(slash + 1);
-    if (rest.starts_with("workshop/")) return {};
-    return folder + "workshop/" + std::string(workshop_id) + "/" + rest;
-}
-
 bool SizeNearlyEqual(linalg::Vector2f lhs, linalg::Vector2f rhs, float tolerance) {
     return std::abs(lhs.x() - rhs.x()) <= tolerance && std::abs(lhs.y() - rhs.y()) <= tolerance;
 }
@@ -220,18 +165,6 @@ void SyncFinalCard(SceneNode& card, const SceneNode& source, const linalg::Matri
     card.SetTranslate(source.Translate());
     card.SetScale(source.Scale());
     card.SetRotation(source.Rotation());
-}
-
-// A value of another kind is a change even when both print alike.
-bool ProjectPropertyValueChanged(const RuntimeScalarValue& previous,
-                                 const RuntimeScalarValue& next) {
-    if (previous.kind != next.kind) return true;
-    switch (next.kind) {
-    case RuntimeScalarValue::Kind::Bool: return previous.bool_value != next.bool_value;
-    case RuntimeScalarValue::Kind::Float: return previous.float_value != next.float_value;
-    case RuntimeScalarValue::Kind::String: return previous.string_value != next.string_value;
-    }
-    return false;
 }
 
 // The layer's alpha in a material that takes it: the `g_Color4` and `g_Alpha` every
@@ -730,7 +663,7 @@ ProjectPropertyPreview SceneRuntimeContext::PreviewProjectPropertyOverride(
         const auto asked = next.find(name);
         const bool differs =
             read_with.has_value() != (asked != next.end()) ||
-            (read_with.has_value() && ProjectPropertyValueChanged(*read_with, asked->second));
+            (read_with.has_value() && !read_with->sameValueAs(asked->second));
         if (differs) preview.deferred.push_back(name);
         if (read_with.has_value()) {
             next.insert_or_assign(name, *read_with);
@@ -748,8 +681,7 @@ std::vector<std::string> SceneRuntimeContext::ApplyProjectProperties(
     std::vector<std::string> changed;
     for (const auto& [name, value] : next_properties) {
         const auto previous = m_project_properties.find(name);
-        if (previous == m_project_properties.end() ||
-            ProjectPropertyValueChanged(previous->second, value)) {
+        if (previous == m_project_properties.end() || !previous->second.sameValueAs(value)) {
             changed.push_back(name);
         }
     }
@@ -1059,7 +991,9 @@ void SceneRuntimeContext::FitTextLayerComposite(SceneNode& node,
     const auto found = m_scene->renderTargets.find(LayerCompositeTargetKey(node.ID()));
     if (found == m_scene->renderTargets.end()) return;
     auto&      target = found->second;
-    const auto [width, height] = TextCardTexelExtent(card.size);
+    const auto extent = TextCardTexelExtent(card.size);
+    const int32_t width  = std::min(extent[0], kTextEffectExtentLimit);
+    const int32_t height = std::min(extent[1], kTextEffectExtentLimit);
     const auto current_width  = target.authored_width > 0 ? target.authored_width : target.width;
     const auto current_height = target.authored_height > 0 ? target.authored_height : target.height;
     if (current_width == width && current_height == height) return;
@@ -1071,6 +1005,17 @@ void SceneRuntimeContext::FitTextLayerComposite(SceneNode& node,
 DynamicValue* SceneRuntimeContext::FindPropertyValue(std::string_view name) const {
     const auto found = m_property_values.find(name);
     return found == m_property_values.end() ? nullptr : found->second;
+}
+
+bool SceneRuntimeContext::IsUserShortcutProperty(std::string_view name) const {
+    const std::string key(name);
+    if (const auto authored = m_default_properties.find(key); authored != m_default_properties.end()) {
+        return authored->second.is_user_shortcut;
+    }
+    if (const auto live = m_project_properties.find(key); live != m_project_properties.end()) {
+        return live->second.is_user_shortcut;
+    }
+    return false;
 }
 
 DynamicValue* SceneRuntimeContext::FollowProperty(std::string_view name, const DynamicValue& authored) {
@@ -1172,11 +1117,34 @@ void SceneRuntimeContext::ForgetLayerScripts(const std::string& name) {
     }
 }
 
+void SceneRuntimeContext::ForgetModelFlags(const std::string& name) {
+    if (!m_model_flags.erase(name)) return;
+    if (!m_scene || !m_scene->shadows.enabled) return;
+    std::erase_if(m_scene->shadows.casters, [&](const ShadowCasterPreparation& caster) {
+        const auto node = caster.node.lock();
+        return !node || node->Name() == name;
+    });
+    m_scene->shadows.dirty = true;
+}
+
+SceneRuntimeContext::RetiredLayers& SceneRuntimeContext::PendingRetirements() {
+    m_retired_layers.pending = true;
+    return m_retired_layers;
+}
+
+void SceneRuntimeContext::RemoveLayerParticles(std::string_view name) {
+    if (!m_scene || !m_scene->paritileSys) return;
+    auto& unwinding = m_retired_layers.unwinding_inputs;
+    m_scene->paritileSys->RemoveLayer(name, m_script_engine->IsCalling(*this) ? &unwinding : nullptr);
+    if (!unwinding.empty()) m_retired_layers.pending = true;
+}
+
 void SceneRuntimeContext::UnregisterNode(std::string_view view) {
     const std::string name(view);
 
-    if (m_scene != nullptr && m_scene->paritileSys != nullptr) m_scene->paritileSys->RemoveLayer(name);
+    RemoveLayerParticles(name);
     ForgetModelDataLayer(name);
+    ForgetModelFlags(name);
     m_nodes.erase(name);
     std::erase(m_node_order, name);
     m_node_rank_valid           = false;
@@ -1851,33 +1819,6 @@ bool SceneRuntimeContext::ResetPuppetBoneSimulation(std::string_view layer, int3
     return puppet->resetBoneSimulation(static_cast<usize>(bone));
 }
 
-void SceneRuntimeContext::RegisterLayerTemplate(std::string                template_path,
-                                                std::shared_ptr<SceneNode> node,
-                                                linalg::Vector2f            size) {
-    if (node == nullptr) return;
-    const std::string path = NormalizeTemplatePath(template_path);
-    if (path.empty()) return;
-    // The layer that goes by this node's name came from this path, which is how a script in a
-    // layer of a workshop item finds the rest of the item.
-    if (! node->Name().empty()) m_node_template_paths[node->Name()] = path;
-    // `<folder>/workshop/<id>/<rest>` is also reachable as `<folder>/<rest>`.
-    if (const auto workshop = SplitWorkshopPath(path); workshop.has_value()) {
-        m_layer_templates.try_emplace(workshop->folder + "/" + workshop->rest,
-                                      LayerTemplate { node, size });
-    }
-    m_layer_templates.insert_or_assign(path, LayerTemplate { std::move(node), size });
-}
-
-void SceneRuntimeContext::SetLayerTemplateLoader(std::function<bool(std::string_view)> loader) {
-    m_layer_template_loader = std::move(loader);
-    m_failed_layer_templates.clear();
-    m_unsupported_layer_templates.clear();
-}
-
-void SceneRuntimeContext::ReportUnsupportedLayerTemplate(std::string_view template_path) {
-    m_unsupported_layer_templates.emplace(template_path);
-}
-
 // A layer the render graph left out may be effectively visible now; one new graph shows it.
 void SceneRuntimeContext::RequestShownLayerGraph() {
     if (m_scene == nullptr) return;
@@ -1920,6 +1861,20 @@ std::string SceneRuntimeContext::RegisterEffectObject(std::string_view layer_key
     if (listed_on_layer && ! resolved.empty()) {
         m_layer_effects[resolved].push_back(reference);
     }
+    return reference;
+}
+
+std::string SceneRuntimeContext::RegisterMaterialObject(std::string_view layer_key,
+                                                        EffectMaterialPass pass) {
+    if (pass.material == nullptr) return {};
+    std::string reference = "material:" + std::to_string(m_next_object_reference++);
+    m_effect_objects.emplace(
+        reference,
+        EffectObject {
+            .layer  = ResolveLayerName(layer_key),
+            .effect = nullptr,
+            .passes = { std::move(pass) },
+        });
     return reference;
 }
 
@@ -1999,6 +1954,24 @@ int32_t SceneRuntimeContext::EffectMaterialIndexByName(std::string_view referenc
     return -1;
 }
 
+std::vector<float> SceneRuntimeContext::EffectMaterialProperty(std::string_view reference,
+                                                               std::string_view name) const {
+    if (name.empty()) return {};
+    const auto found = m_effect_objects.find(std::string(reference));
+    if (found == m_effect_objects.end()) return {};
+    for (std::size_t i = 0; i < found->second.passes.size(); ++i) {
+        const auto& pass = found->second.passes[i];
+        if (! pass.aliases.contains(std::string(name))) continue;
+        auto values = EffectMaterialConstant(reference, i, name);
+        if (values.empty()) continue;
+        if (values.size() == 1 && pass.rad2deg.contains(std::string(name))) {
+            values[0] /= 0.017453292f;
+        }
+        return values;
+    }
+    return {};
+}
+
 bool SceneRuntimeContext::SetEffectMaterialProperty(std::string_view reference, std::string_view name,
                                                      std::span<const float> values, bool scalar) {
     if (name.empty() || values.empty() || values.size() > 4) return false;
@@ -2039,15 +2012,66 @@ bool SceneRuntimeContext::RunEffectFunction(std::string_view effect_reference, s
 namespace
 {
 // The uniform an effect pass's constant `name` stands for: a material name through the shader's
-// annotations, or a uniform the material holds a value for. Empty when it is neither.
+// annotations, a uniform the material holds a value for, or a shader-declared default uniform.
+// Empty when it is none of those.
 std::string EffectPassUniform(const SceneRuntimeContext::EffectMaterialPass& pass, std::string_view name) {
-    if (const auto alias = pass.aliases.find(std::string(name)); alias != pass.aliases.end()) {
-        return alias->second;
+    const std::string key(name);
+    if (const auto alias = pass.aliases.find(key); alias != pass.aliases.end()) return alias->second;
+    if (pass.material->customShader.constValues.contains(key)) return key;
+    const auto* shader = pass.material->customShader.shader.get();
+    if (shader != nullptr && shader->default_uniforms.contains(key)) return key;
+    for (const auto& [_, target] : pass.aliases) {
+        if (target == key) return key;
     }
-    if (pass.material->customShader.constValues.contains(std::string(name))) return std::string(name);
     return {};
 }
+
+std::string FormatWideShaderValue(const ShaderValue& value) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out.precision(std::numeric_limits<float>::max_digits10);
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        if (i > 0) out << ' ';
+        out << value[i];
+    }
+    return out.str();
+}
+
+void WriteShaderValueToDynamicValue(DynamicValue& target, const ShaderValue& value) {
+    const std::size_t n = value.size();
+    if (n == 1) {
+        if (target.getType() == DynamicValue::Boolean) target.update(value[0] != 0.0f);
+        else if (target.getType() == DynamicValue::Int) target.update(static_cast<int>(value[0]));
+        else target.update(value[0]);
+    } else if (n == 2) {
+        target.update(linalg::Vector2f(value[0], value[1]));
+    } else if (n == 3) {
+        target.update(linalg::Vector3f(value[0], value[1], value[2]));
+    } else if (n == 4) {
+        target.update(linalg::Vector4f(value[0], value[1], value[2], value[3]));
+    } else if (n > 4) {
+        target.update(FormatWideShaderValue(value));
+    }
+}
 } // namespace
+
+std::vector<std::string> SceneRuntimeContext::EffectMaterialConstantNames(
+    std::string_view reference, std::size_t pass_index) const {
+    const auto found = m_effect_objects.find(std::string(reference));
+    if (found == m_effect_objects.end() || pass_index >= found->second.passes.size()) return {};
+    const auto& pass = found->second.passes[pass_index];
+    if (pass.material == nullptr) return {};
+    std::unordered_set<std::string> names;
+    for (const auto& [alias, uniform] : pass.aliases) {
+        names.insert(alias);
+        names.insert(uniform);
+    }
+    for (const auto& [uniform, _] : pass.material->customShader.constValues) names.insert(uniform);
+    if (const auto* shader = pass.material->customShader.shader.get(); shader != nullptr) {
+        for (const auto& [uniform, _] : shader->default_uniforms) names.insert(uniform);
+    }
+    return { names.begin(), names.end() };
+}
 
 std::vector<float> SceneRuntimeContext::EffectMaterialConstant(std::string_view reference,
                                                                std::size_t pass_index,
@@ -2110,7 +2134,9 @@ bool SceneRuntimeContext::SetEffectMaterialConstant(std::string_view reference,
     for (auto& binding : m_material_constants) {
         if (binding.material.lock() == pass.material && binding.name == uniform &&
             binding.value != nullptr) {
-            binding.cached_value        = pass.material->customShader.constValues[uniform];
+            const auto& written = pass.material->customShader.constValues[uniform];
+            if (binding.animation == nullptr) WriteShaderValueToDynamicValue(*binding.value, written);
+            binding.cached_value        = written;
             binding.cached_value_valid  = true;
             binding.observed_generation = binding.value->Generation();
         }
@@ -2275,6 +2301,7 @@ void SceneRuntimeContext::ApplyAnchoredTransform(const std::string& name) {
 
     const linalg::Vector3f direction = AnchorDirection(alignment.alignment);
     if (direction.x() == 0.0f && direction.y() == 0.0f) {
+        if (!node->IgnoresParentTransform()) node->ClearChildFrame();
         alignment.transform_dirty    = false;
         alignment.cached_translate   = alignment.origin;
         alignment.rotation           = node->Rotation();
@@ -2294,6 +2321,11 @@ void SceneRuntimeContext::ApplyAnchoredTransform(const std::string& name) {
                                       direction.y() * size.y() * extent.y() * 0.5f, 0.0f);
         alignment.rotation         = node->Rotation();
         alignment.cached_translate = alignment.origin + NodeRotationMatrix(alignment.rotation) * offset;
+        // Children use the authored origin, not the aligned picture's centre.
+        // Rebuild this existing frame only when its inputs change; idle ticks
+        // neither recalculate matrices nor invalidate the child subtree.
+        if (!node->IgnoresParentTransform())
+            node->SetChildFrame(alignment.origin, node->Scale(), alignment.rotation);
         alignment.transform_dirty  = false;
     }
     node->SetTranslate(alignment.cached_translate);
@@ -2890,11 +2922,17 @@ void SceneRuntimeContext::RegisterSceneScript(std::string script_source, std::st
     m_scene_scripts.push_back(SceneScriptBinding { .script = std::move(program) });
 }
 
-void SceneRuntimeContext::RegisterNodeVideoTexture(std::string name, std::string texture_key) {
+void SceneRuntimeContext::RegisterNodeVideoTexture(std::string name, std::string texture_key,
+                                                  double duration_seconds) {
     if (name.empty() || texture_key.empty()) return;
     auto& keys = m_node_video_textures[name];
     if (std::find(keys.begin(), keys.end(), texture_key) == keys.end()) keys.push_back(texture_key);
-    m_video_texture_playback.try_emplace(std::move(texture_key));
+    auto& clock = m_video_texture_playback.try_emplace(std::move(texture_key)).first->second;
+    // Scripts may cache duration during init. Seed it from the header before they start,
+    // without resetting a clock already shared by another layer or a runtime-created copy.
+    if (clock.duration_seconds <= 0.0 && std::isfinite(duration_seconds) && duration_seconds > 0.0) {
+        clock.duration_seconds = duration_seconds;
+    }
 }
 
 void SceneRuntimeContext::RegisterSoundLayer(std::string                    name,
@@ -3085,7 +3123,7 @@ bool SceneRuntimeContext::SoundLayerPlaying(std::string_view name) const {
 bool SceneRuntimeContext::SetSoundLayerVolume(std::string_view name, float volume) {
     const auto found = m_sound_layers.find(std::string(name));
     const auto stream = found != m_sound_layers.end() ? found->second.lock() : nullptr;
-    if (stream == nullptr) return false;
+    if (stream == nullptr || ! std::isfinite(volume)) return false;
     stream->SetVolume(volume);
     return true;
 }
@@ -3174,103 +3212,36 @@ int SceneRuntimeContext::NodeSiblingIndex(std::string_view name) const {
     return -1;
 }
 
-namespace
-{
-// A layer a script can copy: it draws through no effect chain of its own and has no layers
-// below it.
-bool IsCopyableTemplate(const SceneNode& node) {
-    return node.Camera().empty() && node.GetChildren().empty();
-}
-} // namespace
-
 std::string SceneRuntimeContext::CreateLayerFromTemplate(std::string_view requested_template_path,
                                                          std::string_view current_layer_name,
-                                                         std::string_view script_workshop_id) {
+                                                         std::string_view script_workshop_id,
+                                                         const LayerPlacement& placement) {
     if (m_scene == nullptr || m_scene->sceneGraph == nullptr) return {};
-    const std::string path = NormalizeTemplatePath(requested_template_path);
-    if (path.empty()) return {};
+    const auto* selected = ResolveLayerTemplate(requested_template_path, current_layer_name, script_workshop_id);
+    if (!selected) return {};
+    const auto& [found_path, entry] = *selected;
 
-    const auto find_template = [this](const std::string& at) -> const LayerTemplate* {
-        const auto found = m_layer_templates.find(at);
-        return found != m_layer_templates.end() && found->second.node != nullptr ? &found->second
-                                                                                   : nullptr;
-    };
-    // The loader is asked once for a path, and never again for one that failed or while it is
-    // being loaded already.
-    const auto try_load = [this, current_layer_name](const std::string& at) {
-        if (! m_layer_template_loader || m_failed_layer_templates.contains(at) ||
-            m_loading_layer_templates.contains(at)) {
-            return false;
-        }
-        m_loading_layer_templates.insert(at);
-        const bool loaded = m_layer_template_loader(at);
-        m_loading_layer_templates.erase(at);
-        // A path the loader found nothing at is an answer, not an error; one whose model it
-        // refused for its shape is worth one line.
-        if (! loaded && m_failed_layer_templates.insert(at).second &&
-            m_unsupported_layer_templates.contains(at)) {
-            LOG_INFO("createLayer unsupported template shape: current=\"%s\" template=\"%s\"",
-                     std::string(current_layer_name).c_str(), at.c_str());
-        }
-        return loaded;
-    };
-
-    // Which spelling of the path the template is found under.
-    std::string          found_path;
-    const LayerTemplate* entry = nullptr;
-    // A script in a layer that came from a workshop item finds the item's own files first.
-    if (const auto caller = m_node_template_paths.find(std::string(current_layer_name));
-        caller != m_node_template_paths.end()) {
-        if (const auto workshop = SplitWorkshopPath(caller->second); workshop.has_value()) {
-            const auto requested_folder = path.substr(0, path.find('/'));
-            const auto rest             = path.substr(path.find('/') == std::string::npos ? 0 : path.find('/') + 1);
-            if (! path.empty() && path.find('/') != std::string::npos && ! rest.starts_with("workshop/")) {
-                const std::string local = std::string(requested_folder) + "/workshop/" + workshop->id + "/" + rest;
-                if (const auto* local_entry = find_template(local); local_entry != nullptr) {
-                    entry      = local_entry;
-                    found_path = local;
-                }
-            }
-        }
+    SceneNode* parent = m_scene->sceneGraph.get();
+    if (const auto caller = m_nodes.find(std::string(current_layer_name));
+        caller != m_nodes.end() && caller->second != nullptr && caller->second->Parent() != nullptr) {
+        parent = caller->second->Parent();
     }
-    if (entry == nullptr) {
-        entry = find_template(path);
-        if (entry != nullptr) {
-            found_path = path;
-        } else if (try_load(path)) {
-            entry = find_template(path);
-            if (entry != nullptr) found_path = path;
-        }
-    }
-    // Only when every spelling above failed does the item the script declares come into it.
-    if (entry == nullptr) {
-        const std::string declared = MakeWorkshopAssetPath(path, script_workshop_id);
-        if (! declared.empty()) {
-            entry = find_template(declared);
-            if (entry == nullptr && try_load(declared)) entry = find_template(declared);
-            if (entry != nullptr) found_path = declared;
-        }
-    }
-    if (entry == nullptr) return {};
-
-    // A layer with an effect chain or layers below it is not copied: the model itself is loaded,
-    // replacing the registration, so later calls copy it directly.
-    if (! IsCopyableTemplate(*entry->node)) {
-        if (! try_load(found_path)) return {};
-        entry = find_template(found_path);
-        if (entry == nullptr || ! IsCopyableTemplate(*entry->node)) {
-            m_failed_layer_templates.insert(found_path);
-            return {};
-        }
+    const std::string key = "__generated_layer_" + std::to_string(m_next_generated_layer_key++) + ":" + found_path;
+    const auto id = m_next_generated_layer_id++;
+    if (entry.create) {
+        if (! entry.create(key, id, *parent, placement)) return {};
+        m_script_created_layers.insert(key);
+        m_node_template_paths[key] = found_path;
+        MarkSceneGraphMutated("create-layer");
+        return key;
     }
 
     // The copy: the same placement and drawing flags, its own name, id, geometry and materials.
-    SceneNode&           source = *entry->node;
-    const linalg::Vector2f size = entry->size;
-    const std::string    key    = "__generated_layer_" + std::to_string(m_next_generated_layer_key++) + ":" + found_path;
+    SceneNode&           source = *entry.node;
+    const linalg::Vector2f size = entry.size;
     auto                 copy   = std::make_shared<SceneNode>();
     copy->SetName(key);
-    copy->ID() = m_next_generated_layer_id++;
+    copy->ID() = id;
     copy->CopyTrans(source);
     copy->SetVisible(source.Visible());
     copy->SetSkipRenderPass(source.SkipRenderPass());
@@ -3303,16 +3274,19 @@ std::string SceneRuntimeContext::CreateLayerFromTemplate(std::string_view reques
         copy->AddMesh(mesh);
     }
 
-    // The last child of the layer that asked, or of the scene.
-    SceneNode* parent = m_scene->sceneGraph.get();
-    if (const auto caller = m_nodes.find(std::string(current_layer_name));
-        caller != m_nodes.end() && caller->second != nullptr && caller->second->Parent() != nullptr) {
-        parent = caller->second->Parent();
-    }
     parent->AppendChild(copy);
 
     RegisterNode(key, copy.get());
     RegisterNodeSize(key, size);
+    // The copied image keeps its alignment and authored child origin as well
+    // as its drawn centre. Its later transform edits must not collapse the two.
+    if (source.HasChildFrame() && !source.IgnoresParentTransform()) {
+        if (const auto anchor = m_node_alignment.find(source.Name()); anchor != m_node_alignment.end()) {
+            m_node_alignment[key] = anchor->second;
+            m_node_alignment[key].transform_dirty = true;
+            ApplyAnchoredTransform(key);
+        }
+    }
     m_script_created_layers.insert(key);
     m_node_template_paths[key] = found_path;
     if (const auto target = m_node_cursor_targets.find(std::string_view(source.Name()));
@@ -3363,6 +3337,7 @@ std::string SceneRuntimeContext::CreateLayerFromTemplate(std::string_view reques
         for (const auto& material : mesh->MaterialSlots()) AddSceneUniformMaterial(material);
     }
 
+    placement.Apply(*this, key);
     MarkSceneGraphMutated("clone-layer");
     return key;
 }
@@ -3403,8 +3378,9 @@ bool SceneRuntimeContext::DestroyLayer(std::string_view name, std::vector<std::s
         std::erase_if(m_layer_aliases,
                       [&layer_name](const auto& alias) { return alias.second == layer_name; });
         if (m_text_layers.contains(layer_name)) {
-            m_retired_text_textures.push_back(TextAtlasName(layer_name));
-            m_retired_text_textures.push_back(TextColorAtlasName(layer_name));
+            auto& textures = PendingRetirements().text_textures;
+            textures.push_back(TextAtlasName(layer_name));
+            textures.push_back(TextColorAtlasName(layer_name));
         }
         // The scripts and clocks of a layer that is gone are over with it.
         ForgetLayerScripts(layer_name);
@@ -3424,21 +3400,21 @@ bool SceneRuntimeContext::DestroyLayer(std::string_view name, std::vector<std::s
         return child.get() == node;
     });
     if (entry == siblings.end()) return true;
-    m_retired_layers.push_back(*entry);
+    PendingRetirements().nodes.push_back(*entry);
     siblings.erase(entry);
     MarkSceneGraphMutated("destroy-layer");
     return true;
 }
 
 void SceneRuntimeContext::ReleaseRetiredLayers() {
-    if ((m_retired_layers.empty() && m_retired_text_textures.empty()) || m_scene_graph_mutated) {
-        return;
-    }
+    if (!m_retired_layers.pending) return;
+    m_retired_layers.unwinding_inputs.clear();
+    if (m_scene_graph_mutated) return;
     // Their copies of the template's material bindings write to materials
     // nothing draws any more. A retired layer takes the layers below it along,
     // and each of those is forgotten too.
     std::unordered_set<const SceneMaterial*> materials;
-    for (const auto& top : m_retired_layers) {
+    for (const auto& top : m_retired_layers.nodes) {
         for (SceneNode* node : SubtreeOf(*top)) {
             if (node->Mesh() != nullptr) {
                 for (const auto& slot : node->Mesh()->MaterialSlots()) {
@@ -3457,13 +3433,14 @@ void SceneRuntimeContext::ReleaseRetiredLayers() {
     // The rasters of text layers that no longer exist.
     if (m_scene != nullptr) {
         auto* runtime_images = dynamic_cast<RuntimeImageSource*>(m_scene->imageParser.get());
-        for (const auto& texture : m_retired_text_textures) {
+        for (const auto& texture : m_retired_layers.text_textures) {
             m_scene->textures.erase(texture);
             if (runtime_images != nullptr) runtime_images->RemoveImage(texture);
         }
     }
-    m_retired_text_textures.clear();
-    m_retired_layers.clear();
+    m_retired_layers.text_textures.clear();
+    m_retired_layers.nodes.clear();
+    m_retired_layers.pending = false;
 }
 
 void SceneRuntimeContext::ApplyModelDataMaterialTint(
@@ -3552,16 +3529,20 @@ std::optional<float> SceneRuntimeContext::NodeAlpha(std::string_view name) const
     return iterator->second.value;
 }
 
-bool SceneRuntimeContext::SetNodeAlpha(std::string_view name, float value) {
+bool SceneRuntimeContext::SetNodeAlpha(std::string_view name, float value, bool interactive) {
     const auto iterator = m_node_alpha.find(std::string(name));
     if (iterator == m_node_alpha.end()) return false;
+    if (interactive) {
+        iterator->second.interactive = true;
+        m_has_interactive_layer_state = true;
+    }
     if (iterator->second.value == value) return true;
     iterator->second.value = value;
     for (const auto& material : iterator->second.materials) ApplyMaterialAlpha(*material, value);
     return true;
 }
 
-bool SceneRuntimeContext::SetNodeVisible(std::string_view name, bool visible) {
+bool SceneRuntimeContext::SetNodeVisible(std::string_view name, bool visible, bool interactive) {
     const std::string key(name);
     // The script's write is the bound flag's too, even where the node is missing.
     if (const auto bound = m_node_visibility.find(key);
@@ -3573,6 +3554,10 @@ bool SceneRuntimeContext::SetNodeVisible(std::string_view name, bool visible) {
     if (found == m_nodes.end() || found->second == nullptr) return false;
     SceneNode* node = found->second;
     const bool was  = node->Visible();
+    if (interactive) {
+        node->MarkInteractiveVisibility();
+        m_has_interactive_layer_state = true;
+    }
     node->SetVisible(visible);
     // From here on the script decides this layer's visibility, so later graphs include it
     // even while it is hidden.
@@ -3596,9 +3581,11 @@ bool SceneRuntimeContext::SetNodeTranslate(std::string_view name, const linalg::
     const auto found = m_nodes.find(key);
     if (found == m_nodes.end() || found->second == nullptr) return false;
     if (const auto alignment = m_node_alignment.find(key); alignment != m_node_alignment.end()) {
-        if (!(alignment->second.origin == value)) found->second->MarkTransparentOriginChanged();
-        alignment->second.origin          = value;
-        alignment->second.transform_dirty = true;
+        if (!(alignment->second.origin == value)) {
+            found->second->MarkTransparentOriginChanged();
+            alignment->second.origin          = value;
+            alignment->second.transform_dirty = true;
+        }
     }
     ApplyAnchoredTransform(key);
     return true;
@@ -3613,8 +3600,10 @@ bool SceneRuntimeContext::SetNodeScale(std::string_view name, const linalg::Vect
     const auto found = m_nodes.find(key);
     if (found == m_nodes.end() || found->second == nullptr) return false;
     if (const auto alignment = m_node_alignment.find(key); alignment != m_node_alignment.end()) {
-        alignment->second.scale           = value;
-        alignment->second.transform_dirty = true;
+        if (!(alignment->second.scale == value)) {
+            alignment->second.scale           = value;
+            alignment->second.transform_dirty = true;
+        }
     }
     found->second->SetScale(value);
     ApplyAnchoredTransform(key);
@@ -3630,6 +3619,7 @@ bool SceneRuntimeContext::SetNodeAlignment(std::string_view name, std::string al
         return false;
     }
     NodeAlignmentBinding& anchor = entry->second;
+    if (anchor.alignment == alignment) return true;
     const auto            before = AnchorDirection(anchor.alignment);
     if (before.x() == 0.0f && before.y() == 0.0f) {
         // A layer with no anchor: where it stands now is the origin, and scaling it from
@@ -5675,8 +5665,12 @@ bool SceneRuntimeContext::SetNodeSize(std::string_view name, const linalg::Vecto
     stretched->SetPointSize(mesh->PointSize());
     for (const auto& submesh : mesh->Submeshes()) {
         SceneMesh::Submesh copy;
-        copy.material_slot   = submesh.material_slot;
-        copy.output_override = submesh.output_override;
+        copy.material_slot    = submesh.material_slot;
+        copy.geometry_source  = submesh.geometry_source;
+        copy.output_override  = submesh.output_override;
+        copy.clear_output     = submesh.clear_output;
+        copy.dynamic_vertices = submesh.dynamic_vertices;
+        copy.dynamic_indices  = submesh.dynamic_indices;
         copy.SetDrawRanges(submesh.DrawRanges());
         for (std::size_t a = 0; a < submesh.VertexCount(); ++a) {
             const auto&       source = submesh.GetVertexArray(a);

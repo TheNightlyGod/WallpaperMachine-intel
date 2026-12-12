@@ -46,6 +46,10 @@ fn assert_kind<T: std::fmt::Debug>(result: Result<T, BridgeError>, kind: BridgeE
 
 fn assert_default_app(config: &AppConfig) {
     assert_eq!(config.schema_version, 1);
+    assert_eq!(config.audio_response_sensitivity, 1.0);
+    assert_eq!(config.audio_response_noise_floor_db, -48.0);
+    assert_eq!(config.audio_response_smoothing, 0.0);
+    assert_eq!(config.audio_response_target_app, None);
     assert_eq!(config.general.last_selected_wallpaper, None);
     assert_eq!(config.power.on_battery, BatteryModeCfg::KeepRunning);
     assert_eq!(config.power.legacy_pause_on_battery_power, None);
@@ -229,6 +233,10 @@ fn all_app_fields_and_selector_variants_round_trip_without_normalizing_preferenc
             for optional in [false, true] {
                 let mut expected = AppConfig {
                     schema_version: 0,
+                    audio_response_sensitivity: if optional { 2.25 } else { 0.5 },
+                    audio_response_noise_floor_db: if optional { -60.0 } else { -36.0 },
+                    audio_response_smoothing: if optional { 0.45 } else { 0.0 },
+                    audio_response_target_app: optional.then(|| "com.spotify.client".to_owned()),
                     primary_display: None,
                     general: GeneralCfg {
                         last_selected_wallpaper: optional.then(|| "item-52".to_owned()),
@@ -364,6 +372,8 @@ fn wallpaper_fields_round_trip_including_compound_overrides_and_optional_omissio
         .collect();
         for selector in selectors() {
             expected.monitors.push(MonitorRender {
+                volume: None,
+                muted: None,
                 selector,
                 scaling_mode: "StReTcH".to_owned(),
                 scaling_factor: -4.0,
@@ -500,6 +510,50 @@ fn an_experimental_section_saved_before_display_framing_existed_loads_it_off() {
     let output = app_output(&store);
     assert_eq!(output["experimental"]["scene_video_plane_sampling"].as_bool(), Some(true));
     assert_eq!(output["experimental"]["scene_display_framing"].as_bool(), Some(false));
+}
+
+#[test]
+fn audio_response_tuning_fields_default_on_legacy_configs_clamp_and_round_trip() {
+    let (_temporary, store) = isolated_store();
+    put(&app_path(&store), "schema_version = 1\n[general]\npaused = false\n");
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.config.audio_response_sensitivity, 1.0);
+    assert_eq!(loaded.config.audio_response_noise_floor_db, -48.0);
+    assert_eq!(loaded.config.audio_response_smoothing, 0.0);
+    assert_eq!(loaded.config.audio_response_target_app, None);
+
+    let mut cfg = loaded.config;
+    cfg.audio_response_sensitivity = 12.0;
+    cfg.audio_response_noise_floor_db = -10.0;
+    cfg.audio_response_smoothing = 0.99;
+    cfg.audio_response_target_app = Some("  com.apple.Music  ".to_owned());
+    let effective = cfg.effective_audio_response_tuning();
+    assert_eq!(effective.sensitivity, 4.0);
+    assert_eq!(effective.noise_floor_db, -24.0);
+    assert_eq!(effective.smoothing, 0.90);
+    assert_eq!(
+        cfg.effective_audio_response_target_app().as_deref(),
+        Some("com.apple.Music")
+    );
+
+    cfg.audio_response_sensitivity = 1.75;
+    cfg.audio_response_noise_floor_db = -60.0;
+    cfg.audio_response_smoothing = 0.35;
+    cfg.audio_response_target_app = Some("com.apple.Music".to_owned());
+    store.save_app_config(&cfg).unwrap();
+    let reloaded = store.load().unwrap().config;
+    assert_eq!(reloaded.audio_response_sensitivity, 1.75);
+    assert_eq!(reloaded.audio_response_noise_floor_db, -60.0);
+    assert_eq!(reloaded.audio_response_smoothing, 0.35);
+    assert_eq!(
+        reloaded.audio_response_target_app.as_deref(),
+        Some("com.apple.Music")
+    );
+
+    assert_eq!(clamp_audio_response_sensitivity(f32::NAN), 1.0);
+    assert_eq!(clamp_audio_response_noise_floor_db(f32::INFINITY), -48.0);
+    assert_eq!(clamp_audio_response_smoothing(f32::NEG_INFINITY), 0.0);
+    assert_eq!(normalize_audio_response_target_app(Some("   ")), None);
 }
 
 // C04: every legacy presence/value pair crossed with absent and every explicit mode.
@@ -1307,9 +1361,11 @@ fn effective_quality_clamps_values_but_never_mutates_saved_preferences() {
         }
     );
     for (preferred, profile, plain, battery, throttle) in [
-        (0.4, 0.9, 0.4, 0.9, 0.4),
+        (0.4, 0.9, 0.4, 0.4, 0.4),
         (0.9, 0.4, 0.9, 0.4, 0.4),
-        (-1.0, 2.0, 0.25, 1.0, 0.25),
+        (0.5, 0.75, 0.5, 0.5, 0.5),
+        (1.0, 0.75, 1.0, 0.75, 0.75),
+        (-1.0, 2.0, 0.25, 0.25, 0.25),
         (f32::NAN, 0.6, 1.0, 0.6, 0.6),
     ] {
         let mut config = AppConfig::default();
@@ -1696,4 +1752,82 @@ fn engine_options_reach_the_scene_renderer_under_its_own_names() {
     assert_eq!(edited.brightness, 50.0, "a value of another kind is ignored");
     edited.restore(EngineOptionId::PlaybackRate);
     assert!(edited.is_default());
+}
+
+#[test]
+fn per_wallpaper_quality_overrides_round_trip_and_stay_backward_compatible() {
+    let legacy: WallpaperConfig = serde_json::from_value(json!({
+        "schema_version": 1,
+        "workshop_id": "legacy-wp",
+        "type": "scene",
+        "audio": { "volume": 1.0, "response_enabled": true, "muted": false },
+        "monitors": [],
+        "property_overrides": {}
+    }))
+    .unwrap();
+    assert_eq!(legacy.render_scale, None);
+    assert_eq!(legacy.scene_quality, None);
+
+    let default_json = serde_json::to_value(WallpaperConfig::new_for("clean", "scene")).unwrap();
+    assert!(
+        default_json.get("render_scale").is_none(),
+        "default render_scale override must be omitted from JSON"
+    );
+    assert!(
+        default_json.get("scene_quality").is_none(),
+        "default scene_quality override must be omitted from JSON"
+    );
+
+    let mut overridden = WallpaperConfig::new_for("custom", "scene");
+    overridden.render_scale = Some(0.5);
+    overridden.scene_quality = Some(SceneQualityCfg {
+        msaa: MsaaCfg::X2,
+        shadows: QualityLevelCfg::Low,
+        volumetrics: QualityLevelCfg::Off,
+        reflection: false,
+        post_processing: PostProcessingCfg::Disabled,
+    });
+    let encoded = serde_json::to_string(&overridden).unwrap();
+    let decoded: WallpaperConfig = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, overridden);
+}
+
+#[test]
+fn per_wallpaper_render_scale_combines_with_global_and_throttling_via_min() {
+    let mut config = AppConfig::default();
+    config.quality.render_scale = 0.75;
+    config.quality.battery.render_scale = 0.6;
+
+    let ac = QualityInForce {
+        battery_profile: false,
+        throttled: false,
+    };
+    let battery = QualityInForce {
+        battery_profile: true,
+        throttled: false,
+    };
+    let thermal = QualityInForce {
+        battery_profile: false,
+        throttled: true,
+    };
+
+    // No override falls back to global default and clamps under throttling.
+    assert_eq!(config.effective_render_scale_for_wallpaper(None, ac), 0.75);
+    assert_eq!(config.effective_render_scale_for_wallpaper(None, battery), 0.6);
+    assert_eq!(config.effective_render_scale_for_wallpaper(None, thermal), 0.6);
+
+    // Override below throttling profile stays at the lower override.
+    assert_eq!(config.effective_render_scale_for_wallpaper(Some(0.5), ac), 0.5);
+    assert_eq!(config.effective_render_scale_for_wallpaper(Some(0.5), battery), 0.5);
+    assert_eq!(config.effective_render_scale_for_wallpaper(Some(0.5), thermal), 0.5);
+
+    // Override above global applies on AC, but NEVER bypasses battery or thermal throttling.
+    assert_eq!(config.effective_render_scale_for_wallpaper(Some(1.0), ac), 1.0);
+    assert_eq!(config.effective_render_scale_for_wallpaper(Some(1.0), battery), 0.6);
+    assert_eq!(config.effective_render_scale_for_wallpaper(Some(1.0), thermal), 0.6);
+
+    // Out-of-range and non-finite overrides clamp safely before throttling.
+    assert_eq!(config.effective_render_scale_for_wallpaper(Some(0.05), ac), 0.25);
+    assert_eq!(config.effective_render_scale_for_wallpaper(Some(f32::NAN), ac), 1.0);
+    assert_eq!(config.effective_render_scale_for_wallpaper(Some(f32::NAN), thermal), 0.6);
 }

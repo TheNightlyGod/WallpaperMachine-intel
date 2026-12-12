@@ -173,8 +173,24 @@ final class LibrarySettingsPresentationTests: SettingsBTestCase {
     XCTAssertEqual(line(count: 0, checked: nil), "Not checked yet.")
     let time = PlaylistState.changeTime(noon, now: noon, locale: english)
     XCTAssertEqual(line(count: 0, checked: noon), "\(time): everything is up to date.")
-    XCTAssertEqual(line(count: 1, checked: noon), "\(time): 1 wallpaper has an update. Update it from Installed.", "no \"1 wallpapers\"")
-    XCTAssertEqual(line(count: 3, checked: noon), "\(time): 3 wallpapers have updates. Update them from Installed.")
+    XCTAssertEqual(line(count: 1, checked: noon), "\(time): 1 wallpaper has an update.", "no \"1 wallpapers\"")
+    XCTAssertEqual(line(count: 3, checked: noon), "\(time): 3 wallpapers have updates.")
+  }
+
+  func testWorkshopUpdatesActionsAppearOnlyWhenUpdatesAreAvailableAndRespectBusyState() {
+    let none = LibraryUpdatesPresentation.make(updateCount: 0, isUpdatingAll: false, isStoreBusy: false)
+    XCTAssertFalse(none.showsActions)
+    XCTAssertEqual(none.updateCount, 0)
+
+    let available = LibraryUpdatesPresentation.make(updateCount: 3, isUpdatingAll: false, isStoreBusy: false)
+    XCTAssertTrue(available.showsActions)
+    XCTAssertEqual(available.updateCount, 3)
+    XCTAssertFalse(available.updateAllIsDisabled)
+
+    XCTAssertTrue(
+      LibraryUpdatesPresentation.make(updateCount: 3, isUpdatingAll: true, isStoreBusy: false).updateAllIsDisabled)
+    XCTAssertTrue(
+      LibraryUpdatesPresentation.make(updateCount: 3, isUpdatingAll: false, isStoreBusy: true).updateAllIsDisabled)
   }
 
   func testTheAccountRowSaysWhoIsSignedInAndWhyLogOutWaits() {
@@ -184,6 +200,19 @@ final class LibrarySettingsPresentationTests: SettingsBTestCase {
       LibraryAccountNote.text(account: "bobby", hasPendingDownload: true),
       "Signed in as bobby · log out once downloads finish")
     XCTAssertEqual(LibraryAccountNote.text(account: nil, hasPendingDownload: true), "You sign in when a download starts.")
+  }
+
+  func testWorkshopAccountIdentityHandlesSignedOutPersonaNameAndFallback() {
+    XCTAssertNil(LibraryWorkshopAccountNote.identity(isSignedIn: false, personaName: "Dr. Pixel"))
+    XCTAssertEqual(
+      LibraryWorkshopAccountNote.identity(isSignedIn: true, personaName: "  Dr. Pixel  "),
+      "Signed in as Dr. Pixel")
+    XCTAssertEqual(
+      LibraryWorkshopAccountNote.identity(isSignedIn: true, personaName: "   "),
+      "Signed in to Steam")
+    XCTAssertEqual(
+      LibraryWorkshopAccountNote.identity(isSignedIn: true, personaName: nil),
+      "Signed in to Steam")
   }
 
   // MARK: Through the controller
@@ -211,6 +240,14 @@ final class LibrarySettingsPresentationTests: SettingsBTestCase {
       var above = settings
       above.concurrentDownloads = 8
       XCTAssertEqual(LibraryDownloadsMenu.choices(above), [1, 2, 3, 4, 5, 6, 7, 8])
+    }
+  }
+
+  func testOpeningStorageSettingsFromLibraryTargetsTheStorageSection() async throws {
+    try await withPanel { panel in
+      try await panel.controller.openSettings(.storage)
+      XCTAssertEqual(panel.controller.navigation.selection, .settings)
+      XCTAssertEqual(panel.controller.navigation.settingsSection, .storage)
     }
   }
 }

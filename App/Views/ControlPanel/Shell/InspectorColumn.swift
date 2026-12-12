@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 /// The inspector column along the page's trailing edge: the selected wallpaper's details, 300
@@ -16,6 +15,7 @@ struct InspectorColumn<Content: View>: View {
 
   @Environment(PanelController.self) private var controller
   @Environment(\.panelTheme) private var theme
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   var body: some View {
     let shell = controller.shell
@@ -31,7 +31,7 @@ struct InspectorColumn<Content: View>: View {
       content
         .frame(width: shell.inspectorWidth)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(theme.surface.surface.color)
+        .background(theme.surfaceFill(reduceTransparency: reduceTransparency))
     }
     .accessibilityElement(children: .contain)
     .accessibilityLabel(Text(verbatim: L("Wallpaper details")))
@@ -48,9 +48,7 @@ private struct ResizeHandle: View {
     Color.clear
       .frame(width: 8)
       .contentShape(Rectangle())
-      .onHover { inside in
-        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-      }
+      .pointerStyle(.columnResize)
       .gesture(
         DragGesture(minimumDistance: 1, coordinateSpace: .global)
           .onChanged { drag in

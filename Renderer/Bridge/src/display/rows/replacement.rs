@@ -305,7 +305,7 @@ impl AppConfig {
         let written_back = &mut self.monitors[index];
         // Becoming main does not change a physical display's saved mirror choice.
         // Applying an independent wallpaper updates that block before handover.
-        if !written_back.mode.eq_ignore_ascii_case("mirror") {
+        if !written_back.is_mirror() {
             written_back.wallpaper.clone_from(&role.wallpaper);
             written_back.enabled = true;
             written_back.mode = "independent".into();

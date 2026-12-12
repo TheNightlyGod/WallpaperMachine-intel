@@ -135,5 +135,28 @@ TEST(SoundOutputLifecycleTest, PausedBeforeMountDoesNotStartOutput) {
     EXPECT_TRUE(sm.OutputStarted());
 }
 
+TEST(SoundOutputLifecycleTest, ZeroVolumeStopsAndAvoidsStartingOutput) {
+    SoundManager sm(SoundManager::OutputBackend::Null);
+    sm.SetVolume(0.0f);
+    LoadScene(sm, true);
+    auto stream = std::make_shared<CountingStream>();
+    sm.MountStream(stream);
+    EXPECT_FALSE(sm.OutputStarted()) << "volume 0 must not start CoreAudio output";
+
+    sm.SetVolume(0.5f);
+    EXPECT_TRUE(sm.OutputStarted()) << "raising volume above 0 starts output";
+    EXPECT_TRUE(StreamAdvances(*stream));
+
+    sm.SetVolume(0.0f);
+    EXPECT_FALSE(sm.OutputStarted()) << "lowering volume to 0 stops output";
+    ASSERT_TRUE(StreamSettles(*stream));
+    const auto silent_frames = stream->Frames();
+    std::this_thread::sleep_for(150ms);
+    EXPECT_EQ(stream->Frames(), silent_frames) << "stream position frozen at volume 0";
+
+    sm.SetVolume(0.25f);
+    EXPECT_TRUE(sm.OutputStarted()) << "restoring volume restarts output";
+}
+
 } // namespace
 } // namespace wallpaper::audio

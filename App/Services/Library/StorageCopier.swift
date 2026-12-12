@@ -13,51 +13,69 @@ final class StorageCopier {
     /// Whether an entry that disappears while it is read is skipped rather than failing the copy.
     private let tolerant: Bool
     private let onProgress: (Int64) -> Void
+    private let didCreateDirectory: ((URL, URL) -> Void)?
     private var reported: Int64 = 0
     /// Progress is passed on in steps of this many bytes, not once per chunk `copyfile` writes.
     private static let reportStep: Int64 = 8 * 1024 * 1024
 
-    init(tolerant: Bool, onProgress: @escaping (Int64) -> Void = { _ in }) {
+    init(tolerant: Bool, didCreateDirectory: ((URL, URL) -> Void)? = nil, onProgress: @escaping (Int64) -> Void = { _ in }) {
         self.tolerant = tolerant
+        self.didCreateDirectory = didCreateDirectory
         self.onProgress = onProgress
     }
 
     /// Mirrors `source` onto `destination`. A missing `source` removes `destination`.
-    func mirror(_ source: URL, to destination: URL) throws {
+    func mirror(_ source: URL, to destination: URL, replacing: Bool = true) throws {
         try Task.checkCancellation()
         var info = stat()
         guard lstat(source.path, &info) == 0 else {
             let code = errno
             guard code == ENOENT else { throw Self.failure(code, source) }
-            try removeIfPresent(destination)
+            if replacing { try removeIfPresent(destination) }
             return
         }
         switch info.st_mode & S_IFMT {
         case S_IFDIR:
-            try ensureDirectory(destination)
+            if try ensureDirectory(destination, replacing: replacing) { didCreateDirectory?(source, destination) }
             let names: [String]
             do {
                 names = try FileManager.default.contentsOfDirectory(atPath: source.path)
             } catch where tolerant && !FileManager.default.fileExists(atPath: source.path) {
                 return
             }
-            let existing = (try? FileManager.default.contentsOfDirectory(atPath: destination.path)) ?? []
-            for name in names {
-                try mirror(source.appendingPathComponent(name), to: destination.appendingPathComponent(name))
-            }
-            for extra in Set(existing).subtracting(names) {
-                try FileManager.default.removeItem(at: destination.appendingPathComponent(extra))
-            }
+            try mirror(names.map { source.appendingPathComponent($0, isDirectory: false) }, into: destination)
         case S_IFREG:
-            guard !Self.matches(destination, info) else { return }
-            try copyFile(source, to: destination, size: Int64(info.st_size))
+            if replacing, Self.matches(destination, info) { return }
+            try copyFile(source, to: destination, size: Int64(info.st_size), replacing: replacing)
         case S_IFLNK:
             let target = try FileManager.default.destinationOfSymbolicLink(atPath: source.path)
-            if (try? FileManager.default.destinationOfSymbolicLink(atPath: destination.path)) == target { return }
-            try removeIfPresent(destination)
+            if replacing {
+                if (try? FileManager.default.destinationOfSymbolicLink(atPath: destination.path)) == target { return }
+                try removeIfPresent(destination)
+            }
             try FileManager.default.createSymbolicLink(atPath: destination.path, withDestinationPath: target)
         default:
             AppLog.warn("storage move: skipped \(source.path), which is neither a file, a folder nor a link")
+        }
+    }
+
+    /// Each spelling staged by an earlier pass can be updated once. For every other entry the
+    /// destination filesystem's exclusive create or rename decides whether its name is distinct.
+    func mirror(_ entries: [URL], into destination: URL) throws {
+        let existing = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+        let names = Set(entries.map { Data($0.lastPathComponent.utf8) })
+        var replaceable = Set<Data>()
+        for name in existing {
+            let spelling = Data(name.utf8)
+            if names.contains(spelling) {
+                replaceable.insert(spelling)
+            } else {
+                try FileManager.default.removeItem(at: destination.appendingPathComponent(name))
+            }
+        }
+        for entry in entries {
+            let name = entry.lastPathComponent
+            try mirror(entry, to: destination.appendingPathComponent(name), replacing: replaceable.remove(Data(name.utf8)) != nil)
         }
     }
 
@@ -90,26 +108,37 @@ final class StorageCopier {
             && info.st_mtimespec.tv_nsec / 1000 == source.st_mtimespec.tv_nsec / 1000
     }
 
-    private func ensureDirectory(_ url: URL) throws {
+    private func ensureDirectory(_ url: URL, replacing: Bool) throws -> Bool {
         var info = stat()
-        if lstat(url.path, &info) == 0 {
-            if info.st_mode & S_IFMT == S_IFDIR { return }
+        if replacing, lstat(url.path, &info) == 0 {
+            if info.st_mode & S_IFMT == S_IFDIR { return false }
             try FileManager.default.removeItem(at: url)
         }
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        if mkdir(url.path, 0o777) == 0 { return true }
+        if errno == ENOENT {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if mkdir(url.path, 0o777) == 0 { return true }
+        }
+        let code = errno
+        if replacing, code == EEXIST, lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR { return false }
+        throw Self.failure(code, url)
     }
 
     private func removeIfPresent(_ url: URL) throws {
         var info = stat()
-        guard lstat(url.path, &info) == 0 else { return }
+        guard lstat(url.path, &info) == 0 else {
+            let code = errno
+            if code == ENOENT { return }
+            throw Self.failure(code, url)
+        }
         try FileManager.default.removeItem(at: url)
     }
 
     /// Copies beside the destination and renames over it, so an interrupted copy never leaves a
     /// half-written file that a later pass would take for a finished one.
-    private func copyFile(_ source: URL, to destination: URL, size: Int64) throws {
+    private func copyFile(_ source: URL, to destination: URL, size: Int64, replacing: Bool) throws {
         var info = stat()
-        if lstat(destination.path, &info) == 0, info.st_mode & S_IFMT != S_IFREG {
+        if replacing, lstat(destination.path, &info) == 0, info.st_mode & S_IFMT != S_IFREG {
             try FileManager.default.removeItem(at: destination)
         }
         let temporary = destination.deletingLastPathComponent().appendingPathComponent(".wmcopy-\(UUID().uuidString)")
@@ -127,7 +156,9 @@ final class StorageCopier {
             if tolerant, !FileManager.default.fileExists(atPath: source.path) { return }
             throw Self.failure(code, source)
         }
-        guard Darwin.rename(temporary.path, destination.path) == 0 else { throw Self.failure(errno, destination) }
+        guard renamex_np(temporary.path, destination.path, replacing ? 0 : UInt32(RENAME_EXCL)) == 0 else {
+            throw Self.failure(errno, destination)
+        }
         copiedBytes += size
         report(copiedBytes)
     }

@@ -13,6 +13,8 @@ struct SettingsSegmentedControl<Value: Hashable>: View {
   struct Segment: Identifiable {
     let value: Value
     let title: String
+    /// Tooltip shown on hover; defaults to `title` so truncated labels stay readable.
+    var help: String? = nil
     /// A segment that can be the selection but never be chosen by the user.
     var isEnabled = true
     var id: Value { value }
@@ -37,7 +39,8 @@ struct SettingsSegmentedControl<Value: Hashable>: View {
     HStack(spacing: 2) {
       ForEach(segments) { segment in
         SegmentButton(
-          title: segment.title, isSelected: segment.value == selection,
+          title: segment.title, help: segment.help ?? segment.title,
+          isSelected: segment.value == selection,
           isChoosable: segment.isEnabled, isEnabled: isEnabled, fillsWidth: fillsWidth
         ) { onSelect(segment.value) }
         .settingsRadioKeys(segment.value, in: chooseable, focus: $focused) { onSelect($0) }
@@ -46,13 +49,14 @@ struct SettingsSegmentedControl<Value: Hashable>: View {
     .fixedSize(horizontal: !fillsWidth, vertical: false)
     .padding(2)
     .background(theme.surface.hover.color, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    .opacity(isEnabled ? 1 : 0.5)
+    .panelDisabledOpacity(isEnabled)
     .accessibilityElement(children: .contain)
   }
 }
 
 private struct SegmentButton: View {
   let title: String
+  let help: String
   let isSelected: Bool
   /// False for a segment that is only ever a state (Quality's Custom): it shows as the selection
   /// when it is one, and is never a button.
@@ -72,7 +76,7 @@ private struct SegmentButton: View {
         .buttonStyle(.plain)
         .disabled(!isEnabled)
         .onHover { isHovering = $0 }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isSelected)
+        .help(help)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     } else {
       // Not a disabled button: a disabled button draws its label dimmed, which made the selected
@@ -82,13 +86,15 @@ private struct SegmentButton: View {
       label
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isSelected ? [.isSelected, .isStaticText] : .isStaticText)
+        .help(help)
     }
   }
 
   private var label: some View {
+    let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
     // Sized by the title's semibold form, which the selected segment uses, so choosing a segment
     // never moves its neighbours.
-    Text(verbatim: title)
+    return Text(verbatim: title)
       .font(.system(size: 12.5, weight: .semibold))
       .lineLimit(1)
       .hidden()
@@ -103,15 +109,16 @@ private struct SegmentButton: View {
       .padding(.horizontal, 10)
       .frame(maxWidth: fillsWidth ? .infinity : nil, minHeight: 24)
       .background {
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
-          .fill(fill)
-          .shadow(color: .black.opacity(isSelected ? 0.14 : 0), radius: 1, y: 0.5)
+        shape.fill(isHovering && isChoosable && isEnabled ? theme.surface.selected.color : .clear)
+          .overlay {
+            // Keep geometry out of the animation when a display change resizes the popover.
+            shape.fill(theme.surface.segmentSelected.color)
+              .shadow(color: .black.opacity(0.14), radius: 1, y: 0.5)
+              .animation(isChoosable && !reduceMotion ? .easeOut(duration: 0.15) : nil) { highlight in
+                highlight.opacity(isSelected ? 1 : 0)
+              }
+          }
       }
-      .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-  }
-
-  private var fill: Color {
-    if isSelected { return theme.surface.segmentSelected.color }
-    return isHovering && isChoosable && isEnabled ? theme.surface.selected.color : .clear
+      .contentShape(shape)
   }
 }

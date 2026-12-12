@@ -358,80 +358,117 @@ void StaticSubgraphCache::Plan(std::span<const StaticPassSample> samples,
     if (samples.size() < count) return;
 
     for (auto& target : m_targets) target.frame_signature = 0;
-
-    for (const auto group_index : m_plan_order) {
-        const auto& group = m_signature_groups[group_index];
-        uint64_t signature = kFnvOffset;
-        const bool compound = group.targets.size() > 1;
-        for (const auto index : group.targets) {
-            const auto& target = m_targets[index];
-            if (compound) signature = StaticHashMix(signature, index);
-            for (const auto writer : target.writers) {
-                if (writer >= samples.size()) continue;
-                if (compound) {
-                    signature = StaticHashMix(signature, m_execution_rank[writer]);
-                }
-                if (m_has_execution_order && target.writers.size() > 1) {
-                    // Copy/clear writers can have identical samples. Their
-                    // stable IDs preserve which writer ran last without adding
-                    // hashing to graphs whose order never changes.
-                    signature = StaticHashMix(signature, writer);
-                }
-                signature = StaticHashMix(signature, samples[writer].hash);
-                signature = StaticHashMix(signature, samples[writer].visible ? 1u : 0u);
-            }
-            for (const auto& input : target.inputs) {
-                const auto& source = m_targets[input.target];
-                if (source.signature_group == group_index) continue;
-                if (compound) signature = StaticHashMix(signature, input.target);
-                // Version tags invalidate a consumer when its read timing
-                // changes even if the source currently has identical pixels.
-                if (input.current) {
-                    signature = StaticHashMix(signature, source.frame_signature);
-                }
-                if (input.previous) {
-                    signature = StaticHashMix(signature, 2u);
-                    signature = StaticHashMix(signature, source.last_signature);
-                }
-            }
-        }
-        for (const auto index : group.targets)
-            m_targets[index].frame_signature = compound ? StaticHashMix(signature, index) : signature;
+    for (const auto group : m_plan_order) {
+        GroupSigning signing { .samples = samples, .group = group };
+        signGroup(signing);
     }
+    decideSkips(out_skip.first(count));
+    m_pending_delayed_inputs = m_has_delayed_inputs && delayedInputChanged();
+    // Snapshot every sampled source after all consumers have been evaluated.
+    // Unpinned sources are redrawn, but their produced version is still needed
+    // by delayed inputs on the following frame.
+    commitSignatures();
+}
 
+void StaticSubgraphCache::signGroup(GroupSigning& signing)
+{
+    const auto& group = m_signature_groups[signing.group];
+    signing.compound = group.targets.size() > 1;
+    signing.signature = kFnvOffset;
+    for (const auto index : group.targets) {
+        if (signing.compound) signing.signature = StaticHashMix(signing.signature, index);
+        mixWriters(signing, m_targets[index]);
+        mixInputs(signing, m_targets[index]);
+    }
+    for (const auto index : group.targets)
+        m_targets[index].frame_signature =
+            signing.compound ? StaticHashMix(signing.signature, index) : signing.signature;
+}
+
+void StaticSubgraphCache::mixWriters(GroupSigning& signing, const Target& target) const
+{
+    for (const auto writer : target.writers) {
+        if (writer >= signing.samples.size()) continue;
+        if (signing.compound) {
+            signing.signature = StaticHashMix(signing.signature, m_execution_rank[writer]);
+        }
+        if (m_has_execution_order && target.writers.size() > 1) {
+            // Copy/clear writers can have identical samples. Their
+            // stable IDs preserve which writer ran last without adding
+            // hashing to graphs whose order never changes.
+            signing.signature = StaticHashMix(signing.signature, writer);
+        }
+        signing.signature = StaticHashMix(signing.signature, signing.samples[writer].hash);
+        signing.signature = StaticHashMix(signing.signature, signing.samples[writer].visible ? 1u : 0u);
+    }
+}
+
+void StaticSubgraphCache::mixInputs(GroupSigning& signing, const Target& target) const
+{
+    for (const auto& input : target.inputs) {
+        const auto& source = m_targets[input.target];
+        if (source.signature_group == signing.group) continue;
+        if (signing.compound) signing.signature = StaticHashMix(signing.signature, input.target);
+        // Version tags invalidate a consumer when its read timing
+        // changes even if the source currently has identical pixels.
+        if (input.current) {
+            signing.signature = StaticHashMix(signing.signature, source.frame_signature);
+        }
+        if (input.previous) {
+            signing.signature = StaticHashMix(signing.signature, 2u);
+            signing.signature = StaticHashMix(signing.signature, source.last_signature);
+        }
+    }
+}
+
+bool StaticSubgraphCache::reusable(const Target& target)
+{
+    return target.cacheable && target.pinned && target.rendered_once &&
+           target.frame_signature == target.last_signature;
+}
+
+void StaticSubgraphCache::decideSkips(std::span<uint8_t> out_skip)
+{
     uint64_t skipped = 0;
     uint64_t executed = 0;
-    for (std::size_t pass = 0; pass < count; ++pass) {
+    for (std::size_t pass = 0; pass < out_skip.size(); ++pass) {
         const auto index = m_pass_target[pass];
         if (index == kNoTarget) {
             ++executed;
             continue;
         }
-        auto& target = m_targets[index];
-        const bool reusable = target.cacheable && target.pinned && target.rendered_once &&
-                              target.frame_signature == target.last_signature;
-        out_skip[pass] = reusable ? uint8_t { 1 } : uint8_t { 0 };
-        if (reusable)
+        const bool reuse = reusable(m_targets[index]);
+        out_skip[pass] = reuse ? uint8_t { 1 } : uint8_t { 0 };
+        if (reuse)
             ++skipped;
         else
             ++executed;
     }
+    m_stats.skipped_passes += skipped;
+    m_stats.executed_passes += executed;
+}
 
-    m_pending_delayed_inputs = false;
-    if (m_has_delayed_inputs) {
-        for (const auto group : m_plan_order) {
-            for (const auto index : m_signature_groups[group].targets) {
-                for (const auto& input : m_targets[index].inputs) {
-                    const auto& source = m_targets[input.target];
-                    if (input.previous && source.frame_signature != source.last_signature)
-                        m_pending_delayed_inputs = true;
-                }
-            }
+bool StaticSubgraphCache::previousInputChanged(const Target& target) const
+{
+    for (const auto& input : target.inputs) {
+        const auto& source = m_targets[input.target];
+        if (input.previous && source.frame_signature != source.last_signature) return true;
+    }
+    return false;
+}
+
+bool StaticSubgraphCache::delayedInputChanged() const
+{
+    for (const auto group : m_plan_order) {
+        for (const auto index : m_signature_groups[group].targets) {
+            if (previousInputChanged(m_targets[index])) return true;
         }
     }
-    // Snapshot every sampled source after all consumers have been evaluated.
-    // Unpinned sources are redrawn, but their produced version is still needed
-    // by delayed inputs on the following frame.
+    return false;
+}
+
+void StaticSubgraphCache::commitSignatures()
+{
     for (const auto group : m_plan_order) {
         for (const auto index : m_signature_groups[group].targets) {
             auto& target = m_targets[index];
@@ -439,9 +476,6 @@ void StaticSubgraphCache::Plan(std::span<const StaticPassSample> samples,
             if (target.pinned) target.rendered_once = true;
         }
     }
-
-    m_stats.skipped_passes += skipped;
-    m_stats.executed_passes += executed;
 }
 
 namespace

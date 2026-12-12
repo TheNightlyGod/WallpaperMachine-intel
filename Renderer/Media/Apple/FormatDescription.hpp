@@ -1,6 +1,7 @@
 // Turns what a container reader reports about a video track into what
 // VideoToolbox needs to decode it: a CMVideoFormatDescription carrying the
-// codec's configuration record, the colour description, and the pixel format
+// codec's configuration record, the colour description, any HDR mastering
+// display / content light level metadata (`mdcv` / `clli`), and the pixel format
 // the decoded frames should arrive in. This is the Apple side of the
 // container readers: ObjC++ over Core Media, written from Apple's headers and
 // the codec bindings (ISO/IEC 14496-15, the AV1 and VP9 ISO-BMFF bindings).
@@ -30,6 +31,30 @@ enum class ChromaSubsampling : std::uint8_t { Unknown, Yuv420, Yuv422, Yuv444, M
 /// in WebM, from the first key frame's header). `Unknown` when it says nothing,
 /// which callers treat as 4:2:0.
 ChromaSubsampling ChromaSubsamplingOf(const VideoStreamInfo& info, const Vp9FrameHeader* vp9);
+
+/// How a stream is decoded: its decoder and bit depth, or why this Mac cannot
+/// decode it.
+struct CodecChoice {
+    /// The CMVideoCodecType ('avc1', 'hvc1', 'av01', 'vp09').
+    std::uint32_t codecType { 0 };
+    /// 8 or 10.
+    std::uint8_t bitDepth { 8 };
+    /// What this Mac cannot decode ("VP8 video", "4:2:2 chroma video"), reported
+    /// after `kFormatNotSupported`; the other fields then say nothing. Empty only
+    /// means nothing about the codec, chroma, depth or decoder rules the stream
+    /// out: a damaged or missing record surfaces when the stream is described,
+    /// reported as damage rather than as a refusal.
+    std::string refusal;
+};
+
+/// The decoder the stream's sample entry names, the chroma layout and bit depth
+/// it states (`vp9` as for ChromaSubsamplingOf), and whether this Mac has the
+/// decoder, refused in that order: VP8 or an unknown codec, 4:2:2 or 4:4:4
+/// chroma, a depth other than 8 and 10, no decoder (VP9 registers VideoToolbox's
+/// supplemental decoder once; AV1 needs hardware decoding). Those rules are all
+/// it checks: a stream it lets through can still have a damaged or missing
+/// record, which MakeStreamFormat finds when it describes the stream.
+CodecChoice ChooseCodec(const VideoStreamInfo& info, const Vp9FrameHeader* vp9);
 
 /// An owned CMVideoFormatDescriptionRef. Move only.
 class FormatDescription {

@@ -3,7 +3,8 @@ import XCTest
 @testable import WallpaperMachine
 
 /// A library moved to another disk: SteamCMD, its home and the sign-in it restores stay beside the
-/// saved sign-in, and only what it fetches goes to the library's disk.
+/// saved sign-in, and only what it fetches goes to the library's disk. The shared assets' depot is
+/// looked for in the folder SteamCMD names only when that lies inside the run's own folders.
 @MainActor
 final class DownloaderStorageTests: DownloaderTestCase {
   func testDownloadToALibraryOnAnotherDiskKeepsSteamCMDsHomeBesideTheSignIn() async throws {
@@ -49,5 +50,31 @@ final class DownloaderStorageTests: DownloaderTestCase {
                    "what it fetches is on the library's disk")
     try assertNoStaging(in: root)
     try assertNoStaging(in: drive)
+  }
+
+  func testDepotLinesNameTheirFolder() throws {
+    let staging = URL(fileURLWithPath: "/tmp/run/staging", isDirectory: true)
+    let content = URL(fileURLWithPath: "/Volumes/Library/run", isDirectory: true)
+    let windowsStyle = WorkshopDownloader.depotFolders(
+      reported: #"/tmp/run/staging/sub\steamapps\content\app_431960\depot_431961"#,
+      staging: staging, content: content)
+    XCTAssertEqual(
+      windowsStyle.first?.resolvingSymlinksInPath().path,
+      URL(fileURLWithPath: "/tmp/run/staging/sub/steamapps/content/app_431960/depot_431961")
+        .resolvingSymlinksInPath().path,
+      "The folder SteamCMD names comes first, whichever separators it prints")
+    // What SteamCMD for macOS prints: the real path of its folder, then backslashes.
+    let printed = WorkshopDownloader.depotFolders(
+      reported: #"/private/tmp/run/staging\steamapps\content\app_431960\depot_431961"#,
+      staging: staging, content: content)
+    XCTAssertEqual(printed.count, 4, "The reported folder is one of the expected ones, listed once")
+    XCTAssertEqual(
+      printed.first?.resolvingSymlinksInPath().path,
+      staging.appendingPathComponent("steamapps/content/app_431960/depot_431961").resolvingSymlinksInPath().path)
+    for outside in ["/Users/someone/Desktop", "/tmp/run/staging/../elsewhere", "/tmp/run/staging"] {
+      let folders = WorkshopDownloader.depotFolders(reported: outside, staging: staging, content: content)
+      XCTAssertEqual(folders.count, 4, "\(outside) is not inside this run's own folders")
+      XCTAssertTrue(folders.allSatisfy { $0.path.hasSuffix("steamapps/content/app_431960/depot_431961") })
+    }
   }
 }

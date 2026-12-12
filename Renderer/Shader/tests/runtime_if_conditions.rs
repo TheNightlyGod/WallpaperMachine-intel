@@ -111,8 +111,8 @@ fn preprocessor_expressions_evaluate_or_fail_as_before() {
     assert!(taken("!UNDEFINED_NAME", &[]));
     assert!(!taken("g_RuntimeName > 1", &[]));
     // Expressions made of preprocessor tokens that were refused stay refused: unbalanced
-    // parentheses, `defined`, arithmetic (division by zero included), float literals.
-    for expr in ["(TYPE == 1", "TYPE == 1)", "defined(A) && B > 2", "TYPE / 0", "1 +", "GAIN <= 2.5", "TYPE ? 1 : 0"] {
+    // parentheses, invalid `defined`, arithmetic (division by zero included), float literals.
+    for expr in ["(TYPE == 1", "TYPE == 1)", "defined() && B > 2", "TYPE / 0", "1 +", "GAIN <= 2.5", "TYPE ? 1 : 0"] {
         let e = preprocess(&format!("#if {expr}\nT\n#endif\n"), &[("TYPE", "1"), ("A", "1"), ("B", "3"), ("GAIN", "2.5")]).expect_err(expr);
         assert!(e.contains("#if expression is unsupported"), "{expr}: {e}");
     }

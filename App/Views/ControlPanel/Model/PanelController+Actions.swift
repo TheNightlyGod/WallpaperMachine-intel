@@ -95,14 +95,14 @@ extension PanelController {
 
   // MARK: Id resolvers
 
-  /// `id` if it is an installed wallpaper, else the refusal every action gives for a tile that
-  /// vanished while the user looked at it.
+  /// `id` resolved to the bridge's exact UTF-8 spelling if it is an installed wallpaper, else the
+  /// refusal every action gives for a tile that vanished while the user looked at it.
   func installedWallpaperID(_ id: String) throws -> String {
-    guard store.librarySnapshot.wallpapers.contains(where: { $0.id == id }) else {
+    guard let canonical = store.installedWallpaperID(id) else {
       throw WallpaperActionError(
         message: L("This wallpaper is no longer installed. Refresh your library."))
     }
-    return id
+    return canonical
   }
 
   /// The most wallpapers one batch action (Trash, a playlist, a collection) takes.
@@ -114,21 +114,34 @@ extension PanelController {
     WallpaperActionError(message: L("Select at most \(batchLimit) wallpapers at a time."))
   }
 
-  /// The distinct installed ids of `ids`, in request order. Empty is invalid, more than
-  /// `batchLimit` is refused with the limit, and any id that is not installed refuses the whole
-  /// batch.
+  /// The distinct installed ids of `ids`, in request order, resolved to the bridge's exact UTF-8
+  /// spelling. Empty is invalid, more than `batchLimit` is refused with the limit, and any id that
+  /// is not installed refuses the whole batch.
   func installedWallpaperIDs(_ ids: [String]) throws -> [String] {
     guard !ids.isEmpty else { throw InvalidControlValue() }
     guard ids.count <= Self.batchLimit else { throw Self.batchTooLarge() }
-    let installed = Set(store.librarySnapshot.wallpapers.map(\.id))
-    var seen = Set<String>()
-    let distinct = ids.filter { seen.insert($0).inserted }
-    guard distinct.allSatisfy(installed.contains) else {
-      throw WallpaperActionError(
-        message: String(
-          localized: "Some selected wallpapers are no longer installed. Refresh your library."))
+    let wallpapers = store.librarySnapshot.wallpapers
+    var exactByUTF8: [[UInt8]: String] = [:]
+    var byCanonical: [String: String] = [:]
+    exactByUTF8.reserveCapacity(wallpapers.count)
+    byCanonical.reserveCapacity(wallpapers.count)
+    for entry in wallpapers {
+      let bytes = Array(entry.id.utf8)
+      if exactByUTF8[bytes] == nil { exactByUTF8[bytes] = entry.id }
+      if byCanonical[entry.id] == nil { byCanonical[entry.id] = entry.id }
     }
-    return distinct
+    var seen = Set<String>()
+    var resolved: [String] = []
+    resolved.reserveCapacity(ids.count)
+    for id in ids {
+      guard let canonical = exactByUTF8[Array(id.utf8)] ?? byCanonical[id] else {
+        throw WallpaperActionError(
+          message: String(
+            localized: "Some selected wallpapers are no longer installed. Refresh your library."))
+      }
+      if seen.insert(canonical).inserted { resolved.append(canonical) }
+    }
+    return resolved
   }
 
   /// The display a per-display action means: `displayID`, or the target display when it names

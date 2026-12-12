@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use crate::{
     actor::state::BridgeActorState,
-    api::{BridgeBuilder, BridgeDisplaySettingsRow, BridgeWallpaperEntry},
+    api::{
+        BridgeBuilder, BridgeDisplaySettingsRow, BridgeError, BridgeWallpaperEntry, WallpaperBridge,
+    },
     config::{AppConfig, SerializedSelector, WallpaperConfig},
     engine::{EngineFacade, LoadJournal},
     project::ProjectModel,
@@ -18,6 +20,7 @@ pub(crate) struct ReadPropertyPreviewMark {
     pub wallpaper_id: String,
 }
 pub(crate) struct ReadRememberedRows;
+pub(crate) struct ReadRepairsIdle;
 
 #[derive(Debug)]
 pub(crate) struct DraftConfigObservation {
@@ -36,6 +39,12 @@ pub(crate) fn with_journal<E: EngineFacade>(
 ) -> BridgeBuilder<E> {
     builder.journal_for_tests = Some(journal);
     builder
+}
+
+impl WallpaperBridge {
+    pub(crate) async fn operation_repairs_idle_for_test(&self) -> Result<bool, BridgeError> {
+        self.actor.ask(ReadRepairsIdle).await
+    }
 }
 
 pub(crate) fn initial_operation_state(

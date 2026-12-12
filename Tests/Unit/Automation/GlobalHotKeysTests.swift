@@ -17,6 +17,25 @@ final class GlobalHotKeysTests: XCTestCase {
             "Return is a shortcut key, the keypad's Enter is not")
     }
 
+    func testTabIsAShortcutKeyWithOptionOrControlButNeverWithCommand() throws {
+        let optionTab = try GlobalHotKeys.hotKey(keyCode: UInt16(kVK_Tab), modifierFlags: [.option])
+        XCTAssertEqual(optionTab.keyCode, UInt32(kVK_Tab))
+        XCTAssertEqual(optionTab.modifiers, UInt32(optionKey))
+        XCTAssertEqual(optionTab.label, "⌥⇥")
+        XCTAssertEqual(try GlobalHotKeys.hotKey(keyCode: UInt16(kVK_Tab), modifierFlags: [.control, .shift]).label, "⌃⇧⇥")
+        for flags: NSEvent.ModifierFlags in [[.command], [.command, .shift], [.command, .option], [.command, .control]] {
+            XCTAssertThrowsError(
+                try GlobalHotKeys.hotKey(keyCode: UInt16(kVK_Tab), modifierFlags: flags),
+                "⌘Tab is the system's app switcher whatever else is held"
+            ) { error in
+                XCTAssertEqual(error.localizedDescription,
+                               String(localized: "macOS keeps ⌘Tab for switching apps. Hold ⌥ or ⌃ with Tab instead."))
+            }
+        }
+        XCTAssertThrowsError(try GlobalHotKeys.hotKey(keyCode: UInt16(kVK_Tab), modifierFlags: []), "Tab alone moves the focus")
+        XCTAssertThrowsError(try GlobalHotKeys.hotKey(keyCode: UInt16(kVK_Tab), modifierFlags: [.shift]))
+    }
+
     func testEveryF13ToF20StandsAloneAndNoOtherKeyDoes() throws {
         for key in [kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20] {
             XCTAssertNoThrow(try GlobalHotKeys.hotKey(keyCode: UInt16(key), modifierFlags: []), "key \(key)")

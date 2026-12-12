@@ -6,6 +6,8 @@ extension InspectorOptions {
     var titles = ResolvedDisplayTitles(names: [:])
     /// Measured files and folders, by property id.
     var assets: [String: PanelPropertyAsset] = [:]
+    /// Explicitly user-approved custom `usershortcut` bindings for this wallpaper, by property id.
+    var approvedShortcuts: [String: ApprovedUserShortcutBinding] = [:]
     /// Why choosing a path failed, by property id.
     var pathErrors: [String: String] = [:]
     /// Text typed into a property and not committed, by property id.
@@ -20,6 +22,9 @@ extension InspectorOptions {
     var nativePlayerDisplays: Set<UInt32> = []
     /// The frame-rate ceiling in force and the setting that sets it.
     var frameRateCeiling: FrameRateCeiling?
+    /// Global preferred render scale and scene quality from Performance settings.
+    var globalRenderScale: Float = 1.0
+    var globalSceneQuality: BridgeSceneQuality = .wallpaperEngineDefault
     var isLocked = false
     /// The language the rows are worded in; the panel's own when nil.
     var locale: PanelLocale?
@@ -49,7 +54,11 @@ extension InspectorOptions {
       engineOptions: value.engineOptions.map { options in
         options.rows.filter(\.enabled).map { engineRow($0, filters: options.imageFilters, inputs: inputs) }
       },
-      engineHiddenModified: value.engineOptions?.rows.contains { !$0.enabled && $0.modified } ?? false)
+      engineHiddenModified: value.engineOptions?.rows.contains { !$0.enabled && $0.modified } ?? false,
+      renderScaleOverride: value.renderScaleOverride,
+      sceneQualityOverride: value.sceneQualityOverride,
+      globalRenderScale: inputs.globalRenderScale,
+      globalSceneQuality: inputs.globalSceneQuality)
   }
 
   private static func displayRow(_ row: BridgeDisplayConfigRow, inputs: Inputs) -> DisplayRow {
@@ -60,7 +69,8 @@ extension InspectorOptions {
       frameRate: Int(row.targetFps), maximumFrameRate: Int(row.maxFps),
       position: Position(x: row.framing.panX, y: row.framing.panY),
       isDrawnByNativePlayer: physicalID.map { inputs.nativePlayerDisplays.contains($0) } ?? false,
-      frameRateLimit: inputs.frameRateCeiling?.limiting(saved: Int(row.targetFps)))
+      frameRateLimit: inputs.frameRateCeiling?.limiting(saved: Int(row.targetFps)),
+      hasStagedChanges: row.staged)
   }
 
   @MainActor
@@ -92,13 +102,17 @@ extension InspectorOptions {
           step: metadata.flatMap { $0.step > 0 ? $0.step : nil } ?? (metadata == nil ? 0.01 : nil),
           precision: Int(metadata?.precision ?? 0)))
     case .combo:
-      let choices = property.comboOptions.enumerated().map { index, option in
-        PropertyRow.Choice(
-          id: index, label: PropertyLabels.choiceLabel(option.label, locale: locale),
-          value: option.value)
+      if UserShortcutDescriptor.isUserShortcut(property) {
+        control = .userShortcut(userShortcutState(property: property, shown: shown, inputs: inputs))
+      } else {
+        let choices = property.comboOptions.enumerated().map { index, option in
+          PropertyRow.Choice(
+            id: index, label: PropertyLabels.choiceLabel(option.label, locale: locale),
+            value: option.value)
+        }
+        control = .choice(
+          selection: choices.first { $0.value == shown }?.value, choices: choices)
       }
-      control = .choice(
-        selection: choices.first { $0.value == shown }?.value, choices: choices)
     case .color:
       if case .colorRgb(let red, let green, let blue) = shown {
         control = .color(red: red, green: green, blue: blue)
@@ -132,7 +146,8 @@ extension InspectorOptions {
       id: property.id, control: control,
       name: label.text.isEmpty ? locale.string("Unnamed option") : label.text, label: label,
       isModified: property.dirty || draft != nil || pending != nil, isDirty: property.dirty,
-      canRestoreDefault: property.defaultValue != .empty)
+      canRestoreDefault: property.defaultValue != .empty,
+      isStaged: property.staged || draft != nil || pending != nil)
   }
 
   private static func pathState(_ property: BridgePropertyDescriptor, inputs: Inputs)
@@ -143,6 +158,36 @@ extension InspectorOptions {
       acceptedTypes: PanelPropertyAsset.filter(for: property.fileFilter).allowedExtensions.sorted(),
       error: inputs.pathErrors[property.id], isManaged: property.assetManaged,
       isMissing: property.assetMissing, sourcePath: property.assetSourcePath)
+  }
+
+  private static func userShortcutState(
+    property: BridgePropertyDescriptor, shown: BridgePropertyValue, inputs: Inputs
+  ) -> PropertyRow.UserShortcutState {
+    let raw = Self.string(shown)
+    switch raw {
+    case "":
+      return .init(selection: .none)
+    case SystemMediaCommand.togglePlayPause.rawValue:
+      return .init(selection: .mediaPlayPause)
+    case SystemMediaCommand.nextTrack.rawValue:
+      return .init(selection: .mediaNext)
+    case SystemMediaCommand.previousTrack.rawValue:
+      return .init(selection: .mediaPrevious)
+    default:
+      // Never display an unapproved author-supplied `app:` or `shortcut:` value as bound.
+      if let target = UserShortcutTarget(rawValue: raw),
+         let approved = inputs.approvedShortcuts[property.id],
+         approved.target == target
+      {
+        switch target {
+        case .application(let bundleID):
+          return .init(selection: .application(bundleID: bundleID, displayName: approved.displayName ?? bundleID))
+        case .shortcut(let name):
+          return .init(selection: .shortcut(name: name))
+        }
+      }
+      return .init(selection: .none)
+    }
   }
 
   private static func string(_ value: BridgePropertyValue) -> String {

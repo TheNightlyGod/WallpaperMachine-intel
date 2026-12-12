@@ -1,9 +1,9 @@
+import Observation
 import XCTest
 @testable import WallpaperMachine
 
-/// The real FSEvents stream, as `UserAssetStore` uses it: one notification per settled
-/// burst, a further one for a later change, nothing after `stop()`, and no wake-up at all
-/// while the folder is idle.
+/// The real FSEvents stream: one notification per settled burst, no wake-up while idle or
+/// after `stop()`, and a fresh watch at a linked folder's new path after an ancestor moves.
 ///
 /// Every measurement is taken against a baseline captured once the stream has been running
 /// for a moment. A stream started in the same instant a folder is created can report that
@@ -77,6 +77,44 @@ final class DirectoryWatcherTests: XCTestCase {
         try FileManager.default.removeItem(at: folder.appendingPathComponent("doomed.png"))
         settle(window)
         XCTAssertEqual(counter.value, 1)
+    }
+
+    @MainActor
+    func testLinkedFolderRebindsAfterAncestorRenameAndReportsSubsequentEdits() async throws {
+        let files = FileManager.default
+        let parent = folder.appendingPathComponent("Original", isDirectory: true)
+        let source = parent.appendingPathComponent("Wallpapers", isDirectory: true)
+        try files.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data([1]).write(to: source.appendingPathComponent("sky.mp4"))
+
+        let coordinator = LinkedFolderCoordinator(
+            store: LinkedFolderStore(file: folder.appendingPathComponent("Links.json")),
+            notifications: NotificationCenter())
+        coordinator.installedIDs = { ["local-sky.mp4"] }
+        coordinator.start()
+        defer { coordinator.stop() }
+        _ = try await coordinator.add(source, library: folder.appendingPathComponent("Library"),
+                                      support: folder.appendingPathComponent("Support"))
+        await coordinator.waitForIdle()
+        XCTAssertEqual(coordinator.folders.first?.record.entries.first?.stamp.size, 1)
+        try await Task.sleep(for: .seconds(window))
+
+        let renamed = folder.appendingPathComponent("Renamed", isDirectory: true)
+        let movedSource = renamed.appendingPathComponent("Wallpapers", isDirectory: true)
+        let rebound = expectation(description: "the link follows its renamed parent")
+        withObservationTracking { _ = coordinator.folders } onChange: { rebound.fulfill() }
+        try files.moveItem(at: parent, to: renamed)
+        await fulfillment(of: [rebound], timeout: 5)
+        await coordinator.waitForIdle()
+        XCTAssertEqual(coordinator.folders.first?.path, movedSource.resolvingSymlinksInPath().standardizedFileURL.path)
+        try await Task.sleep(for: .seconds(window))
+
+        let edited = expectation(description: "the rebound watcher notices a later edit")
+        withObservationTracking { _ = coordinator.folders } onChange: { edited.fulfill() }
+        try Data([1, 2]).write(to: movedSource.appendingPathComponent("sky.mp4"))
+        await fulfillment(of: [edited], timeout: 5)
+        await coordinator.waitForIdle()
+        XCTAssertEqual(coordinator.folders.first?.record.entries.first?.stamp.size, 2)
     }
 
     func testAnIdleFolderNeverNotifies() throws {

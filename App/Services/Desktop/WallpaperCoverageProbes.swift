@@ -66,6 +66,11 @@ final class WallpaperCoverageProbes {
         Set(probes.filter { !$0.value.occlusionState.contains(.visible) }.map(\.key))
     }
 
+    /// A missing probe gives no information about the working area.
+    func occlusionState(on displayID: UInt32) -> NSWindow.OcclusionState? {
+        probes[displayID]?.occlusionState
+    }
+
     /// The working area inset by `edgeMargin`, or nil when nothing would remain.
     static func probeFrame(for visibleFrame: NSRect, margin: CGFloat = edgeMargin) -> NSRect? {
         let frame = visibleFrame.insetBy(dx: margin, dy: margin)

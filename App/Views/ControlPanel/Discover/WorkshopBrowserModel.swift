@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 
@@ -6,9 +7,10 @@ import Observation
 ///
 /// Steam does the searching, sorting and filtering, and `WorkshopStore` keeps what was last asked
 /// for, so a reopened panel shows it again. What lives here is the *draft*: what the controls hold
-/// before a search commits it. It is seeded from the store once, when the model is made, and never
-/// reseeded, so a result arriving cannot overwrite what the person is typing. Only a search commits
-/// it; typing alone does not search except by the rules of `WorkshopSearchTrigger`.
+/// before a search commits it. It is seeded from the store when the model is made, and again only
+/// by Back, which brings a list back with the search it was shown with, so a result arriving cannot
+/// overwrite what the person is typing. Only a search commits it; typing alone does not search
+/// except by the rules of `WorkshopSearchTrigger`.
 ///
 /// Every control starts its action through `controller.launch` under a key, so it can disable itself
 /// while the action is pending. A search, a page and a list use `.latestWins`: the newest value is the
@@ -31,9 +33,12 @@ final class WorkshopBrowserModel {
   var foldedFilterGroups: Set<String> = []
   /// What the jump field holds: the page on show until the person types another.
   var pageText = "1"
-  /// Bumped whenever the grid should go back to the top: another list, an author, a collection,
-  /// Back, another page.
+  /// Bumped whenever the grid should move: to the top for another list, an author, a collection or
+  /// another page, and back to where it was for Back.
   private(set) var scrollEpoch = 0
+  /// Where the latest move goes, in points from the grid's top, until a grid takes it: the one on
+  /// screen as it lands, or else the next one made (Back from a list that had no tiles).
+  @ObservationIgnored private var scrollTarget: Double?
   /// Loads the stills and the animations of the tiles.
   let previews: WorkshopPreviewCoordinator
 
@@ -43,14 +48,16 @@ final class WorkshopBrowserModel {
     /// No item's comments are held or being read.
     case idle
     case loading(itemID: String)
-    case loaded(itemID: String, thread: WorkshopComments)
+    case loaded(
+      itemID: String, thread: WorkshopComments, nextStart: Int, hasMore: Bool,
+      isLoadingMore: Bool = false, loadMoreError: String? = nil)
     case failed(itemID: String, message: String)
 
     /// The item these comments belong to; nil when idle.
     var itemID: String? {
       switch self {
       case .idle: nil
-      case .loading(let id), .loaded(let id, _), .failed(let id, _): id
+      case .loading(let id), .loaded(let id, _, _, _, _, _), .failed(let id, _): id
       }
     }
   }
@@ -63,9 +70,19 @@ final class WorkshopBrowserModel {
   /// Opens an address outside the app instead of `DesktopActions.current`, which `ExternalLink`
   /// uses while this is nil; a test that checks the address sets it.
   @ObservationIgnored var openURL: (@MainActor (URL) -> Bool)?
+  /// Copies a link to the clipboard; tests replace it so they never touch the system pasteboard.
+  @ObservationIgnored var copyURL: @MainActor (URL) -> Void = { url in
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(url.absoluteString, forType: .string)
+  }
   @ObservationIgnored private var pendingSearch: Task<Void, Never>?
   @ObservationIgnored private var scrollReport: Task<Void, Never>?
-  @ObservationIgnored private var lastScrollOffset: Double?
+  @ObservationIgnored private var commentsTask: Task<Void, Never>?
+  @ObservationIgnored private var commentsGeneration: UInt64 = 0
+  /// Where the grid was last seen, in points from its top: what an author or a collection opened
+  /// from it leaves for Back to return to.
+  @ObservationIgnored private(set) var scrollOffset: Double = 0
+  @ObservationIgnored private var hasUnreportedScroll = false
   /// The grid's offset was restored from the last window, once.
   @ObservationIgnored private(set) var restoredScroll = false
   /// Whether this launch has read the signed-in account's subscriptions for the tiles' marks,
@@ -176,6 +193,70 @@ final class WorkshopBrowserModel {
     search()
   }
 
+  /// Turns the client-side Hide installed filter on or off without sending a new Steam query.
+  func setHideInstalled(_ hide: Bool) {
+    guard filters.hideInstalled != hide else { return }
+    filters.hideInstalled = hide
+  }
+
+  /// Toggles a tag clicked in the Workshop inspector: a normal click toggles it as a required tag
+  /// and an Option-click toggles it as an excluded tag.
+  func toggleTagFromInspector(_ tag: String, exclude: Bool) {
+    let canonical = WorkshopFilterCatalog.canonicalTag(tag)
+    guard !canonical.isEmpty else { return }
+    let current = filters.chipSelection(canonical)
+    if exclude {
+      setChip(canonical, current == .excluded ? .plain : .excluded)
+    } else {
+      setChip(canonical, current == .required ? .plain : .required)
+    }
+  }
+
+  /// Items on the current page after applying the client-side Hide installed filter. Direct item
+  /// lookups and collections are never hidden.
+  func visibleItems(in browse: WorkshopBrowseState) -> [WorkshopItem] {
+    guard filters.hideInstalled, !browse.isLookup else { return browse.items }
+    return browse.items.filter { $0.isCollection || !controller.mediaLibraryContains($0.id) }
+  }
+
+  /// Removable active filter chips for `ActiveFilterChipsBar`, matching every active filter
+  /// counted by `filterCount`.
+  var activeFilterChips: [ActiveFilterChip] {
+    var chips: [ActiveFilterChip] = []
+    if filters.hideInstalled {
+      chips.append(
+        ActiveFilterChip(id: "hide-installed", title: L("Hide installed"), tone: .included) {
+          [weak self] in self?.setHideInstalled(false)
+        })
+    }
+    let defaults = WorkshopFilterDraft.defaultExcludedTags
+    for tag in filters.tags {
+      chips.append(
+        ActiveFilterChip(
+          id: "req-\(tag)", title: WorkshopFilterCatalog.displayName(for: tag), tone: .included
+        ) { [weak self] in
+          if defaults.contains(tag) {
+            self?.setChip(tag, .excluded)
+          } else {
+            self?.setRequired(tag, false)
+          }
+        })
+    }
+    for tag in defaults where !filters.excludedTags.contains(tag) && !filters.tags.contains(tag) {
+      chips.append(
+        ActiveFilterChip(
+          id: "inc-\(tag)", title: WorkshopFilterCatalog.displayName(for: tag), tone: .included
+        ) { [weak self] in self?.setIncluded(tag, false) })
+    }
+    for tag in filters.excludedTags where !defaults.contains(tag) {
+      chips.append(
+        ActiveFilterChip(
+          id: "exc-\(tag)", title: WorkshopFilterCatalog.displayName(for: tag), tone: .excluded
+        ) { [weak self] in self?.setIncluded(tag, true) })
+    }
+    return chips
+  }
+
   func resetChips(in section: WorkshopFilterCatalog.Section) {
     filters.resetChips(in: section)
     search()
@@ -191,10 +272,12 @@ final class WorkshopBrowserModel {
     search()
   }
 
-  /// **Clear**: no required tag, the defaults excluded, and a search.
+  /// **Clear**: no required tag, the defaults excluded, Hide installed off, and a search when
+  /// server-side tag filters changed.
   func clearFilters() {
+    let hadServerFilters = filters.serverFilterCount > 0
     filters.clear()
-    search()
+    if hadServerFilters { search() }
   }
 
   /// **Clear search and filters** and **Clear search**: the text goes too, and the filters return to
@@ -239,29 +322,45 @@ final class WorkshopBrowserModel {
     }
   }
 
-  /// **More by this author**: the author's wallpapers, with Back returning here. Needs an author
-  /// whose SteamID is known.
+  /// **More by this author**: the author's wallpapers, with Back returning here as it was left.
+  /// Needs an author whose SteamID is known.
   func openAuthor(of item: WorkshopItem) {
     guard let id = item.authorProfileID else { return }
+    let offset = scrollOffset
     scrollToTop()
     controller.launch(PanelActionCoordinator.key("workshopCreator", id: id)) { [controller] in
-      try await controller.openWorkshopAuthor(id: id, name: item.creator)
+      try await controller.openWorkshopAuthor(id: id, name: item.creator, leavingAt: offset)
     }
   }
 
-  /// Opens a collection's wallpapers. A collection is a list, never a download.
+  /// Opens a collection's wallpapers, with Back returning here as it was left. A collection is a
+  /// list, never a download.
   func openCollection(_ item: WorkshopItem) {
+    let offset = scrollOffset
     scrollToTop()
     controller.launch(PanelActionCoordinator.key("workshopCollection", id: item.id)) {
       [controller] in
-      try await controller.openWorkshopCollection(id: item.id, title: item.title)
+      try await controller.openWorkshopCollection(id: item.id, title: item.title, leavingAt: offset)
     }
   }
 
-  func goBack() {
-    scrollToTop()
-    controller.launch(PanelActionCoordinator.key("workshopBack")) { [controller] in
-      try await controller.workshopGoBack()
+  /// Back. A list kept whole comes back at once with its tiles, page, selection and place in the
+  /// grid; one read again starts at the top. Either way the draft takes the search, sort and
+  /// filters the list comes back with.
+  @discardableResult
+  func goBack() -> Task<Void, Never> {
+    pendingSearch?.cancel()
+    pendingSearch = nil
+    return controller.launch(PanelActionCoordinator.key("workshopBack")) { [controller, weak self] in
+      let offset = try await controller.workshopGoBack()
+      guard let self else { return }
+      let workshop = controller.workshop
+      text = workshop.searchText
+      sort = workshop.sort
+      filters = WorkshopFilterDraft(
+        tags: workshop.tags, excludedTags: workshop.excludedTags,
+        hideInstalled: filters.hideInstalled)
+      scroll(to: offset ?? 0)
     }
   }
 
@@ -296,7 +395,18 @@ final class WorkshopBrowserModel {
     }
   }
 
-  func scrollToTop() { scrollEpoch &+= 1 }
+  func scrollToTop() { scroll(to: 0) }
+
+  private func scroll(to offset: Double) {
+    scrollTarget = offset
+    scrollEpoch &+= 1
+  }
+
+  /// Where the latest move of the grid goes, once: the grid that takes it goes there.
+  func takeScrollTarget() -> Double? {
+    defer { scrollTarget = nil }
+    return scrollTarget
+  }
 
   // MARK: Tiles
 
@@ -348,6 +458,21 @@ final class WorkshopBrowserModel {
     }
   }
 
+  /// **Download missing** on Your favorites.
+  func downloadFavorites() {
+    controller.launch(PanelActionCoordinator.key("workshopDownloadFavorites")) { [controller] in
+      try await controller.downloadFavoriteWorkshopItems()
+    }
+  }
+
+  /// **Download missing** inside an open Workshop collection.
+  func downloadCollection(id: String) {
+    controller.launch(PanelActionCoordinator.key("workshopDownloadCollection", id: id)) {
+      [controller] in
+      try await controller.downloadCollectionWorkshopItems(id: id)
+    }
+  }
+
   // MARK: Links
 
   /// **Open on Steam**: the Steam page that lists what is on show.
@@ -360,23 +485,124 @@ final class WorkshopBrowserModel {
     if let url = ExternalLink.workshopItem(id: item.id) { ExternalLink.open(url, using: openURL) }
   }
 
+  /// **Copy link**: copies the item's validated Steam Workshop URL to the clipboard.
+  func copyLink(for item: WorkshopItem) {
+    if let url = ExternalLink.workshopItem(id: item.id), ExternalLink.isAllowed(url) { copyURL(url) }
+  }
+
   // MARK: Leaving and coming back
 
   /// Reads `item`'s newest comments for its inspector, unless they are held already. A newer
   /// selection while Steam answers wins.
-  func loadComments(for item: WorkshopItem) async {
-    if case .loaded(item.id, _) = comments { return }
+  func loadComments(for item: WorkshopItem, force: Bool = false) async {
+    if !force, case .loaded(item.id, _, _, _, _, _) = comments { return }
+    commentsTask?.cancel()
+    commentsTask = nil
+    await fetchComments(for: item)
+  }
+
+  /// **Try again** after comments failed to load: asks Steam again from the start.
+  @discardableResult
+  func retryComments(for item: WorkshopItem) -> Task<Void, Never> {
+    commentsTask?.cancel()
+    let task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      await self.fetchComments(for: item)
+    }
+    commentsTask = task
+    return task
+  }
+
+  /// **Load more comments**: asks Steam for the next page and appends unique comments in place.
+  @discardableResult
+  func requestMoreComments(for item: WorkshopItem) -> Task<Void, Never> {
+    if case .loaded(item.id, _, _, true, true, _) = comments {
+      return commentsTask ?? Task {}
+    }
+    let task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      await self.loadMoreComments(for: item)
+    }
+    commentsTask = task
+    return task
+  }
+
+  /// Fetches the next page of comments for `item`, appending unique items and stopping cleanly once
+  /// no more remain.
+  func loadMoreComments(for item: WorkshopItem) async {
+    guard case .loaded(item.id, let existing, let nextStart, true, false, _) = comments else {
+      return
+    }
+    commentsGeneration &+= 1
+    let generation = commentsGeneration
+    comments = .loaded(
+      itemID: item.id, thread: existing, nextStart: nextStart, hasMore: true,
+      isLoadingMore: true, loadMoreError: nil)
+    do {
+      let page = try await controller.workshop.comments(for: item, start: nextStart)
+      guard commentsGeneration == generation, comments.itemID == item.id else { return }
+      let merged = Self.appendUnique(page.comments, to: existing.comments)
+      let addedCount = merged.count - existing.comments.count
+      let advancedStart = nextStart + page.comments.count
+      let total = max(page.total, merged.count)
+      let hasMore = !page.comments.isEmpty && addedCount > 0 && advancedStart < total
+      comments = .loaded(
+        itemID: item.id, thread: WorkshopComments(total: total, comments: merged),
+        nextStart: advancedStart, hasMore: hasMore)
+    } catch is CancellationError {
+      if commentsGeneration == generation, comments.itemID == item.id {
+        comments = .loaded(
+          itemID: item.id, thread: existing, nextStart: nextStart, hasMore: true,
+          isLoadingMore: false, loadMoreError: nil)
+      }
+    } catch {
+      guard commentsGeneration == generation, comments.itemID == item.id else { return }
+      comments = .loaded(
+        itemID: item.id, thread: existing, nextStart: nextStart, hasMore: true,
+        isLoadingMore: false, loadMoreError: error.localizedDescription)
+    }
+  }
+
+  private func fetchComments(for item: WorkshopItem) async {
+    commentsGeneration &+= 1
+    let generation = commentsGeneration
     comments = .loading(itemID: item.id)
     do {
-      let thread = try await controller.workshop.comments(for: item)
-      guard comments.itemID == item.id else { return }
-      comments = .loaded(itemID: item.id, thread: thread)
+      let thread = try await controller.workshop.comments(for: item, start: 0)
+      guard commentsGeneration == generation, comments.itemID == item.id else { return }
+      let unique = Self.appendUnique(thread.comments, to: [])
+      let fetchedCount = thread.comments.count
+      let total = max(thread.total, unique.count)
+      let hasMore = fetchedCount > 0 && fetchedCount < total
+      comments = .loaded(
+        itemID: item.id, thread: WorkshopComments(total: total, comments: unique),
+        nextStart: fetchedCount, hasMore: hasMore)
     } catch is CancellationError {
-      if comments.itemID == item.id { comments = .idle }
+      if commentsGeneration == generation, comments.itemID == item.id { comments = .idle }
     } catch {
-      guard comments.itemID == item.id else { return }
+      guard commentsGeneration == generation, comments.itemID == item.id else { return }
       comments = .failed(itemID: item.id, message: error.localizedDescription)
     }
+  }
+
+  /// Appends `incoming` to `existing`, skipping any comment already present by Steam comment id
+  /// (when parsed) or by author, timestamp and body text.
+  private static func appendUnique(
+    _ incoming: [WorkshopComment], to existing: [WorkshopComment]
+  ) -> [WorkshopComment] {
+    var result = existing
+    var seenIDs = Set(existing.compactMap(\.id))
+    for comment in incoming {
+      if let id = comment.id {
+        guard seenIDs.insert(id).inserted else { continue }
+      } else if result.contains(where: {
+        $0.author == comment.author && $0.date == comment.date && $0.text == comment.text
+      }) {
+        continue
+      }
+      result.append(comment)
+    }
+    return result
   }
 
   /// The page appeared: a Workshop that was never loaded starts its first search, whichever way the
@@ -398,7 +624,7 @@ final class WorkshopBrowserModel {
   /// saved sign-in still being restored; with none, or after a failure, the next visit asks again.
   func readSubscriptionsOnce() {
     let session = controller.workshop.steamWebSession
-    if !subscriptionsRead || (session != nil && session != subscriptionsSession) {
+    if !subscriptionsRead || (session != nil && !(session?.hasSameCredentials(as: subscriptionsSession) ?? false)) {
       subscriptionsRead = true
       subscriptionsSession = session
       controller.launch(PanelActionCoordinator.key("workshop-subscriptions")) { [controller, weak self] in
@@ -421,6 +647,8 @@ final class WorkshopBrowserModel {
 
   /// The page went away: every animation is released and the grid's place is stored.
   func pageDisappeared() {
+    commentsTask?.cancel()
+    commentsTask = nil
     previews.releaseAll()
     flushScrollReport()
   }
@@ -438,7 +666,8 @@ final class WorkshopBrowserModel {
   /// hundred times, and once more when the page goes away.
   func scrolled(to offset: Double) {
     guard offset.isFinite, offset >= 0 else { return }
-    lastScrollOffset = offset
+    scrollOffset = offset
+    hasUnreportedScroll = true
     guard scrollReport == nil else { return }
     scrollReport = Task { @MainActor [weak self, sleep] in
       do { try await sleep(.milliseconds(400)) } catch { return }
@@ -451,11 +680,11 @@ final class WorkshopBrowserModel {
   func flushScrollReport() {
     scrollReport?.cancel()
     scrollReport = nil
-    guard let offset = lastScrollOffset else { return }
-    lastScrollOffset = nil
+    guard hasUnreportedScroll else { return }
+    hasUnreportedScroll = false
     // Installed's filters and the other pages' offsets are kept: only this page's offset changes.
     var state = controller.navigation.viewState ?? PanelViewState()
-    state.scroll["discover"] = offset
+    state.scroll["discover"] = scrollOffset
     controller.storeViewState(state)
   }
 }

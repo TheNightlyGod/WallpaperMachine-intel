@@ -25,13 +25,17 @@ final class PanelSettingsResetTests: PanelTestCase {
       let controller = panel.controller
       try await controller.setHidesAfterActivating(true)
       try await controller.setLibraryPreviewsOnHover(true)
+      try await controller.setCarouselAnimatedPreviews(false)
       try controller.setThemeAccent("#ff0000")
       try await controller.setHotKey(.togglePlayback, keyCode: 35, modifierFlags: [.command, .option])
       try await controller.setDesktopCoveredAction(.keepRunning)
       try await controller.setPlaysOnlyOnActiveDisplay(true)
+      try await controller.setHidesWindowsForScreenTime(true)
       try await controller.setOtherAppInFrontAction(.pauseOnBattery)
       controller.playback.addRule(bundleIdentifier: "com.example.game", name: "Game")
       try await controller.setLivePropertyEdits(true)
+      try await controller.setSwitchTransitionStyle(.wipe)
+      try await controller.setSwitchTransitionDuration(1.4)
       try await controller.setConcurrentDownloads(6)
       try await controller.setWorkshopUpdateChecks(false)
       try await controller.setSceneOptimization(false)
@@ -52,13 +56,20 @@ final class PanelSettingsResetTests: PanelTestCase {
       XCTAssertFalse(controller.generalSettings.hidesAfterActivating)
       XCTAssertFalse(controller.generalSettings.playsLibraryPreviewsOnHover)
       XCTAssertFalse(controller.library.playsPreviewsOnHover, "the grid plays every tile again at once")
+      XCTAssertTrue(controller.generalSettings.playsCarouselAnimatedPreviews)
+      XCTAssertNil(
+        panel.defaults.object(forKey: PanelPreferences.carouselAnimatedPreviewsKey),
+        "the default keeps no explicit choice in backups")
       XCTAssertEqual(controller.themePreferences, AppThemePreferences())
       XCTAssertNil(controller.hotKeys.bindings[.togglePlayback])
       XCTAssertEqual(controller.playback.desktopCoveredAction, .pause)
       XCTAssertFalse(controller.playback.playsOnlyOnActiveDisplay)
+      XCTAssertFalse(controller.playback.hidesWindowsForScreenTime)
       XCTAssertEqual(controller.playback.otherAppInFrontAction, .keepRunning)
       XCTAssertTrue(controller.playback.appRules.isEmpty)
       XCTAssertFalse(controller.desktopSettings.livePropertyEdits)
+      XCTAssertEqual(controller.desktopSettings.switchTransitionStyle, .fade)
+      XCTAssertEqual(controller.desktopSettings.switchTransitionDuration, 0.2, accuracy: 1e-9)
       XCTAssertEqual(
         controller.workshop.downloader.maximumConcurrentDownloads,
         WorkshopDownloadManager.defaultConcurrentDownloads)

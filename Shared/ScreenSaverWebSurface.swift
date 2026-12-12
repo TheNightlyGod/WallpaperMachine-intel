@@ -57,6 +57,8 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
   }
   private var pendingRandomReplies = 0
   private var fps: UInt32
+  private var renderScale: Double
+  private var language: String
   private var desiredPaused: Bool
   private(set) var isPaused = false
   private(set) var isReady = false
@@ -78,14 +80,44 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
   /// How long WebKit's own suspend or resume of the page may take before the surface counts as broken.
   private let suspensionWait: Duration = .seconds(15)
   /// Whether the page has an audio listener registered.
-  private var audioSubscribed = false
-  /// Feeds a subscribed page silence while it plays; see `updateSilence()`.
+  private(set) var isAudioSubscribed = false
+  /// Whether the page has at least one media listener registered.
+  private(set) var isMediaSubscribed = false
+  private var mediaIntegrationEnabled: Bool
+  private var audioResponseEnabled: Bool
+  /// True while the host is actively pushing live audio frames; suspends the 1 Hz
+  /// silence heartbeat so it never overwrites live spectrum frames.
+  private var liveAudioActive = false
+  /// Prevents piling up 30 Hz JavaScript evaluations if a slow page falls behind.
+  private var audioDeliveryInFlight = false
+  /// Serializes media deliveries so state changes reach the page in order.
+  private var mediaDeliveryChain: Task<Void, Never>?
+  var onAudioSubscriptionChanged: ((Bool) -> Void)?
+  var onMediaSubscriptionChanged: ((Bool) -> Void)?
+  /// Fired whenever the page finishes loading or resuming into an active (unpaused) state,
+  /// so the host can replay live media state after `_resumePage:` completes.
+  var onBecameActive: (() -> Void)?
+  private enum PendingPointer {
+    case move(x: Double, y: Double)
+    case exit
+  }
+  private var isPointerInside = false
+  private var pointerDeliveryInFlight = false
+  private var pendingPointer: PendingPointer?
+  /// True when the page is live and not paused or pending pause, so hover can safely land.
+  var canDeliverPointer: Bool {
+    isReady && !isStopped && !isPaused && !desiredPaused
+  }
+  /// Feeds a subscribed page silence while it plays without live audio; see `updateSilence()`.
   private var silence: Task<Void, Never>?
   /// How often silence reaches a subscribed page: the desktop's spacing for a quiet stretch.
   static let silenceInterval: Duration = .seconds(1)
 
   init(projectURL: URL, entryFile: String, readAccessURL: URL, size: CGSize,
-       scale: CGFloat, propertiesJSON: String, fps: UInt32, paused: Bool) throws {
+       scale: CGFloat, propertiesJSON: String, fps: UInt32, paused: Bool,
+       renderScale: Double = 1.0,
+       language: String = WebWallpaperProtocol.systemGeneralLanguage,
+       mediaIntegrationEnabled: Bool = false, audioResponseEnabled: Bool = false) throws {
     guard fps > 0 else { throw Failure.invalidProperties }
     guard let entry = WebWallpaperProtocol.canonicalEntryURL(projectURL: projectURL, entryFile: entryFile),
       Self.contains(entry, in: readAccessURL),
@@ -95,7 +127,11 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
     self.projectURL = projectURL.standardizedFileURL.resolvingSymlinksInPath()
     self.readAccessURL = readAccessURL.standardizedFileURL.resolvingSymlinksInPath()
     self.fps = fps
+    self.renderScale = WebWallpaperProtocol.clampedRenderScale(renderScale)
+    self.language = WebWallpaperProtocol.generalLanguage(forTag: language)
     desiredPaused = paused
+    self.mediaIntegrationEnabled = mediaIntegrationEnabled
+    self.audioResponseEnabled = audioResponseEnabled
     properties = try Self.validatedProperties(propertiesJSON, root: self.readAccessURL, project: self.projectURL)
     self.propertiesJSON = propertiesJSON
     let configuration = WKWebViewConfiguration()
@@ -111,7 +147,7 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
     // laid out in the display's device pixels like the desktop page; see `pageZoom` below.
     let seed = WebWallpaperProtocol.Seed(
       framePacing: true, frameLimit: WebWallpaperProtocol.frameLimit(forFPS: fps),
-      screenScale: Double(scale))
+      renderScale: self.renderScale, screenScale: Double(scale), audioGain: 0)
     for script in WebWallpaperProtocol.userScripts(seed: seed) { configuration.userContentController.addUserScript(script) }
     configuration.userContentController.addUserScript(WKUserScript(
       source: Self.denyCaptureScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
@@ -190,16 +226,25 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
     webView.loadFileURL(entryURL, allowingReadAccessTo: readAccessURL)
   }
 
-  func update(propertiesJSON: String, fps: UInt32, paused: Bool) throws {
+  func update(
+    propertiesJSON: String, fps: UInt32, paused: Bool,
+    renderScale: Double? = nil, language: String? = nil
+  ) throws {
     guard !isStopped else { throw CancellationError() }
     guard fps > 0 else { throw Failure.invalidProperties }
-    guard self.propertiesJSON != propertiesJSON || self.fps != fps else {
+    let nextScale = renderScale.map(WebWallpaperProtocol.clampedRenderScale) ?? self.renderScale
+    let nextLanguage = language.map(WebWallpaperProtocol.generalLanguage(forTag:)) ?? self.language
+    guard self.propertiesJSON != propertiesJSON || self.fps != fps
+      || self.renderScale != nextScale || self.language != nextLanguage
+    else {
       setPaused(paused)
       return
     }
     properties = try Self.validatedProperties(propertiesJSON, root: readAccessURL, project: projectURL)
     self.propertiesJSON = propertiesJSON
     self.fps = fps
+    self.renderScale = nextScale
+    self.language = nextLanguage
     desiredPaused = paused
     commitRevision &+= 1
     rebuildDirectories()
@@ -214,13 +259,118 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
     reconcile()
   }
 
+  func setMediaIntegrationEnabled(_ enabled: Bool) {
+    guard mediaIntegrationEnabled != enabled else { return }
+    mediaIntegrationEnabled = enabled
+    if isReady, !isStopped, !isPaused, !desiredPaused {
+      deliverMediaEvents([("status", ["enabled": enabled])])
+    }
+  }
+
+  func setAudioResponseEnabled(_ enabled: Bool) {
+    guard audioResponseEnabled != enabled else { return }
+    audioResponseEnabled = enabled
+    if !enabled {
+      setLiveAudioActive(false)
+    }
+  }
+
+  func setLiveAudioActive(_ active: Bool) {
+    guard liveAudioActive != active else { return }
+    liveAudioActive = active
+    updateSilence()
+  }
+
+  /// Delivers a display-normalized hover move (`0...1`, y down) into the page via the host
+  /// script. `SchedulingWindow` is never ordered into WindowServer, so WebKit's native
+  /// `_simulateMouseMove:` drops events there; synthetic DOM `pointermove` / `mousemove`
+  /// dispatch lands at the exact device-pixel layout (`innerWidth` / `innerHeight`) without
+  /// ordering any window or forwarding clicks or keyboard input. Latest-value coalesced so
+  /// a slow page never piles up JS calls.
+  @discardableResult
+  func deliverPointerMove(normalizedX: Double, normalizedY: Double) -> Bool {
+    guard canDeliverPointer, normalizedX.isFinite, normalizedY.isFinite else { return false }
+    let clampedX = min(max(normalizedX, 0), 1)
+    let clampedY = min(max(normalizedY, 0), 1)
+    isPointerInside = true
+    pendingPointer = .move(x: clampedX, y: clampedY)
+    drainPendingPointerIfNeeded()
+    return true
+  }
+
+  /// Dispatches synthetic `pointerout` / `mouseout` / `pointerleave` / `mouseleave` when the
+  /// cursor leaves the display or the surface pauses.
+  func deliverPointerExit() {
+    guard isPointerInside else { return }
+    isPointerInside = false
+    guard isReady, !isStopped, !isPaused else {
+      pendingPointer = nil
+      return
+    }
+    pendingPointer = .exit
+    drainPendingPointerIfNeeded()
+  }
+
+  private func drainPendingPointerIfNeeded() {
+    guard !pointerDeliveryInFlight, pendingPointer != nil else { return }
+    pointerDeliveryInFlight = true
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer { self.pointerDeliveryInFlight = false }
+      while let next = self.pendingPointer {
+        self.pendingPointer = nil
+        switch next {
+        case .move(let x, let y):
+          guard self.canDeliverPointer else { continue }
+          _ = try? await self.webView.callAsyncJavaScript(
+            WebWallpaperProtocol.deliverPointerScript,
+            arguments: ["x": x, "y": y], in: nil, contentWorld: .page)
+        case .exit:
+          guard self.isReady, !self.isStopped, !self.isPaused else { continue }
+          _ = try? await self.webView.callAsyncJavaScript(
+            WebWallpaperProtocol.deliverPointerExitScript,
+            arguments: [:], in: nil, contentWorld: .page)
+        }
+      }
+    }
+  }
+
+  func deliverMediaEvents(_ events: [(slot: String, payload: [String: Any])]) {
+    guard isReady, !isStopped, !isPaused, !desiredPaused, !events.isEmpty else { return }
+    let encoded: [[String: Any]] = events.map { ["slot": $0.slot, "payload": $0.payload] }
+    let previous = mediaDeliveryChain
+    mediaDeliveryChain = Task { @MainActor [weak self] in
+      await previous?.value
+      guard let self, self.isReady, !self.isStopped, !self.isPaused, !self.desiredPaused else { return }
+      _ = try? await self.webView.callAsyncJavaScript("""
+        for (const item of events)
+          \(WebWallpaperProtocol.hostCall(.deliverMedia, "item.slot", "item.payload"));
+        """, arguments: ["events": encoded], in: nil, contentWorld: .page)
+    }
+  }
+
+  func deliverAudio(_ bins: [Double]) {
+    guard isAudioSubscribed, audioResponseEnabled, isReady, !isStopped, !isPaused, !desiredPaused,
+      !audioDeliveryInFlight, bins.count == LockScreenAudioSpectrumChannel.webBinCount
+    else { return }
+    audioDeliveryInFlight = true
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer { self.audioDeliveryInFlight = false }
+      guard !self.isStopped, !self.isPaused, !self.desiredPaused else { return }
+      _ = try? await self.webView.callAsyncJavaScript(
+        WebWallpaperProtocol.deliverAudioScript,
+        arguments: ["bins": bins], in: nil, contentWorld: .page)
+    }
+  }
+
   /// Wallpaper Engine calls a page's audio listener on its fixed cadence whether or not anything is
-  /// playing, and the desktop keeps a quiet stretch fed once a second. The lock screen captures no
-  /// audio, so a subscribed page is fed silence on that spacing while it plays. A page that only
-  /// starts its idle animation once the listener has been called (an audio visualiser that waits
-  /// for the host's first spectrum) otherwise never moves off its first frame.
+  /// playing, and the desktop keeps a quiet stretch fed once a second. When no live system audio is
+  /// being forwarded to this surface, a subscribed page is fed silence on that spacing while it plays.
+  /// A page that only starts its idle animation once the listener has been called (an audio visualiser
+  /// that waits for the host's first spectrum) otherwise never moves off its first frame.
   private func updateSilence() {
-    let wanted = audioSubscribed && isReady && !isStopped && !isPaused && !desiredPaused
+    let wanted = isAudioSubscribed && !liveAudioActive && isReady && !isStopped && !isPaused && !desiredPaused
     guard wanted != (silence != nil) else { return }
     silence?.cancel()
     silence = nil
@@ -248,6 +398,7 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
     operation = Task { @MainActor [weak self] in
       guard let self else { return }
       do {
+        let wasPaused = self.isPaused
         if self.isPaused {
           try await self.changePageSuspension(false, within: self.suspensionWait)
           guard !self.isStopped else { return }
@@ -261,6 +412,24 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
         _ = try await self.bounded(self.pageWait) { try await self.deliverCommitted(paused: pause) }
         guard !self.isStopped else { return }
         if pause {
+          if case .move = self.pendingPointer { self.pendingPointer = nil }
+          let needsExit: Bool
+          if self.isPointerInside {
+            needsExit = true
+          } else if case .exit = self.pendingPointer {
+            needsExit = true
+          } else {
+            needsExit = false
+          }
+          if needsExit {
+            self.isPointerInside = false
+            self.pendingPointer = nil
+            _ = try? await self.bounded(self.pageWait) {
+              _ = try? await self.webView.callAsyncJavaScript(
+                WebWallpaperProtocol.deliverPointerExitScript,
+                arguments: [:], in: nil, contentWorld: .page)
+            }
+          }
           _ = try await self.bounded(self.pageWait) {
             await self.webView.setAllMediaPlaybackSuspended(true)
           }
@@ -273,6 +442,9 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         self.transitioning = false
         self.updateSilence()
+        if wasPaused && !self.isPaused && !self.desiredPaused {
+          self.onBecameActive?()
+        }
         if revision != self.commitRevision { self.reconcile() }
       } catch { if !self.isStopped { self.fail(error) } }
     }
@@ -315,16 +487,20 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
     _ = try await webView.callAsyncJavaScript("""
       \(WebWallpaperProtocol.hostCall(.applyGeneralProperties, "general"));
       \(WebWallpaperProtocol.hostCall(.setFrameLimit, "limit"));
+      \(WebWallpaperProtocol.hostCall(.setRenderScale, "renderScale"));
       \(WebWallpaperProtocol.hostCall(.applyUserProperties, "properties"));
       \(WebWallpaperProtocol.hostCall(.setPaused, "paused"));
-      \(WebWallpaperProtocol.hostCall(.deliverMedia, "'status'", "{enabled:false}"));
+      \(WebWallpaperProtocol.hostCall(.deliverMedia, "'status'", "mediaStatus"));
       for (const [property, files] of Object.entries(removed))
         \(WebWallpaperProtocol.hostCall(.userDirectoryFilesRemoved, "property", "files"));
       for (const [property, files] of Object.entries(directories))
         \(WebWallpaperProtocol.hostCall(.userDirectoryFilesAddedOrChanged, "property", "files"));
-      """, arguments: ["general": ["fps": Int(fps)], "limit": WebWallpaperProtocol.frameLimit(forFPS: fps),
+      """, arguments: ["general": ["fps": Int(fps), "language": language],
+                         "limit": WebWallpaperProtocol.frameLimit(forFPS: fps),
+                         "renderScale": renderScale,
                          "properties": properties,
-                         "paused": paused, "directories": currentDirectories, "removed": removed], in: nil, contentWorld: .page)
+                         "paused": paused, "mediaStatus": ["enabled": mediaIntegrationEnabled],
+                         "directories": currentDirectories, "removed": removed], in: nil, contentWorld: .page)
     deliveredDirectories = currentDirectories
   }
 
@@ -404,6 +580,13 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
     operation = nil
     silence?.cancel()
     silence = nil
+    mediaDeliveryChain?.cancel()
+    mediaDeliveryChain = nil
+    liveAudioActive = false
+    audioDeliveryInFlight = false
+    isPointerInside = false
+    pointerDeliveryInFlight = false
+    pendingPointer = nil
     let reply = firstReply
     firstReply = nil
     reply?(CancellationError())
@@ -442,6 +625,9 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
         self.deadline?.cancel()
         self.deadline = nil
         self.updateSilence()
+        if !self.isPaused && !self.desiredPaused {
+          self.onBecameActive?()
+        }
         self.reconcile()
         let reply = self.firstReply
         self.firstReply = nil
@@ -483,13 +669,26 @@ final class ScreenSaverWebSurface: NSObject, WKNavigationDelegate, WKUIDelegate 
     guard !isStopped, case .success(let message) = WebWallpaperProtocol.PageMessage.parse(body) else { return }
     switch message {
     case .audioSubscribed:
-      audioSubscribed = true
+      guard !isAudioSubscribed else { return }
+      isAudioSubscribed = true
       updateSilence()
+      onAudioSubscriptionChanged?(true)
     case .audioUnsubscribed:
-      audioSubscribed = false
+      guard isAudioSubscribed else { return }
+      isAudioSubscribed = false
+      liveAudioActive = false
       updateSilence()
+      onAudioSubscriptionChanged?(false)
+    case .mediaSubscribed:
+      guard !isMediaSubscribed else { return }
+      isMediaSubscribed = true
+      onMediaSubscriptionChanged?(true)
+    case .mediaUnsubscribed:
+      guard isMediaSubscribed else { return }
+      isMediaSubscribed = false
+      onMediaSubscriptionChanged?(false)
     case .randomFileRequest(let id, let property): receiveRandomFileRequest(id: id, property: property)
-    case .mediaSubscribed, .mediaUnsubscribed, .pageDiagnostic: return
+    case .pageDiagnostic: return
     }
   }
 

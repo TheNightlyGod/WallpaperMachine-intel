@@ -31,6 +31,7 @@ final class NativeWorkshopDownloader: WorkshopDownloadWorker {
     let sessionWarning: String? = nil
     let endedBySessionConflict = false
     let endedBeforeSignInUnexplained = false
+    private(set) var endedByRateLimit = false
     @ObservationIgnored private(set) var failureOutput: String?
     @ObservationIgnored var onAuthenticated: (@MainActor () -> Void)?
     @ObservationIgnored var onFinished: (@MainActor () -> Void)?
@@ -58,7 +59,8 @@ final class NativeWorkshopDownloader: WorkshopDownloadWorker {
             errorMessage = String(localized: "Choose a valid Workshop wallpaper. Application wallpapers execute Windows programs and cannot be used on macOS.")
             return
         }
-        run(root: library.deletingLastPathComponent(), requesting: String(localized: "Signed in; requesting your Workshop download…")) { client, staging in
+        run(label: item.id, root: library.deletingLastPathComponent(),
+            requesting: String(localized: "Signed in; requesting your Workshop download…")) { client, staging in
             try await self.fetch(id, with: client, into: staging)
             // A Workshop preset is only property values; the wallpaper it is based on comes too.
             if let base = try await WallpaperImportService().presetBaseToDownload(item.id, in: staging, library: library),
@@ -77,7 +79,7 @@ final class NativeWorkshopDownloader: WorkshopDownloadWorker {
     }
 
     func installAssets(destination: URL, onInstalled: @escaping @MainActor () throws -> Void) {
-        run(root: destination.deletingLastPathComponent(),
+        run(label: "scene assets", root: destination.deletingLastPathComponent(),
             requesting: String(localized: "Signed in; requesting Wallpaper Engine’s shared assets…")) { client, staging in
             let depot = staging.appending(path: "depot_\(Self.sceneAssetsDepot)", directoryHint: .isDirectory)
             try FileManager.default.createDirectory(at: depot, withIntermediateDirectories: false)
@@ -95,7 +97,7 @@ final class NativeWorkshopDownloader: WorkshopDownloadWorker {
 
     // MARK: - Running
 
-    private func run(root: URL, requesting: String,
+    private func run(label: String, root: URL, requesting: String,
                      body: @escaping @MainActor (SteamContentClient, URL) async throws -> Void) {
         guard !isRunning else { return }
         isRunning = true
@@ -103,6 +105,7 @@ final class NativeWorkshopDownloader: WorkshopDownloadWorker {
         completedSuccessfully = false
         errorMessage = nil
         failureOutput = nil
+        endedByRateLimit = false
         isAuthenticating = true
         phase = .connecting
         status = String(localized: "Connecting to Steam")
@@ -130,7 +133,7 @@ final class NativeWorkshopDownloader: WorkshopDownloadWorker {
                 self.completedSuccessfully = true
                 self.wallpaperEngineOwnership = .owned
             } catch {
-                self.fail(with: error)
+                self.fail(with: error, label: label)
             }
             if holdsClient { self.session.release() }
             if claim >= 0 { close(claim) }
@@ -189,15 +192,19 @@ final class NativeWorkshopDownloader: WorkshopDownloadWorker {
         transferStarted = nil
     }
 
-    private func fail(with error: any Error) {
+    private func fail(with error: any Error, label: String) {
         clearTransferFigures()
         if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
             status = wasCancelled ? String(localized: "Download cancelled") : String(localized: "Download paused")
             return
         }
-        AppLog.warn("Steam download failed (\(error.localizedDescription))")
-        failureOutput = "native Steam client: \(error.localizedDescription)"
+        let detail = "Native Steam download \(label) failed while \(phase.rawValue): \(error.localizedDescription)"
+        AppLog.warn(detail)
+        failureOutput = detail
         if Self.meansNotOwned(error) { wallpaperEngineOwnership = .notOwned }
+        if case SteamCMConnection.Failure.logOnRefused(84)? = error as? SteamCMConnection.Failure {
+            endedByRateLimit = true
+        }
         errorMessage = Self.message(for: error)
         status = errorMessage ?? status
     }
@@ -232,7 +239,7 @@ final class NativeWorkshopDownloader: WorkshopDownloadWorker {
              SteamContentClient.Failure.wrongApp:
             return String(localized: "Steam does not offer this Workshop item for download. It may be private, removed, or not a Wallpaper Engine item.")
         case SteamContentClient.Failure.http, SteamContentClient.Failure.noContentServers:
-            return String(localized: "Steam’s download servers did not deliver this wallpaper. Try again later.")
+            return String(localized: "Steam’s download servers did not deliver this wallpaper. Try again later. If it keeps failing, export a diagnostics report from Settings.")
         case is SteamContentClient.Failure, is SteamDepotCrypto.Failure, is SteamProto.DecodingError, is BridgeError:
             return String(localized: "A downloaded file did not match what Steam listed, so nothing was installed. Try again.")
         case SteamCMConnection.Failure.logOnRefused(84):
@@ -244,8 +251,8 @@ final class NativeWorkshopDownloader: WorkshopDownloadWorker {
         case SteamCMConnection.Failure.requestFailed(SteamContentClient.itemDetailsMethod, _):
             return String(localized: "Steam does not offer this Workshop item for download. It may be private, removed, or not a Wallpaper Engine item.")
         case SteamCMConnection.Failure.requestFailed:
-            // Steam answered but declined a manifest code, the product info or a depot key.
-            return String(localized: "Steam’s download servers did not deliver this wallpaper. Try again later.")
+            // Steam answered but declined a manifest code, a CDN token, the product info or a depot key.
+            return String(localized: "Steam’s download servers did not deliver this wallpaper. Try again later. If it keeps failing, export a diagnostics report from Settings.")
         case is URLError, is SteamCMConnection.Failure, is SteamWebAPIError:
             return String(localized: "Could not reach Steam. Check your internet connection and try again.")
         default:

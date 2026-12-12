@@ -5,7 +5,12 @@ protocol WallpaperSpaceReplicaSurface: AnyObject {
     var number: Int { get }
     func setImage(_ image: CGImage, frame: CGRect)
     func present(below window: Int)
+    func setHidden(_ hidden: Bool)
     func close()
+}
+
+extension WallpaperSpaceReplicaSurface {
+    func setHidden(_ hidden: Bool) {}
 }
 
 /// Gives each desktop sharing a wallpaper its own still window during the Space animation.
@@ -64,6 +69,7 @@ final class WallpaperSpaceReplicas {
     private let maximumImageBytes: Int
     private let maximumWindows: Int
     private var entries: [Key: Entry] = [:]
+    private var presentationHidden = false
     private var captureTask: Task<Void, Never>?
     private var captureToken: UUID?
 
@@ -88,6 +94,23 @@ final class WallpaperSpaceReplicas {
         captureTask?.cancel(); captureTask = nil
         for entry in entries.values { entry.close() }
         entries.removeAll()
+    }
+
+    /// Withdraws or restores every static replica window without discarding its
+    /// cached still image.
+    func setPresentationHidden(_ hidden: Bool) {
+        guard hidden != presentationHidden else { return }
+        presentationHidden = hidden
+        if hidden {
+            for entry in entries.values {
+                for window in entry.windows.values { window.setHidden(true) }
+            }
+        } else {
+            for entry in entries.values {
+                for window in entry.windows.values { window.present(below: entry.source.window) }
+                present(entry)
+            }
+        }
     }
 
     /// Called with the pinning and parking updates, never from a timer or a frame callback.
@@ -160,7 +183,7 @@ final class WallpaperSpaceReplicas {
     }
 
     private func present(_ entry: Entry) {
-        guard let image = entry.image, let mover else { return }
+        guard !presentationHidden, let image = entry.image, let mover else { return }
         for space in entry.spaces.sorted() where !entry.refused.contains(space) {
             if let window = entry.windows[space] {
                 window.setImage(image, frame: entry.source.frame)

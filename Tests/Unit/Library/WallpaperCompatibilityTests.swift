@@ -225,6 +225,56 @@ final class WallpaperCompatibilityTests: XCTestCase {
     XCTAssertEqual(read, 0, "a scene cannot load without them, so reading it would say nothing new")
   }
 
+  /// A scene's entry is what the renderer resolves from its manifest: the package or the scene file
+  /// named after the entry, whether or not the manifest names that file. An item that holds neither
+  /// has no entry, even with the program its manifest names in place, and the renderer is not asked
+  /// to read it. The manifest itself is never that scene file, though an entry called `project`
+  /// resolves to its name.
+  func testASceneEntryIsThePackageOrSceneFileTheRendererResolves() async throws {
+    let assets = try installSharedScene()
+    let reads = ProbeRecorder()
+    let service = WallpaperCompatibilityService(
+      libraryURL: root, assetsURL: { assets },
+      sceneProbe: { [answer = capability()] id in
+        _ = await reads.read(URL(fileURLWithPath: id))
+        return answer
+      })
+    let folder = root.appendingPathComponent("one")
+    func entryStatus(entry: String, holding file: String) async throws -> WallpaperCompatibilityCheck.Status? {
+      try FileManager.default.removeItem(at: folder)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      try JSONSerialization.data(withJSONObject: ["type": "scene", "file": entry])
+        .write(to: folder.appendingPathComponent("project.json"))
+      let held = folder.appendingPathComponent(file)
+      try FileManager.default.createDirectory(at: held.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data("content".utf8).write(to: held)
+      return status(await service.check(context(kind: .scene)), "entry")
+    }
+
+    let program = try await entryStatus(entry: "app_wallpaper.exe", holding: "app_wallpaper.exe")
+    XCTAssertEqual(program, .unavailable, "the program is there, a scene is not")
+    var read = await reads.count
+    XCTAssertEqual(read, 0, "so there is nothing for the renderer to read")
+
+    let packed = try await entryStatus(entry: "custom.json", holding: "custom.pkg")
+    XCTAssertEqual(packed, .unknown, "a package named after the entry is its content, for the renderer to read")
+    let loose = try await entryStatus(entry: "main", holding: "main.json")
+    XCTAssertEqual(loose, .ok, "an entry without an extension is the scene file of that name")
+    read = await reads.count
+    XCTAssertEqual(read, 2, "both were handed to the renderer")
+
+    let manifest = try await entryStatus(entry: "project.exe", holding: "project.exe")
+    XCTAssertEqual(manifest, .unavailable, "project.json is the manifest, not this entry's scene file")
+    read = await reads.count
+    XCTAssertEqual(read, 2, "so the renderer is not asked to read it either")
+    let packedBesideIt = try await entryStatus(entry: "project.exe", holding: "project.pkg")
+    XCTAssertEqual(packedBesideIt, .unknown, "a package named after the entry still stands for it")
+    let below = try await entryStatus(entry: "sub/project.exe", holding: "sub/project.json")
+    XCTAssertEqual(below, .ok, "a project.json in a folder below is no manifest")
+    read = await reads.count
+    XCTAssertEqual(read, 4, "and both of those were handed to the renderer")
+  }
+
   func testWebWallpapersHaveALockScreenRoute() async throws {
     try install(type: "web", entry: "index.html")
     let service = WallpaperCompatibilityService(libraryURL: root)

@@ -24,6 +24,7 @@ struct GeneralConfigurationCard: View {
         ) { muted in
           controller.launch(mutedKey, policy: .latestWins) { try await controller.setMuted(muted, for: id) }
         }
+        .help(L("Default sound settings for this wallpaper. Settings → Displays can set volume and mute separately for each display."))
         if mute.isMutedByMuteAll {
           InspectorNote("Mute All is on, so every wallpaper is silent.")
             .padding(.horizontal, 12)
@@ -36,6 +37,7 @@ struct GeneralConfigurationCard: View {
         onRelease: { setVolume($0 / 100) }, onStep: { setVolume($0 / 100) }
       )
       .disabled(controller.isInspectorControlDisabled(options, key: volumeKey) || mute.isOn)
+      .help(L("Default sound settings for this wallpaper. Settings → Displays can set volume and mute separately for each display."))
       InspectorToggleRow(
         title: "Audio response", isOn: options.audioResponseEnabled,
         isDisabled: controller.isInspectorControlDisabled(options, key: audioKey)
@@ -150,29 +152,58 @@ struct DisplaysCard: View {
   }
 }
 
-/// One display's playback of the wallpaper: Enabled, Scaling mode and Scale factor, Frame rate,
-/// where the wallpaper sits, and Remove from display. Everything is saved at once except the Scale
-/// factor, a draft that waits for Apply changes.
+/// One display's playback of the wallpaper: Enabled, Scaling mode, Scale factor and its Scale
+/// percentage slider, Frame rate, where the wallpaper sits, and Remove from display. Scaling mode, Frame rate and the position are
+/// saved at once; Enabled and the Scale factor are drafts that wait for Apply changes, and while
+/// one of them does the card shows the **Not applied** mark under its name, apart from any line
+/// that could be cut short.
+///
+/// Beside another display the card starts collapsed under a one-line summary of its settings
+/// (`InspectorWording.displaySummary`), with the mark under it; the only display's card starts
+/// open with the mark alone. A card opens when one of its settings is staged, even from another
+/// card (`InspectorPolicy.displayCardOpenByDefault`).
 struct DisplayCard: View {
   let options: InspectorOptions
   let display: InspectorOptions.DisplayRow
 
   @Environment(PanelController.self) private var controller
   @Environment(\.panelTheme) private var theme
+  @Environment(\.inspectorEditedRow) private var editedRow
 
   var body: some View {
     let id = options.wallpaperID
     let enabledKey = InspectorAction.displayConfig(id, display: display.id, "enabled")
     let modeKey = InspectorAction.displayConfig(id, display: display.id, "scalingMode")
-    InspectorSection(verbatim: display.title, nested: true) {
+    InspectorSection(
+      verbatim: display.title, isOpen: InspectorPolicy.displayCardOpenByDefault(options, display: display),
+      opensWhen: display.hasStagedChanges, nested: true,
+      accessory: {
+        // Part of the header button: VoiceOver reads the name, the summary and the mark, then
+        // Expanded or Collapsed.
+        if InspectorPolicy.summarizesDisplays(options) {
+          let summary = InspectorWording.displaySummary(display)
+          Text(verbatim: summary)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(theme.surface.muted.color)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+            .help(summary)
+        }
+        if display.hasStagedChanges {
+          ModifiedMark(kind: .notApplied).padding(.top, 2)
+        }
+      }
+    ) {
       InspectorToggleRow(
         title: "Enabled", isOn: display.isEnabled,
         isDisabled: controller.isInspectorControlDisabled(options, key: enabledKey)
       ) { enabled in
+        editedRow?.note(enabledKey)
         controller.launch(enabledKey, policy: .latestWins) {
           try await controller.setDisplayEnabled(enabled, on: display.id, for: id)
         }
       }
+      .id(enabledKey)
       InspectorRow("Scaling mode") {
         Picker(
           "",
@@ -191,6 +222,9 @@ struct DisplayCard: View {
             Text("Fit with blurred backdrop").tag(BridgeScalingMode.matchBlurred)
           }
           Text("Fill").tag(BridgeScalingMode.fill)
+          if InspectorPolicy.offersBlurredFill(options, display: display) {
+            Text("Fill with blurred backdrop").tag(BridgeScalingMode.fillBlurred)
+          }
         }
         .labelsHidden()
         .pickerStyle(.menu)
@@ -203,15 +237,9 @@ struct DisplayCard: View {
       .disabled(controller.isInspectorControlDisabled(options, key: modeKey))
       if InspectorPolicy.blurredFitNote(for: display) == .nativePlayer {
         InspectorCardRow {
-          VStack(alignment: .leading, spacing: 4) {
-            InspectorNote(
-              "This video is drawn by the native video player, which leaves the bars black. Choose Compatibility for Video playback in Performance settings to blur them."
-            )
-            Button("Open Performance") {
-              controller.launch("openSettings") { try await controller.openSettings(.performance) }
-            }
-            .buttonStyle(.inspectorLink)
-          }
+          InspectorNote(
+            "This video is drawn by the native video player, which leaves the bars black."
+          )
         }
       }
       ScaleFactorRow(options: options, display: display)
@@ -226,7 +254,7 @@ struct DisplayCard: View {
               Button(limit.section.openTitle) {
                 controller.launch("openSettings") { try await controller.openSettings(limit.section) }
               }
-              .buttonStyle(.inspectorLink)
+              .buttonStyle(.panelCardLink)
             }
           }
         }
@@ -235,14 +263,14 @@ struct DisplayCard: View {
         PositionRows(options: options, display: display)
       }
       InspectorCardRow {
-        Button {
+        Button(role: .destructive) {
           controller.launch(PanelActionCoordinator.key("eject", id: id, displayID: display.id)) {
             try await controller.eject(id, from: display.id)
           }
         } label: {
           Label("Remove from display", systemImage: "minus.circle")
         }
-        .buttonStyle(.inspectorDestructiveLink)
+        .buttonStyle(.panelCardLink)
         .disabled(options.isLocked)
       }
     }
@@ -252,22 +280,50 @@ struct DisplayCard: View {
 /// The scale factor is a number the person types: parsed in the panel's locale, held until Return or
 /// the end of editing, and refused in place (never sent as 0) when it is not a finite number above
 /// zero. It is a draft, so Apply changes saves it and Revert undoes it.
+///
+/// Under the field the Scale percentage slider sets the same draft as a whole percentage from 10 to 100
+/// (`ScaleSlider`), to shrink the wallpaper below the size its scaling mode gives it. It sends the
+/// factor when the thumb is released or at each key step; nothing follows a drag before that. A web
+/// page always fills its window, so its card has no slider (`InspectorPolicy.offersScalePercentage`).
+///
+/// The row stays enabled while its own edit is on its way, so both controls compare a new value with
+/// the factor last asked for until that is answered (`RequestedValue`), not with the saved one: a
+/// step from 80% to 81% and back before the first lands asks for 0.8 again instead of dropping it.
 private struct ScaleFactorRow: View {
   let options: InspectorOptions
   let display: InspectorOptions.DisplayRow
 
   @Environment(PanelController.self) private var controller
   @Environment(\.panelTheme) private var theme
+  @Environment(\.inspectorEditedRow) private var editedRow
   @State private var text = ""
   @State private var issue: String?
+  @State private var draft = RequestedValue<Double>()
   @FocusState private var isFocused: Bool
+
+  /// The factor both controls show and compare with: the one last asked for while it is on its way.
+  private var factor: Double { draft.shown(saved: display.scalingFactor) }
+
+  /// What the number does; Settings → Displays says it as the row's note.
+  private var explanation: String {
+    L(
+      "Zooms the wallpaper after scaling: 1 keeps its size, more than 1 enlarges it and crops what no longer fits, less than 1 shrinks it."
+    )
+  }
+
+  /// What the slider does; Settings → Displays says it as the Scale percentage row's note.
+  private var sliderExplanation: String {
+    L(
+      "Shrinks the wallpaper to a percentage of its size after scaling. It sets Scale factor: 80% is a factor of 0.8."
+    )
+  }
 
   var body: some View {
     let key = InspectorAction.displayConfig(options.wallpaperID, display: display.id, "scalingFactor")
     VStack(alignment: .leading, spacing: 4) {
       InspectorRow("Scale factor") {
         HStack(spacing: 4) {
-          Text(verbatim: "×").font(.system(size: 12)).foregroundStyle(theme.surface.muted.color)
+          Text(verbatim: "×").font(.panel(.callout)).foregroundStyle(theme.surface.muted.color)
           TextField("Scale factor", text: $text)
             .labelsHidden()
             .textFieldStyle(.roundedBorder)
@@ -277,27 +333,45 @@ private struct ScaleFactorRow: View {
             .focused($isFocused)
             .onSubmit(commit)
             .accessibilityLabel("Scale factor")
+            // The field is an AppKit view with its own tooltip area, so the row's help does not
+            // reach it: hovering the number itself explains it too.
+            .help(explanation)
         }
       }
+      // On the whole row as well, so hovering its name explains it.
+      .help(explanation)
       if let issue {
         Text(verbatim: issue)
-          .font(.system(size: 11.5))
+          .font(.panel(.footnote))
           .foregroundStyle(theme.surface.danger.color)
           .padding(.horizontal, 12)
           .padding(.bottom, 6)
           .frame(maxWidth: .infinity, alignment: .leading)
           .accessibilityAddTraits(.updatesFrequently)
       }
+      if InspectorPolicy.offersScalePercentage(options) {
+        InspectorSliderRow(
+          title: "Scale percentage", value: ScaleSlider.percent(for: factor),
+          range: ScaleSlider.range, step: 1, accessibilityLabel: L("Scale percentage"),
+          format: { InspectorWording.percent($0 / 100) },
+          onRelease: slide, onStep: slide
+        )
+        .help(sliderExplanation)
+      }
     }
     .disabled(controller.isInspectorControlDisabled(options, key: key))
     .onAppear { refresh() }
     .onChange(of: display.scalingFactor) { if !isFocused { refresh() } }
+    // An answered request, also a refused one: the field shows the saved factor again.
+    .onChange(of: draft) { if !isFocused { refresh() } }
     .onChange(of: isFocused) { _, focused in if !focused { commit() } }
+    .id(key)
   }
 
-  private func refresh() {
-    text = display.scalingFactor.formatted(
-      WallpaperEditorState.scalingFormat(locale: PanelLocale.shared.locale))
+  private func refresh() { show(factor) }
+
+  private func show(_ factor: Double) {
+    text = factor.formatted(WallpaperEditorState.scalingFormat(locale: PanelLocale.shared.locale))
     issue = nil
   }
 
@@ -307,13 +381,34 @@ private struct ScaleFactorRow: View {
       return
     }
     issue = nil
-    guard value != display.scalingFactor else { return }
+    guard value != factor else { return }
+    send(value)
+  }
+
+  /// The slider settled on `percent`, by a release or a key step. The field shows the new factor at
+  /// once, focused or not: text left in it from before would be sent when it loses the focus and
+  /// undo the slider.
+  private func slide(_ percent: Double) -> Task<Void, Never>? {
+    guard let chosen = ScaleSlider.factor(for: percent, current: factor) else { return nil }
+    show(chosen)
+    return send(chosen)
+  }
+
+  @discardableResult
+  private func send(_ factor: Double) -> Task<Void, Never> {
     let id = options.wallpaperID
-    controller.launch(
-      InspectorAction.displayConfig(id, display: display.id, "scalingFactor"), policy: .latestWins
-    ) {
-      try await controller.setScalingFactor(value, on: display.id, for: id)
+    let key = InspectorAction.displayConfig(id, display: display.id, "scalingFactor")
+    editedRow?.note(key)
+    draft.ask(factor)
+    let task = controller.launch(key, policy: .latestWins) {
+      try await controller.setScalingFactor(factor, on: display.id, for: id)
     }
+    // Saved, or refused: the row compares with the saved factor again once nothing newer waits.
+    Task { @MainActor in
+      await task.value
+      draft.answered(factor)
+    }
+    return task
   }
 }
 
@@ -394,25 +489,35 @@ private struct FrameRateRow: View {
   }
 }
 
-/// The value a Frame rate row shows and steps from: the one it last asked for while that is on its
-/// way, then the renderer's again. Without it a second click of the stepper before the first save
-/// lands would step from the old value and ask for the same rate twice (30, 31, 31 instead of 32).
-struct FrameRateDraft: Equatable {
-  /// The rate last asked for, until its save has finished.
-  private(set) var asked: Int?
+/// The value a row shows and steps from while it stays enabled during its own save: the one it last
+/// asked for while that is on its way, then the renderer's again. Without it a second click of the
+/// Frame rate stepper before the first save lands would step from the old value and ask for the
+/// same rate twice (30, 31, 31 instead of 32), and a Scale percentage step back to the saved value
+/// would be taken for no change and dropped, leaving the step before it as the last word.
+///
+/// Every request waits for its own answer. A value asked for twice (81%, 80%, 81%) is on its way
+/// twice, and the answer to the first leaves the second waiting; told apart by value alone, that
+/// answer would end the wait early and the next step back would again be compared with a saved
+/// factor that is about to change.
+struct RequestedValue<Value: Equatable>: Equatable {
+  /// The values asked for whose saves have not finished, oldest first.
+  private var waiting: [Value] = []
 
-  var isWaiting: Bool { asked != nil }
+  var isWaiting: Bool { !waiting.isEmpty }
 
-  func shown(saved: Int) -> Int { asked ?? saved }
+  func shown(saved: Value) -> Value { waiting.last ?? saved }
 
-  mutating func ask(_ value: Int) { asked = value }
+  mutating func ask(_ value: Value) { waiting.append(value) }
 
-  /// The save of `value` finished, whatever came of it. One for an older value leaves the newer
-  /// request waiting.
-  mutating func answered(_ value: Int) {
-    if asked == value { asked = nil }
+  /// One save of `value` finished, whatever came of it: one request for it stops waiting, and any
+  /// other, newer or for the same value again, keeps waiting.
+  mutating func answered(_ value: Value) {
+    if let index = waiting.firstIndex(of: value) { waiting.remove(at: index) }
   }
 }
+
+/// The Frame rate row's requested value.
+typealias FrameRateDraft = RequestedValue<Int>
 
 /// The text a Scale factor field accepts.
 enum ScaleFactorInput {
@@ -479,7 +584,7 @@ private struct PositionRows: View {
         } label: {
           Label("Center", systemImage: "arrow.counterclockwise")
         }
-        .buttonStyle(.inspectorLink)
+        .buttonStyle(.panelCardLink)
         .disabled(display.position.isCentered)
         .help(L("Center the wallpaper on the display"))
         InspectorNote(

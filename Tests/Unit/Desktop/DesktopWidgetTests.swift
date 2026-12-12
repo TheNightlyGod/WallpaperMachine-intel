@@ -56,6 +56,118 @@ final class DesktopWidgetTests: XCTestCase {
         XCTAssertEqual(text(clock), "9:05:07 PM")
     }
 
+    func testAClockCanPadItsHourDropAMAndPMAndStackItsNumbers() {
+        var clock = DesktopWidget(kind: .time)
+        clock.padsHour = true
+        XCTAssertEqual(text(clock), "09:05 PM")
+        clock.showsPeriod = false
+        XCTAssertEqual(text(clock), "09:05")
+        clock.padsHour = false
+        XCTAssertEqual(text(clock), "9:05")
+        XCTAssertEqual(text(clock, locale: Locale(identifier: "ko_KR")), "9:05", "a period written first goes too")
+        XCTAssertEqual(text(clock, locale: Locale(identifier: "en_GB")), "21:05", "a 24-hour time has none")
+
+        clock.clockLayout = .stacked
+        XCTAssertEqual(text(clock), "9\n05")
+        clock.showsPeriod = true
+        clock.showsSeconds = true
+        XCTAssertEqual(text(clock), "9\n05\n07\nPM")
+        clock.text = "Home"
+        clock.showsSeconds = false
+        clock.showsPeriod = false
+        XCTAssertEqual(text(clock, locale: Locale(identifier: "en_GB")), "Home\n21\n05", "the label on its own line")
+
+        XCTAssertEqual(
+            DesktopWidgetRendering.adjusted("'at' h:mm a", padsHour: true, showsPeriod: false), "'at' hh:mm",
+            "quoted words are kept")
+    }
+
+    func testTheLettersCaseSpacingAndSlantFollowTheWidget() throws {
+        var date = DesktopWidget(kind: .date)
+        date.textCase = .uppercase
+        date.letterSpacing = 10
+        date.isItalic = true
+        date.typeface = .rounded
+        let content = DesktopWidgetRendering.content(
+            for: date, inputs: inputs(), formatters: DesktopWidgetRendering.Formatters())
+        XCTAssertEqual(content.text, "Sunday, November 8", "the words themselves keep their case")
+        guard case .text(let attributed) = content.drawing else { return XCTFail("text") }
+        XCTAssertEqual(attributed.string, "SUNDAY, NOVEMBER 8")
+        XCTAssertEqual(try XCTUnwrap(attributed.attribute(.kern, at: 0, effectiveRange: nil) as? CGFloat), 2.8, accuracy: 1e-6)
+        let font = try XCTUnwrap(attributed.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        let slanted = attributed.attribute(.obliqueness, at: 0, effectiveRange: nil) != nil
+        XCTAssertTrue(
+            font.fontDescriptor.symbolicTraits.contains(.italic) || slanted, "an italic, or slanted letters")
+    }
+
+    func testAnInstalledFontFamilyIsUsedAndAMissingOneFallsBackToTheSystemFont() {
+        var widget = DesktopWidget(kind: .text)
+        widget.fontFamily = "Helvetica Neue"
+        widget.weight = 700
+        let font = DesktopWidgetRendering.font(for: widget)
+        XCTAssertEqual(font.familyName, "Helvetica Neue")
+        XCTAssertTrue(font.fontDescriptor.symbolicTraits.contains(.bold), "the family's bold")
+        widget.fontFamily = "No Such Family 1234"
+        XCTAssertEqual(
+            DesktopWidgetRendering.font(for: widget).familyName, NSFont.systemFont(ofSize: 12).familyName)
+        widget.font = .system(.serif)
+        XCTAssertNil(widget.fontFamily, "choosing a design leaves the family")
+    }
+
+    func testEffectsWidenTheRoomAroundTheDrawingAndATurnWidensItsBox() {
+        var widget = DesktopWidget(kind: .time)
+        widget.hasShadow = false
+        XCTAssertEqual(DesktopWidgetRendering.padding(for: widget), 1)
+        XCTAssertNil(DesktopWidgetRendering.look(for: widget).shadow)
+        widget.glowSize = 20
+        XCTAssertEqual(DesktopWidgetRendering.padding(for: widget), ceil(96 * 0.2 * 1.5) + 1, "the glow's reach")
+        widget.glowSize = 0
+        widget.background = .rounded
+        widget.backgroundPadding = 50
+        XCTAssertEqual(DesktopWidgetRendering.padding(for: widget), 49, "the plate's")
+        widget.hasShadow = true
+        widget.shadowAngle = 90
+        let shadow = DesktopWidgetRendering.look(for: widget).shadow
+        XCTAssertEqual(shadow?.offset.width ?? 0, 96 * 0.02, accuracy: 1e-6, "falls to the right")
+        XCTAssertEqual(shadow?.offset.height ?? 1, 0, accuracy: 1e-6)
+
+        let content = DesktopWidgetRendering.Content(
+            text: "", drawing: .text(NSAttributedString()), size: NSSize(width: 200, height: 100), padding: 0,
+            look: .init(rotation: 90))
+        XCTAssertEqual(content.boxSize, NSSize(width: 100, height: 200))
+        widget.rotation = 90
+        let frame = DesktopWidgetRendering.frame(for: content, widget: widget, display: display)
+        XCTAssertEqual(frame.size, NSSize(width: 100, height: 200))
+    }
+
+    func testAStyleChangesOnlyTheLookAndResetPutsTheEffectsBack() {
+        var widget = DesktopWidget(kind: .text)
+        widget.text = "Hello"
+        widget.size = 60
+        widget.x = 0.2
+        widget.fontFamily = "Avenir Next"
+        widget.color = "#123456"
+        DesktopWidget.StylePreset.neon.apply(to: &widget)
+        XCTAssertEqual(widget.glowSize, 18)
+        XCTAssertFalse(widget.hasShadow)
+        XCTAssertEqual(widget.text, "Hello")
+        XCTAssertEqual(widget.size, 60)
+        XCTAssertEqual(widget.x, 0.2)
+        XCTAssertEqual(widget.fontFamily, "Avenir Next")
+        DesktopWidget.StylePreset.outlined.apply(to: &widget)
+        XCTAssertEqual(widget.glowSize, 0, "a style starts from the default effects")
+        XCTAssertEqual(widget.outlineWidth, 4)
+        for preset in DesktopWidget.StylePreset.allCases {
+            var styled = widget
+            preset.apply(to: &styled)
+            XCTAssertTrue(styled.isValid, "\(preset)")
+        }
+        widget.resetEffects()
+        XCTAssertEqual(widget.outlineWidth, 0)
+        XCTAssertTrue(widget.hasShadow)
+        XCTAssertEqual(widget.color, "#FFFFFF", "the outlined style kept the neon's white")
+    }
+
     func testADateIsWrittenInTheStyleChosenAndTheRegionsOrder() {
         var date = DesktopWidget(kind: .date)
         let expected: [DesktopWidget.DateStyle: String] = [
@@ -359,6 +471,11 @@ final class DesktopWidgetTests: XCTestCase {
         XCTAssertNil(widgets[0].timeZone)
         XCTAssertEqual(widgets[0].calendarSystem, .system)
         XCTAssertEqual(widgets[0].text, "")
+        XCTAssertNil(widgets[0].fontFamily)
+        XCTAssertEqual(widgets[0].background, .off)
+        XCTAssertEqual(widgets[0].outlineWidth, 0)
+        XCTAssertTrue(widgets[0].hasShadow)
+        XCTAssertEqual(widgets[0].shadowAngle, 180, "an older widget keeps the shadow it had")
 
         let every = try DesktopWidgetStore.decode(JSONEncoder().encode(DesktopWidget.Kind.allCases.map {
             var widget = DesktopWidget(kind: $0)
@@ -382,6 +499,13 @@ final class DesktopWidgetTests: XCTestCase {
             #"[{"id":"a","kind":"countdown","targetDay":"2026-02-30"}]"#,
             #"[{"id":"a","kind":"countdown","targetDay":"20261120"}]"#,
             #"[{"id":"a","kind":"text","text":"a\u0000b"}]"#,
+            #"[{"id":"a","kind":"time","outlineWidth":40}]"#,
+            #"[{"id":"a","kind":"time","shadowAngle":360}]"#,
+            #"[{"id":"a","kind":"time","rotation":270}]"#,
+            #"[{"id":"a","kind":"time","glowColor":"red"}]"#,
+            ##"[{"id":"a","kind":"time","accentColor":"#12"}]"##,
+            #"[{"id":"a","kind":"time","background":"blur"}]"#,
+            #"[{"id":"a","kind":"time","fontFamily":"a\nb"}]"#,
             "[{\"id\":\"a\",\"kind\":\"text\",\"text\":\"\(String(repeating: "x", count: 501))\"}]",
         ] {
             XCTAssertThrowsError(try DesktopWidgetStore.decode(Data(json.utf8)), json)
@@ -420,6 +544,31 @@ final class DesktopWidgetTests: XCTestCase {
         XCTAssertThrowsError(try store.add(.date)) { XCTAssertEqual($0 as? DesktopWidgetError, .tooMany) }
     }
 
+    func testTheOrderIsTheLayersAndANewOrCopiedWidgetGoesInFront() throws {
+        let store = DesktopWidgetStore(defaults: try TemporaryDefaults.make(for: self).defaults, center: NotificationCenter())
+        let clock = try store.add(.time)
+        let date = try store.add(.date)
+        let text = try store.add(.text)
+        XCTAssertEqual(store.widgets.map(\.id), [text.id, date.id, clock.id], "the newest in front")
+
+        try store.move(clock.id, to: 0)
+        XCTAssertEqual(store.widgets.map(\.id), [clock.id, text.id, date.id])
+        try store.move(clock.id, to: 99)
+        XCTAssertEqual(store.widgets.map(\.id), [text.id, date.id, clock.id], "past the back stays at the back")
+        try store.move(text.id, to: 1, expected: [clock.id, text.id, date.id])
+        XCTAssertEqual(
+            store.widgets.map(\.id), [text.id, date.id, clock.id], "a move from an order since changed does nothing")
+        XCTAssertThrowsError(try store.move("gone", to: 0)) { XCTAssertEqual($0 as? DesktopWidgetError, .missing) }
+
+        try store.update(date.id) { $0.size = 50; $0.text = "Paris" }
+        let copy = try store.duplicate(date.id)
+        XCTAssertEqual(store.widgets.map(\.id), [text.id, copy.id, date.id, clock.id], "just in front of it")
+        XCTAssertNotEqual(copy.id, date.id)
+        XCTAssertEqual(copy.size, 50)
+        XCTAssertEqual(copy.text, "Paris")
+        XCTAssertNotEqual(copy.y, try store.widget(date.id).y, "not right on top of it")
+    }
+
     func testABackupCarriesTheWidgetsAndRefusesBrokenOnes() throws {
         XCTAssertTrue(WallpaperBackupPreferences.allowedKeys.contains(DesktopWidgetStore.storageKey))
         let valid = try JSONEncoder().encode([DesktopWidget(kind: .time)])
@@ -433,5 +582,231 @@ final class DesktopWidgetTests: XCTestCase {
         XCTAssertNotNil(DesktopWidget.rgb("#00ff7F"))
         XCTAssertNil(DesktopWidget.rgb("#00ff7"))
         XCTAssertNil(DesktopWidget.rgb("00ff7F0"))
+        XCTAssertNotNil(DesktopWidget.cssRGB("rgb(38, 46, 86)"))
+        XCTAssertNil(DesktopWidget.cssRGB("rgb(300, 0, 0)"))
+        XCTAssertNil(DesktopWidget.cssRGB("#FFFFFF"))
+    }
+
+    func testNowPlayingAndImageDecodeBackwardCompatiblyAndValidateScopesAndAssets() throws {
+        // Older widget records lacking `scope`, Now Playing options, or image fields keep defaults.
+        let legacy = Data(#"[{"id":"old","kind":"time"}]"#.utf8)
+        let decodedLegacy = try DesktopWidgetStore.decode(legacy)
+        XCTAssertEqual(decodedLegacy[0].scope, .everywhere)
+        XCTAssertTrue(decodedLegacy[0].showsArtwork)
+        XCTAssertTrue(decodedLegacy[0].hidesWhenIdle)
+        XCTAssertFalse(decodedLegacy[0].tintsFromArtwork)
+        XCTAssertNil(decodedLegacy[0].imageAsset)
+        XCTAssertEqual(decodedLegacy[0].imageFit, .fit)
+        XCTAssertEqual(decodedLegacy[0].imageCornerRadius, 12)
+
+        // Full round-trip of `.nowPlaying` (wallpaper scope) and `.image` (Space scope).
+        var media = DesktopWidget(id: "np-1", kind: .nowPlaying)
+        media.showsArtwork = false
+        media.hidesWhenIdle = false
+        media.tintsFromArtwork = true
+        media.scope = .wallpapers(["aurora", "rain"])
+
+        var sticker = DesktopWidget(id: "img-1", kind: .image)
+        sticker.imageAsset = .init(assetID: "abcdef0123456789", fileName: "sticker.png", displayName: "cat.png")
+        sticker.imageFit = .fill
+        sticker.imageCornerRadius = 50
+        sticker.scope = .spaces(["default", "space-2"])
+
+        let roundTripped = try DesktopWidgetStore.decode(JSONEncoder().encode([media, sticker]))
+        XCTAssertEqual(roundTripped, [media, sticker])
+
+        // Wallpaper matching helper.
+        XCTAssertTrue(media.matchesWallpaper("aurora"))
+        XCTAssertFalse(media.matchesWallpaper("night"))
+        XCTAssertFalse(media.matchesWallpaper(nil))
+        XCTAssertTrue(sticker.matchesWallpaper(nil))
+        XCTAssertEqual(sticker.pinnedSpaceIDs, ["default", "space-2"])
+        XCTAssertNil(media.pinnedSpaceIDs)
+
+        // Out-of-range / unsafe image asset or scope values are rejected.
+        for bad in [
+            #"[{"id":"a","kind":"image","imageCornerRadius":60}]"#,
+            #"[{"id":"a","kind":"image","imageAsset":{"assetID":"../bad","fileName":"sticker.png","displayName":"x.png"}}]"#,
+            #"[{"id":"a","kind":"image","imageAsset":{"assetID":"abc","fileName":"sub/a.png","displayName":"x.png"}}]"#,
+            #"[{"id":"a","kind":"time","scope":{"wallpapers":{"_0":["wp","wp"]}}}]"#,
+            #"[{"id":"a","kind":"time","scope":{"spaces":{"_0":[""]}}}]"#,
+        ] {
+            XCTAssertThrowsError(try DesktopWidgetStore.decode(Data(bad.utf8)), bad)
+        }
+
+        // Clamping sanitizes scope duplicates and invalid assets cleanly.
+        var dirty = DesktopWidget(kind: .image)
+        dirty.imageCornerRadius = 99
+        dirty.imageAsset = .init(assetID: "../escape", fileName: "a.png", displayName: "bad.png")
+        dirty.scope = .wallpapers(["wp-1", "", "wp-1", "wp-2"])
+        let clean = dirty.clamped()
+        XCTAssertEqual(clean.imageCornerRadius, DesktopWidget.imageCornerRadiusRange.upperBound)
+        XCTAssertNil(clean.imageAsset)
+        XCTAssertEqual(clean.scope, .wallpapers(["wp-1", "wp-2"]))
+        XCTAssertTrue(clean.isValid)
+    }
+
+    func testNowPlayingRenderingSupportsIdleCollapseAdaptivePaletteAndZeroTimers() throws {
+        let formatters = DesktopWidgetRendering.Formatters()
+        var widget = DesktopWidget(kind: .nowPlaying)
+        XCTAssertNil(
+            DesktopWidgetRendering.nextChange(after: inputs(), widgets: [widget]),
+            "Now Playing never schedules a timer")
+
+        // Live idle with default `hidesWhenIdle == true` collapses to `.empty`.
+        let collapsed = DesktopWidgetRendering.content(for: widget, inputs: inputs(), formatters: formatters)
+        XCTAssertEqual(collapsed.drawing, .empty)
+        let collapsedFrame = DesktopWidgetRendering.frame(for: collapsed, widget: widget, display: display)
+        XCTAssertEqual(collapsedFrame.size, NSSize(width: 1, height: 1))
+
+        // With `hidesWhenIdle == false`, idle shows a static fallback card.
+        widget.hidesWhenIdle = false
+        let idleShown = DesktopWidgetRendering.content(for: widget, inputs: inputs(), formatters: formatters)
+        guard case .nowPlaying(let idleCard) = idleShown.drawing else { return XCTFail("expected nowPlaying card") }
+        XCTAssertEqual(idleCard.title.string, String(localized: "Nothing playing"))
+        XCTAssertFalse(idleCard.showsArtwork)
+
+        // Settings preview renders crisp sample track and artwork even when nothing is playing.
+        var previewInputs = inputs()
+        previewInputs.isPreview = true
+        let previewContent = DesktopWidgetRendering.content(for: widget, inputs: previewInputs, formatters: formatters)
+        guard case .nowPlaying(let sampleCard) = previewContent.drawing else { return XCTFail("expected sample card") }
+        XCTAssertEqual(sampleCard.title.string, String(localized: "Midnight Echo"))
+        XCTAssertEqual(sampleCard.subtitle?.string, String(localized: "Luna Waves"))
+        XCTAssertNotNil(sampleCard.artwork)
+
+        // Live playing track with adaptive cover palette tints card plate and text color.
+        widget.tintsFromArtwork = true
+        widget.fill = .gradient
+        let thumb = SystemMediaThumbnail(
+            pngBase64DataURL: "",
+            primaryColor: "rgb(20, 40, 80)",
+            secondaryColor: "rgb(100, 120, 160)",
+            tertiaryColor: "rgb(200, 200, 220)",
+            textColor: "rgb(250, 250, 255)",
+            highContrastColor: "rgb(255, 255, 255)",
+            rgba: [20, 40, 80, 255, 20, 40, 80, 255, 20, 40, 80, 255, 20, 40, 80, 255],
+            width: 2, height: 2)
+        let artwork = DesktopWidgetRendering.MediaSnapshot.artwork(from: thumb, token: 1)
+        var liveInputs = inputs()
+        liveInputs.media = DesktopWidgetRendering.MediaSnapshot(
+            title: "Starlight", artist: "Muse", album: "Black Holes",
+            playback: .playing, artwork: artwork,
+            primaryColor: thumb.primaryColor, textColor: thumb.textColor)
+        let live = DesktopWidgetRendering.content(for: widget, inputs: liveInputs, formatters: formatters)
+        guard case .nowPlaying(let liveCard) = live.drawing else { return XCTFail("expected live card") }
+        XCTAssertEqual(liveCard.title.string, "Starlight")
+        XCTAssertEqual(liveCard.subtitle?.string, "Muse")
+        XCTAssertNotNil(liveCard.artwork)
+        XCTAssertNil(live.look.gradient, "adaptive tint clears gradient to preserve contrast")
+        XCTAssertNotNil(live.look.background, "adaptive tint supplies a tinted card plate")
+    }
+
+    func testImageStickerRenderingManagedStoreCleanupAndBackupPreservation() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("widget-image-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let managed = ManagedUserAssetStore(root: root.appendingPathComponent("UserAssets", isDirectory: true))
+        let imageStore = DesktopWidgetImageStore(managed: managed)
+
+        // Write a valid 40×20 PNG (2:1 landscape aspect) and import it.
+        let pngURL = root.appendingPathComponent("banner.png")
+        try Self.writeTestPNG(to: pngURL, width: 40, height: 20)
+        let asset = try imageStore.importImage(from: pngURL)
+        XCTAssertEqual(asset.displayName, "banner.png")
+        XCTAssertEqual(asset.fileName, "sticker.png")
+        XCTAssertTrue(asset.isValid)
+        XCTAssertNotNil(imageStore.url(for: asset))
+
+        // Re-importing identical bytes deduplicates to the same asset ID.
+        let secondCopy = root.appendingPathComponent("duplicate.png")
+        try FileManager.default.copyItem(at: pngURL, to: secondCopy)
+        let secondAsset = try imageStore.importImage(from: secondCopy)
+        XCTAssertEqual(secondAsset.assetID, asset.assetID)
+
+        // Unsupported extensions and corrupt images are rejected.
+        let textFile = root.appendingPathComponent("notes.txt")
+        try Data("hello".utf8).write(to: textFile)
+        XCTAssertThrowsError(try imageStore.importImage(from: textFile)) {
+            XCTAssertEqual($0 as? DesktopWidgetImageError, .unsupportedFormat)
+        }
+        let corruptPNG = root.appendingPathComponent("corrupt.png")
+        try Data("not a png".utf8).write(to: corruptPNG)
+        XCTAssertThrowsError(try imageStore.importImage(from: corruptPNG)) {
+            XCTAssertEqual($0 as? DesktopWidgetImageError, .unreadableImage)
+        }
+
+        // Static rendering: `.fit` preserves 2:1 aspect, `.fill` fills a square, zero timers.
+        var widget = DesktopWidget(kind: .image)
+        widget.size = 100
+        widget.imageAsset = asset
+        widget.imageFit = .fit
+        widget.imageCornerRadius = 25
+        XCTAssertNil(DesktopWidgetRendering.nextChange(after: inputs(), widgets: [widget]))
+
+        var renderInputs = inputs()
+        renderInputs.resolveImage = { imageStore.loadImage(for: $0) }
+        let fitContent = DesktopWidgetRendering.content(
+            for: widget, inputs: renderInputs, formatters: DesktopWidgetRendering.Formatters())
+        guard case .image(let fitSticker) = fitContent.drawing else { return XCTFail("expected image sticker") }
+        XCTAssertNotNil(fitSticker.image)
+        XCTAssertEqual(fitContent.size.width, 200, accuracy: 1)
+        XCTAssertEqual(fitContent.size.height, 100, accuracy: 1)
+        XCTAssertEqual(fitSticker.cornerRadius, 25, accuracy: 0.5)
+
+        widget.imageFit = .fill
+        let fillContent = DesktopWidgetRendering.content(
+            for: widget, inputs: renderInputs, formatters: DesktopWidgetRendering.Formatters())
+        XCTAssertEqual(fillContent.size.width, 200, accuracy: 1)
+        XCTAssertEqual(fillContent.size.height, 200, accuracy: 1)
+
+        // Unconfigured image widget collapses on live desktop and shows a placeholder in Settings preview.
+        let emptySticker = DesktopWidget(kind: .image)
+        let liveEmpty = DesktopWidgetRendering.content(
+            for: emptySticker, inputs: renderInputs, formatters: DesktopWidgetRendering.Formatters())
+        XCTAssertEqual(liveEmpty.drawing, .empty)
+        renderInputs.isPreview = true
+        let previewEmpty = DesktopWidgetRendering.content(
+            for: emptySticker, inputs: renderInputs, formatters: DesktopWidgetRendering.Formatters())
+        guard case .image(let placeholder) = previewEmpty.drawing else { return XCTFail("expected placeholder") }
+        XCTAssertTrue(placeholder.isPlaceholder)
+        XCTAssertNil(placeholder.image)
+
+        // Managed sticker assets survive `.wmbackup` export and validation cleanly.
+        let backupURL = root.deletingLastPathComponent()
+            .appendingPathComponent("widget-backup-\(UUID().uuidString).wmbackup")
+        defer { try? FileManager.default.removeItem(at: backupURL) }
+        let defaults = try TemporaryDefaults.make(for: self).defaults
+        let widgetData = try JSONEncoder().encode([widget])
+        defaults.set(widgetData, forKey: DesktopWidgetStore.storageKey)
+        let backupService = WallpaperBackupService(supportRoot: root)
+        let prefs = WallpaperBackupPreferences(values: [
+            DesktopWidgetStore.storageKey: try WallpaperBackupPreferences.encode(widgetData),
+        ])
+        try backupService.export(to: backupURL, includeLibrary: false, preferences: prefs)
+        let preview = try backupService.preview(package: backupURL, preferences: WallpaperBackupPreferences(values: [:]))
+        XCTAssertGreaterThan(preview.byteCount, 0)
+
+        // Pruning removes unreferenced sticker assets from manifest and disk.
+        imageStore.pruneUnused(keeping: [asset.assetID])
+        XCTAssertNotNil(imageStore.url(for: asset), "live sticker is kept")
+        imageStore.pruneUnused(keeping: [])
+        XCTAssertNil(imageStore.url(for: asset), "unused sticker is reclaimed")
+    }
+
+    private static func writeTestPNG(to url: URL, width: Int, height: Int) throws {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { throw XCTSkip("CGContext unavailable") }
+        ctx.setFillColor(CGColor(colorSpace: space, components: [0.2, 0.6, 0.9, 1])!)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let image = try XCTUnwrap(ctx.makeImage())
+        let rep = NSBitmapImageRep(cgImage: image)
+        let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        try png.write(to: url)
     }
 }

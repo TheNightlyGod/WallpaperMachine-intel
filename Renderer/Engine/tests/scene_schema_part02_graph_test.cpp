@@ -2,10 +2,14 @@
 // survive because another layer depends on them, where a child of a group-like parent hangs, the
 // order of layers declared before their parent, and how a camera node follows its parents.
 #include "support/schema_fixtures_part02.hpp"
+#include "RenderCommon/ScenePass.hpp"
+#include "RenderCommon/SceneToRenderGraph.hpp"
+#include "RenderGraph/RenderGraph.hpp"
 
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,6 +52,36 @@ TEST(HiddenLayerRetention, AHiddenImageIsKeptWhenAVisibleLayerDependsOnIt)
     SceneNode* consumer = FindRootChild(*scene, "consumer");
     ASSERT_NE(consumer, nullptr);
     EXPECT_TRUE(consumer->Visible());
+}
+
+TEST(HiddenLayerRetention, AModelMaterialCanSampleAHiddenImage)
+{
+    auto assets = BasicAssets();
+    Add(assets, LeafModelAssets());
+    assets["/mat/head.json"] = LeafMaterialText({ { "textures", Json::array({ "_rt_imageLayerComposite_159_a" }) } });
+    ParseRig rig(std::move(assets));
+    auto scene = rig.Parse(PerspectiveScene(Json::array({
+        ImageLayer(159, "hidden picture", { { "visible", false } }),
+        { { "id", 160 }, { "name", "reader" }, { "model", "planet.mdl" }, { "dependencies", Json::array({ 159 }) } }
+    }), { { "bloom", false } }));
+    ASSERT_NE(scene, nullptr);
+    auto* model = FindRootChild(*scene, "reader");
+    ASSERT_NE(model, nullptr);
+    auto graph = sceneToRenderGraph(*scene);
+    ASSERT_NE(graph, nullptr);
+    const auto* picture = FindRootChild(*scene, "hidden picture");
+    ASSERT_NE(picture, nullptr);
+    EXPECT_FALSE(picture->Visible());
+    std::optional<rg::NodeID> producer, reader;
+    for (const auto id : graph->topologicalOrder()) {
+        const auto* draw = dynamic_cast<const rg::DrawPass*>(graph->getPass(id));
+        if (!draw) continue;
+        if (draw->desc().output == LayerCompositeTargetKey(159)) producer = id;
+        if (draw->desc().node == model && draw->desc().material_slot == 0) reader = id;
+    }
+    ASSERT_TRUE(producer);
+    ASSERT_TRUE(reader);
+    EXPECT_TRUE(graph->mustPrecede(*producer, *reader));
 }
 
 // R-2.14 / B-2.13 row 2

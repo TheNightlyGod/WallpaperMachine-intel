@@ -6,6 +6,19 @@ struct WallpaperSurfaceVisibility: Equatable, Sendable {
     let isVisible: Bool
 }
 
+/// The AppKit window attributes used to decide wallpaper visibility.
+@MainActor
+protocol WallpaperPresentationWindow {
+    var wallpaperDisplayID: UInt32? { get }
+    var occlusionState: NSWindow.OcclusionState { get }
+    var isVisible: Bool { get }
+    var isOnActiveSpace: Bool { get }
+}
+
+extension NSWindow: WallpaperPresentationWindow {
+    var wallpaperDisplayID: UInt32? { screen.flatMap(SystemDisplays.id(of:)) }
+}
+
 /// Strongest global presentation wins: `.unloaded` > `.suspended` > `.running`.
 enum GlobalPresentation: Comparable, Sendable {
     case running
@@ -34,7 +47,7 @@ enum GlobalPresentation: Comparable, Sendable {
 }
 
 /// Suspends wallpaper presentation per display while no pixel from that display
-/// can reach the user, or, unless the user chose to keep it running, while
+/// can reach the user, or, when the user chose to pause for it, while
 /// other windows cover that display's working area, or, if the user chose to
 /// play only where they are working, while the pointer is on another display
 /// that still shows its wallpaper; and globally only for conditions that really
@@ -54,6 +67,12 @@ enum GlobalPresentation: Comparable, Sendable {
 /// volume is multiplied by while that sound lasts. It is a channel of its own beside the mute, so
 /// a mute from anywhere still silences, and no saved volume is rewritten.
 ///
+/// A covered desktop can act on sound instead of pausing (`DesktopCoveredAction.mute` and
+/// `.reduceVolume`). The mute and the gain reach every display at once, so that choice holds only
+/// while other windows cover the working area of every display whose wallpaper is in view
+/// (`isDesktopCoveredForSound`): a wallpaper still in view anywhere keeps its sound. It waits for
+/// the same settle as a covered display's pause, and uncovering any of them lifts it at once.
+///
 /// A further channel, beside presentation and audio, carries the conditions that chose Reduced
 /// quality (`QualityReduction`): wallpapers keep presenting, only at a lower frame-rate ceiling
 /// and render scale. It is decided and acknowledged on its own, never changes
@@ -67,11 +86,18 @@ final class WallpaperPresentationPolicy {
     private let windowCenter: NotificationCenter
     private let surfaces: @MainActor () -> [WallpaperSurfaceVisibility]
     private let sessionState: @MainActor () -> WallpaperPresentationAuthority.SessionState
+    /// Optional live hardware probe (`DisplayPowerProbe.system.displaysAsleep(for: nil)`) used on
+    /// startup, wake, screen-parameter changes and session transitions so missed sleep or wake
+    /// notifications cannot leave displays misclassified. Nil in unit tests that drive notifications
+    /// directly without display hardware.
+    private let displaysAsleepProbe: (@MainActor () -> Bool)?
     private let displaySleepAction: @MainActor () -> DisplaySleepAction
+    private let hidesWindowsForScreenTime: @MainActor () -> Bool
     private let appRuleActions: @MainActor () -> Set<AppRuleAction>
     private let otherAudioActive: @MainActor () -> Bool
     private let otherAudioAction: @MainActor () -> OtherAudioAction
-    /// The share of its own volume a wallpaper keeps under Reduce volume, from 0 to 1.
+    /// The share of its own volume a wallpaper keeps under Reduce volume, from 0 to 1: one level
+    /// for other-app sound and for a covered desktop.
     private let otherAudioVolume: @MainActor () -> Float
     private let userMuted: @MainActor () -> Bool
     private let desktopCoveredAction: @MainActor () -> DesktopCoveredAction
@@ -82,11 +108,12 @@ final class WallpaperPresentationPolicy {
     private let inactiveDisplays: @MainActor (Set<UInt32>) -> Set<UInt32>
     private let screenLayout: @MainActor () -> [NSRect]
     private let requestedQualityReductions: @MainActor () -> Set<QualityReduction>
-    /// Owned only when neither surfaces nor coverage were injected.
+    /// Owned only when using the system inputs.
     private let probes: WallpaperCoverageProbes?
     private let occlusionSettleDelay: Duration
     private let counters: RuntimeCounters
     private let applyGlobal: @MainActor (GlobalPresentation, @escaping ApplyCompletion) -> Void
+    private let applyDesktopWindowsHidden: @MainActor (Bool) -> Void
     private let applyAudio: @MainActor (Bool, @escaping ApplyCompletion) -> Void
     private let applyAudioGain: @MainActor (Float, @escaping ApplyCompletion) -> Void
     private let applyQuality: @MainActor (Set<QualityReduction>, @escaping ApplyCompletion) -> Void
@@ -110,6 +137,7 @@ final class WallpaperPresentationPolicy {
     /// The screens and working areas the last screen change found.
     private var evaluatedScreenLayout: [NSRect]?
     private var settle: Task<Void, Never>?
+    private var spaceRecheck: Task<Void, Never>?
     private var appliedGlobal: GlobalPresentation? = .running
     private var appliedAudio: Bool? = false
     /// The gain the bridge was last told; it starts at each wallpaper's own volume. Nil after a
@@ -129,11 +157,22 @@ final class WallpaperPresentationPolicy {
     private var deliveryInFlight = false
     /// Conditions under which no display at all can present, and how hard.
     private(set) var globalPresentation: GlobalPresentation = .running
-    /// Wallpaper audio held down by the user's mute of every wallpaper, a mute rule or other-app audio.
+    /// Whether desktop-level windows are currently withdrawn (`orderOut`) from WindowServer:
+    /// always while displays sleep, the screen is locked or another user session has the console,
+    /// and additionally while any global pause/stop rule holds when `hidesWindowsForScreenTime` is on.
+    private(set) var desktopWindowsHidden = false
+    /// Wallpaper audio held down by the user's mute of every wallpaper, a mute rule, a covered
+    /// desktop or other-app audio.
     private(set) var isAudioSuppressed = false
-    /// What every wallpaper's own volume is multiplied by: 1 unless another app plays sound and
-    /// the user chose to turn wallpapers down for it.
+    /// What every wallpaper's own volume is multiplied by: 1 unless another app plays sound or
+    /// windows cover the desktop, and the user chose to turn wallpapers down for it.
     private(set) var audioGain: Float = 1
+    /// Other windows have covered the working area of every display whose wallpaper is in view for
+    /// the settle delay, while the covered-desktop choice acts on sound. Kept while no wallpaper is
+    /// in view at all (a full-screen app, sleeping displays, or covered displays that the choice,
+    /// changed to Pause, now pauses), so none of those brings a burst of sound; cleared at once
+    /// when a wallpaper is in view uncovered or the choice becomes Keep running.
+    private(set) var isDesktopCoveredForSound = false
     /// The conditions asking for the reduced-quality profile, whatever presentation does.
     private(set) var qualityReductions: Set<QualityReduction> = []
     /// Displays suspended on their own, by occlusion or a covered working area.
@@ -180,6 +219,10 @@ final class WallpaperPresentationPolicy {
     /// when `start()` ran (nothing was seen to unlock), nor for `stop()`. Callers must only read
     /// the policy from it: it runs inside `evaluate()`.
     var onSessionUnlocked: (@MainActor () -> Void)?
+    /// Called after an evaluation that finds `isUnattended` changed since the last one reported.
+    /// Like `onSessionUnlocked`, it runs inside `evaluate()`, so callers must only read the policy.
+    var onAttendanceChanged: (@MainActor () -> Void)?
+    private var reportedUnattended = false
 
     /// Between `start()` and `stop()`.
     private var isRunning: Bool { !observers.isEmpty }
@@ -192,8 +235,13 @@ final class WallpaperPresentationPolicy {
         lockCenter: NotificationCenter = DistributedNotificationCenter.default(),
         windowCenter: NotificationCenter = .default,
         surfaces: (@MainActor () -> [WallpaperSurfaceVisibility])? = nil,
+        windows: (@MainActor () -> [any WallpaperPresentationWindow])? = nil,
+        probeOcclusion: (@MainActor (UInt32) -> NSWindow.OcclusionState?)? = nil,
+        spaceTopology: WallpaperSpaceMonitor.Provider? = nil,
         sessionState: (@MainActor () -> WallpaperPresentationAuthority.SessionState)? = nil,
+        displaysAsleepProbe: (@MainActor () -> Bool)? = nil,
         displaySleepAction: (@MainActor () -> DisplaySleepAction)? = nil,
+        hidesWindowsForScreenTime: (@MainActor () -> Bool)? = nil,
         appRuleActions: (@MainActor () -> Set<AppRuleAction>)? = nil,
         otherAudioActive: (@MainActor () -> Bool)? = nil,
         otherAudioAction: (@MainActor () -> OtherAudioAction)? = nil,
@@ -209,6 +257,7 @@ final class WallpaperPresentationPolicy {
         occlusionSettleDelay: Duration = .seconds(1),
         counters: RuntimeCounters? = nil,
         applyGlobal: @escaping @MainActor (GlobalPresentation, @escaping ApplyCompletion) -> Void,
+        applyDesktopWindowsHidden: (@MainActor (Bool) -> Void)? = nil,
         applyAudio: (@MainActor (Bool, @escaping ApplyCompletion) -> Void)? = nil,
         applyAudioGain: (@MainActor (Float, @escaping ApplyCompletion) -> Void)? = nil,
         applyQuality: (@MainActor (Set<QualityReduction>, @escaping ApplyCompletion) -> Void)? = nil,
@@ -217,9 +266,10 @@ final class WallpaperPresentationPolicy {
         self.workspaceCenter = workspaceCenter
         self.lockCenter = lockCenter
         self.windowCenter = windowCenter
-        self.surfaces = surfaces ?? { Self.systemSurfaces() }
         self.sessionState = sessionState ?? { .current() }
+        self.displaysAsleepProbe = displaysAsleepProbe
         self.displaySleepAction = displaySleepAction ?? { .pause }
+        self.hidesWindowsForScreenTime = hidesWindowsForScreenTime ?? { false }
         self.appRuleActions = appRuleActions ?? { [] }
         self.otherAudioActive = otherAudioActive ?? { false }
         self.otherAudioAction = otherAudioAction ?? { .keepRunning }
@@ -227,16 +277,22 @@ final class WallpaperPresentationPolicy {
         self.userMuted = userMuted ?? { false }
         self.desktopCoveredAction = desktopCoveredAction ?? { .keepRunning }
         self.keepsCoverageProbes = keepsCoverageProbes ?? { false }
-        if let coveredDisplays {
-            self.coveredDisplays = coveredDisplays
-            probes = nil
-        } else if surfaces == nil {
-            let probes = WallpaperCoverageProbes()
-            self.coveredDisplays = { probes.coveredDisplayIDs() }
-            self.probes = probes
+        let probes = surfaces == nil && windows == nil && coveredDisplays == nil && probeOcclusion == nil
+            ? WallpaperCoverageProbes() : nil
+        self.probes = probes
+        self.coveredDisplays = coveredDisplays ?? { probes?.coveredDisplayIDs() ?? [] }
+        if let surfaces {
+            self.surfaces = surfaces
         } else {
-            self.coveredDisplays = { [] }
-            probes = nil
+            let probeOcclusion = probeOcclusion ?? { probes?.occlusionState(on: $0) }
+            let spaceTopology = spaceTopology ?? { WallpaperSpaceMonitor.shared.displays }
+            self.surfaces = {
+                if let windows {
+                    return Self.windowSurfaces(windows(), probeOcclusion: probeOcclusion, spaceTopology: spaceTopology)
+                }
+                let systemWindows = Self.wallpaperWindows().lazy.map { $0 as any WallpaperPresentationWindow }
+                return Self.windowSurfaces(systemWindows, probeOcclusion: probeOcclusion, spaceTopology: spaceTopology)
+            }
         }
         self.nonDesktopDisplays = nonDesktopDisplays ?? { [] }
         self.inactiveDisplays = inactiveDisplays ?? { _ in [] }
@@ -245,6 +301,7 @@ final class WallpaperPresentationPolicy {
         self.occlusionSettleDelay = occlusionSettleDelay
         self.counters = counters ?? .shared
         self.applyGlobal = applyGlobal
+        self.applyDesktopWindowsHidden = applyDesktopWindowsHidden ?? { _ in }
         self.applyAudio = applyAudio ?? { _, completion in completion(.success(())) }
         self.applyAudioGain = applyAudioGain ?? { _, completion in completion(.success(())) }
         self.applyQuality = applyQuality ?? { _, completion in completion(.success(())) }
@@ -256,6 +313,7 @@ final class WallpaperPresentationPolicy {
         for (name, asleep) in [
             (NSWorkspace.screensDidSleepNotification, true),
             (NSWorkspace.screensDidWakeNotification, false),
+            (NSWorkspace.willSleepNotification, true),
         ] {
             observers.append((workspaceCenter, workspaceCenter.addObserver(
                 forName: name, object: nil, queue: .main
@@ -269,6 +327,16 @@ final class WallpaperPresentationPolicy {
                 }
             }))
         }
+        observers.append((workspaceCenter, workspaceCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.displaysAsleep = self.displaysAsleepProbe?() ?? false
+                self.sessionLockStale = true
+                self.evaluate()
+            }
+        }))
         // Switching users away and back changes the session without a lock notification:
         // away, another session has the screens; back, this one has them again.
         for name in [
@@ -301,7 +369,7 @@ final class WallpaperPresentationPolicy {
         observers.append((windowCenter, windowCenter.addObserver(
             forName: WallpaperSpaceMonitor.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.evaluate() }
+            MainActor.assumeIsolated { self?.spaceChanged() }
         }))
         // A resolution change or the Dock appearing moves the working area the
         // coverage probes measure.
@@ -311,14 +379,49 @@ final class WallpaperPresentationPolicy {
             MainActor.assumeIsolated { self?.screenParametersChanged() }
         }))
         evaluatedScreenLayout = screenLayout()
+        if let probe = displaysAsleepProbe {
+            displaysAsleep = probe()
+        }
         evaluate()
     }
 
+    private func spaceChanged() {
+        spaceRecheck?.cancel()
+        spaceRecheck = nil
+        evaluate()
+        // The topology can arrive before AppKit updates isOnActiveSpace. Neither the wallpaper
+        // nor a probe is guaranteed to emit an occlusion event when that bit catches up.
+        // A window may temporarily have no screen, even though its renderer remains suspended.
+        let waiting = suspendedDisplayIDs.union(appliedDisplays.compactMap { $0.value ? $0.key : nil })
+            .union(failedDisplays).subtracting(nonDesktopDisplays())
+        guard isRunning, !waiting.isEmpty else { return }
+        spaceRecheck = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.spaceRecheck = nil } }
+            for delay: Duration in [.milliseconds(100), .milliseconds(300)] {
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                let stillWaiting = waiting.filter {
+                    self.suspendedDisplayIDs.contains($0) || self.appliedDisplays[$0] == true
+                        || self.failedDisplays.contains($0)
+                }
+                guard !stillWaiting.isEmpty else { return }
+                // Leave the ordinary suspension settle alone unless a display can resume.
+                if self.currentSurfaces().contains(where: { $0.isVisible && stillWaiting.contains($0.displayID) }) {
+                    self.evaluate()
+                }
+            }
+        }
+    }
+
     /// An XDR display posts a screen change for every frame of an EDR headroom ramp.
-    /// Only a screen or working area that moved changes what the policy decides from here.
+    /// Only a screen or working area that moved — or a display-sleep state change detected
+    /// via `displaysAsleepProbe` — changes what the policy decides from here.
     private func screenParametersChanged() {
         let layout = screenLayout()
-        guard layout != evaluatedScreenLayout else { return }
+        let probedSleep = displaysAsleepProbe?()
+        let sleepChanged = probedSleep.map { $0 != displaysAsleep } ?? false
+        guard layout != evaluatedScreenLayout || sleepChanged else { return }
+        if let probedSleep { displaysAsleep = probedSleep }
         evaluatedScreenLayout = layout
         evaluate()
     }
@@ -329,11 +432,17 @@ final class WallpaperPresentationPolicy {
     }
 
     func stop() {
+        spaceRecheck?.cancel()
+        spaceRecheck = nil
         settle?.cancel()
         settle = nil
         for (center, token) in observers { center.removeObserver(token) }
         observers.removeAll()
         probes?.removeAll()
+        if desktopWindowsHidden {
+            desktopWindowsHidden = false
+            applyDesktopWindowsHidden(false)
+        }
         displaysAsleep = false
         sessionLocked = false
         sessionOnConsole = true
@@ -345,6 +454,7 @@ final class WallpaperPresentationPolicy {
         globalPresentation = .running
         isAudioSuppressed = false
         audioGain = 1
+        isDesktopCoveredForSound = false
         qualityReductions = []
         deliverPending()
     }
@@ -358,7 +468,9 @@ final class WallpaperPresentationPolicy {
         "MWEWallpaperDesktopWindow",
         "MWEWebWallpaperDesktopWindow",
         "MWENativeVideoDesktopWindow",
+        "MWENativeVideoSpanDesktopWindow",
         "MWEWebMVideoDesktopWindow",
+        "MWEStillImageSpanDesktopWindow",
     ]
 
     static func isWallpaperWindow(_ window: NSWindow) -> Bool {
@@ -380,12 +492,22 @@ final class WallpaperPresentationPolicy {
     /// Wallpaper visibility grouped by display. A display counts as visible
     /// when any of its wallpaper windows is visible, so a second window that
     /// AppKit reports as occluded cannot hide a live one.
-    static func systemSurfaces() -> [WallpaperSurfaceVisibility] {
+    private static func windowSurfaces(
+        _ windows: some Sequence<any WallpaperPresentationWindow>,
+        probeOcclusion: (UInt32) -> NSWindow.OcclusionState?,
+        spaceTopology: WallpaperSpaceMonitor.Provider
+    ) -> [WallpaperSurfaceVisibility] {
         var visibility: [UInt32: Bool] = [:]
-        for window in wallpaperWindows() {
-            guard let displayID = window.screen.flatMap(SystemDisplays.id(of:)) else { continue }
-            let visible = window.occlusionState.contains(.visible)
-            visibility[displayID] = (visibility[displayID] ?? false) || visible
+        for window in windows {
+            guard let displayID = window.wallpaperDisplayID,
+                  visibility[displayID] != true else { continue }
+            // AppKit's positive signal also permits an early resume during a preview. For a
+            // negative signal, require an exposed probe and an ordered window on the active
+            // desktop. Space membership alone cannot tell whether other windows hide it.
+            visibility[displayID] = window.occlusionState.contains(.visible)
+                || (probeOcclusion(displayID)?.contains(.visible) == true
+                    && spaceTopology()?[String(displayID)]?.current != nil
+                    && window.isVisible && window.isOnActiveSpace)
         }
         return visibility
             .map { WallpaperSurfaceVisibility(displayID: $0.key, isVisible: $0.value) }
@@ -443,13 +565,38 @@ final class WallpaperPresentationPolicy {
         return unusedDisplays(in: current, hidden: hidden).subtracting(hidden)
     }
 
-    /// Probes exist only while a covered desktop pauses, or while `keepsCoverageProbes` asks for
-    /// their occlusion changes (the sign `AppRuleMonitor` takes that the app in front lost or
-    /// regained its windows), so keeping the wallpaper running costs no extra windows otherwise.
+    /// What windows do to the wallpapers in view, for a covered-desktop choice that acts on sound:
+    /// true while they cover the working area of every display whose wallpaper is in view (on
+    /// screen and not paused for a full-screen app or for the user working elsewhere), false while
+    /// one of those is uncovered or the choice is Keep running, and nil while no wallpaper is in
+    /// view at all, which leaves the last answer standing. Under Pause a covered display is out of
+    /// view already, so it is never true, and a desktop covered while the choice changed to Pause
+    /// stays quiet until a wallpaper shows uncovered.
+    private func soundCoverage(_ current: [WallpaperSurfaceVisibility]) -> Bool? {
+        let action = desktopCoveredAction()
+        guard action.watchesCoverage else { return false }
+        let inView = Set(current.filter(\.isVisible).map(\.displayID))
+        guard !inView.isEmpty else { return nil }
+        return action.actsOnSound && inView.isSubset(of: coveredDisplays())
+    }
+
+    /// Windows have covered every wallpaper in view for the settle delay: the covered-desktop
+    /// choice now mutes or turns down every wallpaper.
+    private func coverSound() {
+        guard !isDesktopCoveredForSound else { return }
+        isDesktopCoveredForSound = true
+        AppLog.info("windows cover every wallpaper in view")
+        adoptAudio()
+    }
+
+    /// Probes exist only while a covered desktop pauses or acts on sound, or while
+    /// `keepsCoverageProbes` asks for their occlusion changes (the sign `AppRuleMonitor` takes
+    /// that the app in front lost or regained its windows), and never while desktop windows are
+    /// withdrawn or unloaded, so keeping the wallpaper running or withdrawn costs no extra windows.
     /// Kept for that alone, a covered probe pauses nothing.
-    private func syncProbes() {
+    private func syncProbes(hiding: Bool) {
         guard let probes, !observers.isEmpty else { return }
-        if desktopCoveredAction() == .pause || keepsCoverageProbes() {
+        if !hiding && (desktopCoveredAction().watchesCoverage || keepsCoverageProbes()) {
             probes.sync()
         } else {
             probes.removeAll()
@@ -461,8 +608,13 @@ final class WallpaperPresentationPolicy {
         // Reported when evaluate() returns, whichever path it takes, so `globalPresentation` is
         // already settled for the callback.
         var unlocked = false
-        defer { if unlocked { onSessionUnlocked?() } }
-        syncProbes()
+        defer {
+            if unlocked { onSessionUnlocked?() }
+            if isUnattended != reportedUnattended {
+                reportedUnattended = isUnattended
+                onAttendanceChanged?()
+            }
+        }
         if sessionLockStale || sessionLocked || !sessionOnConsole {
             let wasLocked = sessionLocked
             let wasOnConsole = sessionOnConsole
@@ -475,14 +627,60 @@ final class WallpaperPresentationPolicy {
             if wasOnConsole != sessionOnConsole {
                 AppLog.info(sessionOnConsole ? "session is on the console again" : "session switched away from the console")
             }
+            if let probe = displaysAsleepProbe {
+                if !displaysAsleep, sessionLocked || !sessionOnConsole, probe() {
+                    displaysAsleep = true
+                } else if displaysAsleep, unlocked || (!wasOnConsole && sessionOnConsole), !probe() {
+                    displaysAsleep = false
+                }
+            }
         }
         let presentation = resolvedPresentation()
-        let audio = resolvedAudioSuppressed()
-        let gain = resolvedAudioGain()
+        let hideWindows = resolvedDesktopWindowsHidden(presentation: presentation)
         let quality = requestedQualityReductions()
+        if desktopWindowsHidden != hideWindows {
+            desktopWindowsHidden = hideWindows
+            AppLog.info(hideWindows ? "desktop windows hidden" : "desktop windows restored")
+            applyDesktopWindowsHidden(hideWindows)
+        }
+        syncProbes(hiding: hideWindows || presentation == .unloaded)
+        if hideWindows {
+            // While desktop windows are intentionally ordered out by this policy, AppKit reports
+            // them invisible/occluded; do not let that pollute per-display occlusion state.
+            settle?.cancel()
+            settle = nil
+            if presentation != globalPresentation {
+                globalPresentation = presentation
+                AppLog.info("presentation \(presentation.logLabel)")
+            }
+            adoptAudio()
+            adopt(quality: quality)
+            deliverPending()
+            return
+        }
         let current = currentSurfaces()
         let hidden = Set(current.filter { !$0.isVisible }.map(\.displayID))
         let known = Set(current.map(\.displayID))
+        // A covered desktop that acts on sound lets go at once and takes hold after the settle,
+        // as a covered display's pause does.
+        let coverage = soundCoverage(current)
+        if coverage == false, isDesktopCoveredForSound {
+            isDesktopCoveredForSound = false
+            AppLog.info("a wallpaper in view is uncovered")
+        }
+        // A covered wallpaper resuming from any per-display pause must take the sound setting
+        // first (including Pause -> Mute/Reduce volume). Another settle would let it play at full
+        // volume meanwhile, even if a sibling display only just became covered. With no paused
+        // wallpaper resuming, sound keeps the ordinary coverage settle below. A disconnect clears
+        // the desired pause but retains the acknowledged or unknown bridge state, so include the
+        // same retained pauses that reconciliation below can resume.
+        if coverage == true, !isDesktopCoveredForSound,
+           known.subtracting(hidden).contains(where: {
+               suspendedDisplayIDs.contains($0) || appliedDisplays[$0] == true || failedDisplays.contains($0)
+           }) {
+            coverSound()
+        }
+        let coversSound = coverage == true && !isDesktopCoveredForSound
         settle?.cancel()
         settle = nil
 
@@ -510,19 +708,11 @@ final class WallpaperPresentationPolicy {
             globalPresentation = presentation
             AppLog.info("presentation \(presentation.logLabel)")
         }
-        if audio != isAudioSuppressed {
-            isAudioSuppressed = audio
-            AppLog.info("wallpaper audio \(audio ? "suppressed" : "restored")")
-        }
-        if gain != audioGain {
-            audioGain = gain
-            AppLog.info(gain < 1
-                ? "wallpaper volume reduced to \(Int((gain * 100).rounded()))%"
-                : "wallpaper volume restored")
-        }
+        adoptAudio()
         adopt(quality: quality)
         // Resume once both visibility and the Space snapshot allow it. Delay suspension so a
-        // brief occlusion or a Mission Control pass does not freeze a visible wallpaper.
+        // brief occlusion or a Mission Control pass does not freeze a visible wallpaper, and
+        // a covered desktop's mute or lower volume so it does not cut the sound.
         let revealed = suspendedDisplayIDs.subtracting(hidden)
         let newlyHidden = hidden.subtracting(suspendedDisplayIDs)
         if !revealed.isEmpty {
@@ -530,11 +720,12 @@ final class WallpaperPresentationPolicy {
             pendingDisplays.formUnion(revealed)
             AppLog.info("presentation resumed for displays \(revealed.sorted())")
         }
-        guard !newlyHidden.isEmpty else {
+        guard !newlyHidden.isEmpty || coversSound else {
             deliverPending()
             return
         }
         guard occlusionSettleDelay > .zero else {
+            if coversSound { coverSound() }
             commitHidden(newlyHidden)
             return
         }
@@ -542,10 +733,29 @@ final class WallpaperPresentationPolicy {
             guard let self else { return }
             do { try await Task.sleep(for: self.occlusionSettleDelay) } catch { return }
             guard !Task.isCancelled else { return }
-            let stillHidden = Set(self.currentSurfaces().filter { !$0.isVisible }.map(\.displayID))
+            let settled = self.currentSurfaces()
+            if coversSound, self.soundCoverage(settled) == true { self.coverSound() }
+            let stillHidden = Set(settled.filter { !$0.isVisible }.map(\.displayID))
             self.commitHidden(newlyHidden.intersection(stillHidden))
         }
         deliverPending()
+    }
+
+    /// Takes the audio decisions as they stand now, the mute and then the gain, and logs each
+    /// that changed. Delivery follows from `deliverPending()`.
+    private func adoptAudio() {
+        let audio = resolvedAudioSuppressed()
+        if audio != isAudioSuppressed {
+            isAudioSuppressed = audio
+            AppLog.info("wallpaper audio \(audio ? "suppressed" : "restored")")
+        }
+        let gain = resolvedAudioGain()
+        if gain != audioGain {
+            audioGain = gain
+            AppLog.info(gain < 1
+                ? "wallpaper volume reduced to \(Int((gain * 100).rounded()))%"
+                : "wallpaper volume restored")
+        }
     }
 
     private func resolvedPresentation() -> GlobalPresentation {
@@ -569,19 +779,36 @@ final class WallpaperPresentationPolicy {
         return strongest
     }
 
-    /// The user's mute holds on its own; the rules and other-app audio each hold too, so turning
-    /// the user's mute off while one of them still applies keeps the wallpapers silent.
+    /// Whether desktop-level windows should be ordered out of WindowServer: always while the
+    /// desktop cannot be seen at all (displays asleep, screen locked, or another user session has
+    /// the console), and additionally whenever any global rule pauses or stops presentation while
+    /// Screen Time compatibility mode is enabled.
+    private func resolvedDesktopWindowsHidden(presentation: GlobalPresentation) -> Bool {
+        if displaysAsleep || sessionLocked || !sessionOnConsole { return true }
+        return hidesWindowsForScreenTime() && presentation != .running
+    }
+
+    /// The user's mute holds on its own; the rules, a covered desktop and other-app audio each hold
+    /// too, so turning the user's mute off while one of them still applies keeps the wallpapers
+    /// silent.
     private func resolvedAudioSuppressed() -> Bool {
         if userMuted() { return true }
         if appRuleActions().contains(.mute) { return true }
+        // Pause holds the silence of a desktop that was already covered while its covered
+        // displays wait out the settle, instead of letting the sound out for that second.
+        if isDesktopCoveredForSound, [.mute, .pause].contains(desktopCoveredAction()) { return true }
         return otherAudioActive() && otherAudioAction() == .mute
     }
 
-    /// Only other-app audio turns wallpapers down, and only when that is the choice made for it;
-    /// Mute and Pause act through their own channels at the volume each wallpaper saved. A level
-    /// outside 0 to 1 is held to the nearest end, so the bridge is never handed one it refuses.
+    /// Other-app audio and a covered desktop turn wallpapers down, each only when that is the
+    /// choice made for it, and both to the one shared level, so when both hold the volume is not
+    /// lowered twice. Mute and Pause act through their own channels at the volume each wallpaper
+    /// saved. A level outside 0 to 1 is held to the nearest end, so the bridge is never handed one
+    /// it refuses.
     private func resolvedAudioGain() -> Float {
-        guard otherAudioActive(), otherAudioAction() == .reduceVolume else { return 1 }
+        let forOtherAudio = otherAudioActive() && otherAudioAction() == .reduceVolume
+        let forCoveredDesktop = isDesktopCoveredForSound && desktopCoveredAction() == .reduceVolume
+        guard forOtherAudio || forCoveredDesktop else { return 1 }
         let level = otherAudioVolume()
         return level.isFinite ? min(max(level, 0), 1) : 1
     }
@@ -610,9 +837,9 @@ final class WallpaperPresentationPolicy {
 
     private func deliverPending() {
         guard !deliveryInFlight else { return }
-        // The global condition is the coarser one, so it goes first. Audio (the mute,
-        // then the gain) and quality follow, then per-display occlusion, one
-        // acknowledgement at a time.
+        // The global condition is the coarser one, so it goes first. Audio (a mute before
+        // the gain, its release after a lower one) and quality follow, then per-display
+        // occlusion, one acknowledgement at a time.
         if appliedGlobal != globalPresentation {
             let presentation = globalPresentation
             let resumes = isRunning && presentation == .running && appliedGlobal != .running
@@ -636,18 +863,14 @@ final class WallpaperPresentationPolicy {
             }
             return
         }
-        if appliedAudio != isAudioSuppressed {
-            let suppressed = isAudioSuppressed
-            deliveryInFlight = true
-            applyAudio(suppressed) { [self] result in
-                deliveryInFlight = false
-                guard case .success = result else {
-                    appliedAudio = nil
-                    return
-                }
-                appliedAudio = suppressed
-                deliverPending()
-            }
+        // A mute goes before a new gain, and its release waits for any gain that could be louder
+        // than the decision, so sound never plays for a moment above it (Mute to Reduce volume,
+        // say). A gain the bridge refused is unknown, so the release waits for it unless the
+        // decision is full volume, which no gain exceeds.
+        let releasesMute = appliedAudio != isAudioSuppressed && !isAudioSuppressed
+        let gainNoLouder = appliedAudioGain.map { $0 <= audioGain } ?? (audioGain >= 1)
+        if appliedAudio != isAudioSuppressed, !releasesMute || gainNoLouder {
+            deliverAudioSuppression()
             return
         }
         if appliedAudioGain != audioGain {
@@ -663,6 +886,10 @@ final class WallpaperPresentationPolicy {
                 appliedAudioGain = gain
                 deliverPending()
             }
+            return
+        }
+        if appliedAudio != isAudioSuppressed {
+            deliverAudioSuppression()
             return
         }
         if appliedQuality != qualityReductions {
@@ -715,6 +942,20 @@ final class WallpaperPresentationPolicy {
         }
     }
 
+    private func deliverAudioSuppression() {
+        let suppressed = isAudioSuppressed
+        deliveryInFlight = true
+        applyAudio(suppressed) { [self] result in
+            deliveryInFlight = false
+            guard case .success = result else {
+                appliedAudio = nil
+                return
+            }
+            appliedAudio = suppressed
+            deliverPending()
+        }
+    }
+
     private func record(_ suspended: Bool, for surface: RuntimeSurfaceKey) {
         counters.record(suspended ? .presentationSuspended : .presentationResumed, for: surface)
     }
@@ -734,9 +975,10 @@ final class WallpaperPresentationPolicy {
 struct WallpaperHosts {
     var web: WebWallpaperHost?
     var native: NativeVideoWallpaperHost?
+    var stillImageSpan: DisplaySpanStillImageHost? = nil
 
     func reconcile() {
-        web?.reconcile()
+        if let stillImageSpan { stillImageSpan.reconcile() } else { web?.reconcile() }
         native?.reconcile()
     }
 }

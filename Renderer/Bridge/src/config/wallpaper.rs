@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +32,23 @@ pub struct WallpaperConfig {
     /// while every option is at its default.
     #[serde(skip_serializing_if = "EngineOptionsCfg::is_default")]
     pub engine_options: EngineOptionsCfg,
+    /// Explicit choices equal to the engine's neutral values. Older files wrote
+    /// neutral fields alongside other edits, so those fields alone do not
+    /// override a Workshop preset.
+    #[serde(
+        skip_serializing_if = "BTreeSet::is_empty",
+        deserialize_with = "read_neutral_engine_option_overrides"
+    )]
+    pub(crate) neutral_engine_option_overrides: BTreeSet<EngineOptionId>,
+    /// Optional per-wallpaper internal render scale override (`0.25..=1.0`).
+    /// `None` uses the global preference; battery and thermal throttling still
+    /// apply via `.min(...)` on top of any override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_scale: Option<f32>,
+    /// Optional per-wallpaper scene quality override. `None` uses the global
+    /// `[quality.scene]` setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_quality: Option<super::SceneQualityCfg>,
 }
 
 impl Default for WallpaperConfig {
@@ -42,6 +62,9 @@ impl Default for WallpaperConfig {
             monitors: Vec::new(),
             property_overrides: BTreeMap::new(),
             engine_options: EngineOptionsCfg::default(),
+            neutral_engine_option_overrides: BTreeSet::new(),
+            render_scale: None,
+            scene_quality: None,
         }
     }
 }
@@ -62,6 +85,68 @@ impl WallpaperConfig {
     pub fn override_value(&self, id: &str) -> Option<PropertyValue> {
         self.override_json(id).map(PropertyValue::from_json)
     }
+
+    pub(crate) fn effective_engine_options(
+        &self,
+        authored: Option<&EngineOptionsCfg>,
+    ) -> Cow<'_, EngineOptionsCfg> {
+        let Some(authored) = authored else {
+            return Cow::Borrowed(&self.engine_options);
+        };
+        let neutral = EngineOptionsCfg::default();
+        let mut effective = self.engine_options.clone();
+        for (_, option) in PRESET_OPTION_KEYS {
+            if !self.has_engine_option_override(option, &neutral) {
+                effective.set(option, &authored.get(option));
+            }
+        }
+        Cow::Owned(effective)
+    }
+
+    pub(crate) fn has_engine_option_override(&self, option: EngineOptionId, neutral: &EngineOptionsCfg) -> bool {
+        self.neutral_engine_option_overrides.contains(&option)
+            || self.engine_options.get(option) != neutral.get(option)
+    }
+
+    pub(crate) fn set_engine_option_override(
+        &mut self,
+        option: EngineOptionId,
+        value: &PropertyValue,
+        authored: Option<&EngineOptionsCfg>,
+    ) {
+        self.engine_options.set(option, value);
+        let value = self.engine_options.get(option);
+        let neutral = EngineOptionsCfg::default().get(option);
+        let default = authored.map_or_else(|| neutral.clone(), |options| options.get(option));
+        if value == default {
+            self.clear_engine_option_override(option);
+        } else if value == neutral {
+            self.neutral_engine_option_overrides.insert(option);
+        } else {
+            self.neutral_engine_option_overrides.remove(&option);
+        }
+    }
+
+    pub(crate) fn clear_engine_option_override(&mut self, option: EngineOptionId) {
+        self.engine_options.restore(option);
+        self.neutral_engine_option_overrides.remove(&option);
+    }
+
+    pub(crate) fn engine_options_match(&self, other: &Self) -> bool {
+        self.engine_options == other.engine_options
+            && self.neutral_engine_option_overrides == other.neutral_engine_option_overrides
+    }
+}
+
+fn read_neutral_engine_option_overrides<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<EngineOptionId>, D::Error> {
+    Ok(Value::deserialize(deserializer)?
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| EngineOptionId::deserialize(value).ok())
+        .collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -82,6 +167,17 @@ impl Default for AudioCfg {
     }
 }
 
+impl AudioCfg {
+    /// A display inherits the wallpaper's sound until it has its own saved choice.
+    pub fn for_display(&self, render: Option<&MonitorRender>) -> Self {
+        Self {
+            volume: render.and_then(|row| row.volume).unwrap_or(self.volume),
+            muted: render.and_then(|row| row.muted).unwrap_or(self.muted),
+            response_enabled: self.response_enabled,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MonitorRender {
     pub selector: SerializedSelector,
@@ -91,6 +187,10 @@ pub struct MonitorRender {
     pub frame_rate: Option<u32>,
     #[serde(skip_serializing_if = "FramingCfg::is_default")]
     pub framing: FramingCfg,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
 }
 
 impl Default for MonitorRender {
@@ -101,6 +201,8 @@ impl Default for MonitorRender {
             scaling_factor: 1.0,
             frame_rate: None,
             framing: FramingCfg::default(),
+            volume: None,
+            muted: None,
         }
     }
 }
@@ -121,6 +223,10 @@ impl<'de> Deserialize<'de> for MonitorRender {
             fps: Option<u32>,
             #[serde(default)]
             framing: FramingCfg,
+            #[serde(default)]
+            volume: Option<f32>,
+            #[serde(default)]
+            muted: Option<bool>,
         }
         fn scaling_mode_default() -> String {
             "fill".to_owned()
@@ -135,6 +241,8 @@ impl<'de> Deserialize<'de> for MonitorRender {
             scaling_factor: fields.scaling_factor,
             frame_rate: read_frame_rate(fields.frame_rate, fields.fps),
             framing: fields.framing,
+            volume: fields.volume,
+            muted: fields.muted,
         })
     }
 }
@@ -346,7 +454,8 @@ impl Default for EngineOptionsCfg {
 }
 
 /// One of Wallpaper Engine's per-wallpaper options.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EngineOptionId {
     ColorEnabled,
     Brightness,
@@ -359,6 +468,16 @@ pub enum EngineOptionId {
     MouseParallax,
     PlaybackRate,
 }
+
+const PRESET_OPTION_KEYS: [(&str, EngineOptionId); 7] = [
+    ("wec_e", EngineOptionId::ColorEnabled),
+    ("wec_brs", EngineOptionId::Brightness),
+    ("wec_con", EngineOptionId::Contrast),
+    ("wec_sa", EngineOptionId::Saturation),
+    ("wec_hue", EngineOptionId::HueShift),
+    ("wcc_v", EngineOptionId::ImageFilter),
+    ("wcc_amt", EngineOptionId::FilterStrength),
+];
 
 impl EngineOptionId {
     /// Every option, in the order an editor lists them.
@@ -485,24 +604,17 @@ impl EngineOptionsCfg {
         }
     }
 
-    fn from_json(value: &Value) -> Self {
+    pub(crate) fn from_preset(value: &Value) -> Option<Self> {
+        let options = Self::read_options(value, &PRESET_OPTION_KEYS);
+        (!options.is_default()).then_some(options)
+    }
+
+    fn read_options(value: &Value, keys: &[(&str, EngineOptionId)]) -> Self {
         let mut options = Self::default();
         let Some(map) = value.as_object() else {
             return options;
         };
-        let keys = [
-            ("color_enabled", EngineOptionId::ColorEnabled),
-            ("brightness", EngineOptionId::Brightness),
-            ("contrast", EngineOptionId::Contrast),
-            ("saturation", EngineOptionId::Saturation),
-            ("hue_shift", EngineOptionId::HueShift),
-            ("image_filter", EngineOptionId::ImageFilter),
-            ("filter_strength", EngineOptionId::FilterStrength),
-            ("flip_horizontal", EngineOptionId::FlipHorizontal),
-            ("mouse_parallax", EngineOptionId::MouseParallax),
-            ("playback_rate", EngineOptionId::PlaybackRate),
-        ];
-        for (key, option) in keys {
+        for &(key, option) in keys {
             let read = match map.get(key) {
                 Some(Value::Bool(on)) if option.is_switch() => PropertyValue::Bool(*on),
                 Some(Value::String(name)) if option == EngineOptionId::ImageFilter => {
@@ -522,6 +634,18 @@ impl EngineOptionsCfg {
 
 impl<'de> Deserialize<'de> for EngineOptionsCfg {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self::from_json(&Value::deserialize(deserializer)?))
+        let keys = [
+            ("color_enabled", EngineOptionId::ColorEnabled),
+            ("brightness", EngineOptionId::Brightness),
+            ("contrast", EngineOptionId::Contrast),
+            ("saturation", EngineOptionId::Saturation),
+            ("hue_shift", EngineOptionId::HueShift),
+            ("image_filter", EngineOptionId::ImageFilter),
+            ("filter_strength", EngineOptionId::FilterStrength),
+            ("flip_horizontal", EngineOptionId::FlipHorizontal),
+            ("mouse_parallax", EngineOptionId::MouseParallax),
+            ("playback_rate", EngineOptionId::PlaybackRate),
+        ];
+        Ok(Self::read_options(&Value::deserialize(deserializer)?, &keys))
     }
 }

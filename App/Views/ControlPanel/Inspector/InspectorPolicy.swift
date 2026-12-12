@@ -28,6 +28,12 @@ enum InspectorPolicy {
     row.isSupported && canRun(row.kind) && sharedDisplayCount >= 2
   }
 
+  /// Direct apply to a chosen display submenu, offered when two or more displays are connected and
+  /// the wallpaper's type can run on macOS.
+  static func offersApplyToDisplay(_ row: LibraryRow, displayCount: Int) -> Bool {
+    canRun(row.kind) && displayCount >= 2
+  }
+
   /// Apply to all displays has nothing to do when every shared display already shows the wallpaper.
   static func appliesEverywhereAlready(_ wallpaperID: String, sharedDisplayWallpapers: [String?])
     -> Bool
@@ -143,7 +149,13 @@ enum InspectorPolicy {
     !display.isDrawnByNativePlayer
   }
 
-  // MARK: Fit with blurred backdrop
+  // MARK: Scale percentage
+
+  /// The Scale percentage slider is offered where the scale factor sizes a picture: scene and video
+  /// wallpapers. A web page always fills its window, so a slider for shrinking it would do nothing.
+  static func offersScalePercentage(_ options: InspectorOptions) -> Bool { options.offersPosition }
+
+  // MARK: Blurred backdrop scaling modes
 
   /// Fit with blurred backdrop is offered where the scaling mode moves a picture: scene and video wallpapers. A
   /// web page always fills its window. A display already set to it keeps it in the menu.
@@ -153,17 +165,47 @@ enum InspectorPolicy {
     options.offersPosition || display.scalingMode == .matchBlurred
   }
 
-  /// What is said under Fit with blurred backdrop.
+  /// Fill with blurred backdrop is offered where the scaling mode moves a picture: scene and video wallpapers.
+  /// A web page always fills its window. A display already set to it keeps it in the menu.
+  static func offersBlurredFill(_ options: InspectorOptions, display: InspectorOptions.DisplayRow)
+    -> Bool
+  {
+    options.offersPosition || display.scalingMode == .fillBlurred
+  }
+
+  /// What is said under a blurred backdrop scaling mode.
   enum BlurredFitNote: Equatable {
-    /// The native video player draws this display and has no blurred fill: its bars stay black,
-    /// with **Open Performance** to choose Compatibility instead.
+    /// The native video player draws this display and has no blurred fill: its bars stay black.
     case nativePlayer
     /// Nothing: the blurred fill is drawn, or the mode is another one.
     case none
   }
 
   static func blurredFitNote(for display: InspectorOptions.DisplayRow) -> BlurredFitNote {
-    display.scalingMode == .matchBlurred && display.isDrawnByNativePlayer ? .nativePlayer : .none
+    let blurred = display.scalingMode == .matchBlurred || display.scalingMode == .fillBlurred
+    return blurred && display.isDrawnByNativePlayer ? .nativePlayer : .none
+  }
+
+  // MARK: Apply changes
+
+  /// The footer with Revert and Apply changes is drawn only while something waits to be applied:
+  /// an edit the bridge holds (a property, a Wallpaper Engine option, a display's scale factor or
+  /// its Enabled switch), text typed but not sent, or a value on its way. Revert and Apply changes
+  /// have nothing to act on otherwise, and nil (the options still loading) has no footer either.
+  static func showsFooter(_ options: InspectorOptions?) -> Bool { options?.hasChanges == true }
+
+  /// Which of Apply wallpaper and Apply changes is the Installed inspector's accent action.
+  enum PrimaryAction: Equatable {
+    /// **Apply wallpaper** (or **Reapply wallpaper**) in the header: nothing waits to be applied.
+    case applyWallpaper
+    /// **Apply changes** in the footer, while edits wait; Apply wallpaper is then drawn plain.
+    case applyChanges
+  }
+
+  /// Apply changes takes the accent exactly while the footer is drawn, so the two are never the
+  /// accent at once. A notice's call to action and an open form's submit button keep their own.
+  static func primaryAction(_ options: InspectorOptions?) -> PrimaryAction {
+    showsFooter(options) ? .applyChanges : .applyWallpaper
   }
 
   // MARK: Sections
@@ -172,9 +214,26 @@ enum InspectorPolicy {
   /// first draw on, so a later change of the rows never opens or closes it.
   static func displaysOpenByDefault(_ options: InspectorOptions) -> Bool { !options.displays.isEmpty }
 
+  /// Beside another display, each display's card shows a one-line summary under its name
+  /// (`InspectorWording.displaySummary`) and starts collapsed: two open cards of a dozen controls
+  /// each push everything after them far down. One display has nothing to choose between.
+  static func summarizesDisplays(_ options: InspectorOptions) -> Bool { options.displays.count >= 2 }
+
+  /// A display's card starts open when it is the only one, or while one of its settings waits for
+  /// Apply changes, so a staged value is never hidden when the inspector opens. As for the sections,
+  /// the state is the person's from the first draw on, except that a value staged later (the Black
+  /// bars card stages a scale factor) opens the card again (`InspectorSection`'s `opensWhen`).
+  static func displayCardOpenByDefault(
+    _ options: InspectorOptions, display: InspectorOptions.DisplayRow
+  ) -> Bool {
+    !summarizesDisplays(options) || display.hasStagedChanges
+  }
+
   /// Wallpaper Engine options opens when one of them differs from its default.
+  /// It opens too for one that waits for Apply changes, which an option restored to its default does.
   static func engineOptionsOpenByDefault(_ options: InspectorOptions) -> Bool {
-    options.engineHiddenModified || (options.engineOptions ?? []).contains { $0.row.isModified }
+    options.engineHiddenModified
+      || (options.engineOptions ?? []).contains { $0.row.isModified || $0.row.isStaged }
   }
 
   /// Collections opens for a wallpaper that belongs to one.
@@ -182,7 +241,29 @@ enum InspectorPolicy {
     collections.contains { $0.wallpaperIDs.contains(wallpaperID) }
   }
 
+  /// Rating & tags stays collapsed by default until the user adds metadata to this wallpaper.
+  static func metadataOpenByDefault(_ metadata: WallpaperMetadata) -> Bool {
+    !metadata.isEmpty
+  }
+
   // MARK: Properties section
+
+  /// Long wallpapers gain a search field and Modified filter chip once they carry more than this
+  /// many editable author properties.
+  static let propertyFilterThreshold = 10
+
+  /// One group inside the Wallpaper properties card: either the leading rows that precede the
+  /// first textual heading (`heading == nil`, always visible) or a heading followed by its rows.
+  struct PropertyGroup: Equatable, Identifiable {
+    static let leadingID = "__leading__"
+
+    let id: String
+    let heading: InspectorOptions.PropertyRow?
+    let rows: [InspectorOptions.PropertyRow]
+
+    /// A textual heading with rows under it folds away; leading rows and empty headings stay open.
+    var isCollapsible: Bool { heading != nil && !rows.isEmpty }
+  }
 
   /// Whether a property row has anything to draw: a control row always does (its name stands in for
   /// an empty label), a group or description only when its label has words, artwork or a rule.
@@ -200,6 +281,104 @@ enum InspectorPolicy {
   /// The rows the properties section shows, in the author's order.
   static func visibleProperties(_ options: InspectorOptions) -> [InspectorOptions.PropertyRow] {
     options.properties.filter(drawsRow)
+  }
+
+  /// Whether the properties section offers the search field and Modified filter chip.
+  static func showsPropertyFilter(for rows: [InspectorOptions.PropertyRow]) -> Bool {
+    rows.filter { $0.control.isControl }.count > propertyFilterThreshold
+  }
+
+  /// How many editable author properties differ from their default or hold a pending edit.
+  static func modifiedPropertyCount(in rows: [InspectorOptions.PropertyRow]) -> Int {
+    rows.filter { $0.control.isControl && $0.isModifiedOrStaged }.count
+  }
+
+  /// Whether the quick "Show edits on desktop" toggle applies to this wallpaper. Only supported
+  /// scenes follow live property edits on the desktop; videos and web pages wait for Apply changes.
+  static func offersLiveDesktopEdits(_ options: InspectorOptions) -> Bool {
+    options.isSupported && options.kind == .projectScene
+  }
+
+  /// Whether a heading carries readable text and starts a collapsible subgroup. Decorative
+  /// headings (rules or image-only banners with no words) stay inline with surrounding rows.
+  static func isCollapsibleHeading(_ row: InspectorOptions.PropertyRow) -> Bool {
+    row.control == .heading && !labelDocument(for: row).plainText.isEmpty
+  }
+
+  /// Partitions visible property rows into leading rows and heading subgroups, applying an
+  /// optional case-insensitive search query and Modified-only filter.
+  static func propertyGroups(
+    in rows: [InspectorOptions.PropertyRow], query: String = "", modifiedOnly: Bool = false
+  ) -> [PropertyGroup] {
+    var raw: [(id: String, heading: InspectorOptions.PropertyRow?, rows: [InspectorOptions.PropertyRow])] = []
+    for row in rows {
+      if isCollapsibleHeading(row) {
+        raw.append((id: row.id, heading: row, rows: []))
+      } else if raw.isEmpty {
+        raw.append((id: PropertyGroup.leadingID, heading: nil, rows: [row]))
+      } else {
+        raw[raw.count - 1].rows.append(row)
+      }
+    }
+
+    let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !needle.isEmpty || modifiedOnly else {
+      return raw.map { PropertyGroup(id: $0.id, heading: $0.heading, rows: $0.rows) }
+    }
+
+    var filtered: [PropertyGroup] = []
+    for group in raw {
+      let headingMatches =
+        !needle.isEmpty && group.heading.map { propertyRowMatches($0, query: needle) } == true
+      let kept = group.rows.filter { row in
+        if row.control == .heading { return false }
+        if modifiedOnly {
+          guard row.control.isControl, row.isModifiedOrStaged else { return false }
+        }
+        if needle.isEmpty { return true }
+        return headingMatches || propertyRowMatches(row, query: needle)
+      }
+      if !kept.isEmpty {
+        filtered.append(PropertyGroup(id: group.id, heading: group.heading, rows: kept))
+      }
+    }
+    return filtered
+  }
+
+  /// The subgroup id that holds the authored property identified by `propertyKey`, or nil when the
+  /// key belongs to another section or the always-visible leading group.
+  static func collapsibleGroupID(
+    containingPropertyKey propertyKey: String, wallpaperID: String, in groups: [PropertyGroup]
+  ) -> String? {
+    for group in groups where group.isCollapsible {
+      if group.rows.contains(where: { InspectorAction.property(wallpaperID, $0.id) == propertyKey }) {
+        return group.id
+      }
+    }
+    return nil
+  }
+
+  private static func propertyRowMatches(_ row: InspectorOptions.PropertyRow, query: String) -> Bool {
+    if row.name.localizedCaseInsensitiveContains(query) { return true }
+    if labelDocument(for: row).plainText.localizedCaseInsensitiveContains(query) { return true }
+    switch row.control {
+    case .choice(_, let choices):
+      return choices.contains { $0.label.localizedCaseInsensitiveContains(query) }
+    case .userShortcut(let state):
+      switch state.selection {
+      case .application(let bundleID, let displayName):
+        return displayName.localizedCaseInsensitiveContains(query)
+          || bundleID.localizedCaseInsensitiveContains(query)
+      case .shortcut(let name):
+        return name.localizedCaseInsensitiveContains(query)
+      default:
+        return false
+      }
+    case .description(let detail):
+      return detail?.localizedCaseInsensitiveContains(query) == true
+    default:
+      return false
+    }
   }
 
   /// The parsed label of a row: the author's markup, or the app's words as one plain paragraph.

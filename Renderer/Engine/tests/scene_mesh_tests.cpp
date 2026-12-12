@@ -91,6 +91,56 @@ TEST(SceneVertexArray, TheDrawnSizeHoldsUntilTheNextWrite) {
     EXPECT_EQ(array.DrawnSizeOf(), array.DataSizeOf());
 }
 
+TEST(SceneVertexArray, RewritingAPrefixPreservesTheFilledTailAndPublishesTheNewDrawSize) {
+    SceneVertexArray array({ { "a_Position", VertexType::FLOAT2, false } }, 2);
+    const std::array<float, 4> original { 1, 2, 3, 4 };
+    ASSERT_TRUE(array.SetVertexs(0, original));
+    array.RewritePrefix([](std::span<float> words) {
+        words[0] = 5;
+        words[1] = 6;
+        return 2u;
+    });
+    EXPECT_EQ(array.DrawnSizeOf(), 2 * sizeof(float));
+    EXPECT_EQ(array.DataSize(), 4u);
+    EXPECT_FLOAT_EQ(array.Data()[1], 6);
+    EXPECT_FLOAT_EQ(array.Data()[2], 3);
+    array.RewritePrefix([](std::span<float>) { return 0u; });
+    EXPECT_EQ(array.DrawnSizeOf(), 0u);
+    EXPECT_FLOAT_EQ(array.Data()[3], 4);
+}
+
+TEST(SceneVertexArray, QuadUploadsKeepTheUndrawnTailAndExistingRawViews) {
+    SceneVertexArray array({{"value", VertexType::FLOAT1, false}}, 12, true);
+    const auto expand = [](const float* records, float* output, std::size_t quads) {
+        while (quads > 0) {
+            --quads;
+            const float value = records[quads];
+            std::fill_n(output + 4 * quads, 4, value);
+        }
+    };
+    const auto rewrite = [&](std::initializer_list<float> records) {
+        array.RewriteQuadRecords(expand, [&](std::span<float> target) {
+            std::copy(records.begin(), records.end(), target.begin());
+            return records.size();
+        });
+    };
+    rewrite({1, 2, 3});
+    rewrite({4});
+    EXPECT_EQ(array.DrawnSizeOf(), 4 * sizeof(float));
+    std::array<float, 12> copied {};
+    array.CopyTo(copied);
+    EXPECT_EQ(copied, (std::array<float, 12>{4,4,4,4,2,2,2,2,3,3,3,3}));
+    // An ordinary partial vertex write preserves its neighbours.
+    ASSERT_TRUE(array.SetVertexs(5, std::array{9.f}));
+    const auto* raw = array.Data();
+    EXPECT_EQ(raw[4], 2.f);
+    EXPECT_EQ(raw[5], 9.f);
+    rewrite({6});
+    EXPECT_EQ(raw[3], 6.f);
+    EXPECT_EQ(raw[5], 9.f);
+    EXPECT_EQ(raw[11], 3.f);
+}
+
 TEST(ParticleIndex, LayoutSelectsUInt16UntilLastVertexFits) {
     const auto at_limit = PlanParticleIndexLayout(kMaxPackedUInt16Quads);
     ASSERT_TRUE(at_limit.ok);

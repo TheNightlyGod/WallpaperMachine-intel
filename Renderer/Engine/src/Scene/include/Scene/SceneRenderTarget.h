@@ -27,6 +27,7 @@ struct SceneRenderTarget {
     /// scale, so repeated scale changes never compound rounding.
     i32           authored_width { 0 };
     i32           authored_height { 0 };
+    bool          use_authored_resolution { false };
     bool          allowReuse { false };
     bool          forceClear { false };
     bool          withDepth { false };

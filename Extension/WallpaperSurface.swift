@@ -14,6 +14,7 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
   private(set) var scale: CGFloat
   let preview: Bool
   var presentation = "active"
+  var content: LockScreenContent = .desktop
   var activity = "active"
   private var layer: CAMetalLayer?
   private var renderer: OpaquePointer?
@@ -42,7 +43,79 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
   var hasContent: Bool {
     renderer != nil || video != nil || heldFailure != nil || (web != nil && contentError == nil)
   }
+  var isLoading: Bool { firstFrameReply != nil }
+  let pendingAcquires = LockScreenAcquireReplies()
   private var rendererPaused = false
+  private(set) var sceneRequiresAudio = false
+  private(set) var sceneAcceptsPointerInput = true
+  private var pointerDelivery = LockScreenPointerDelivery()
+  private var appliedMediaIntegrationEnabled = false
+  private var appliedAudioResponseEnabled = false
+  private var lastDeliveredMediaGeneration: UInt64 = 0
+  private var lastDeliveredArtworkRevision: UInt64 = 0
+  private var isLivePresentationContent: Bool {
+    content == .lockScreen || content == .screenSaver
+  }
+  private var desiredWebMediaEnabled: Bool {
+    !preview && !stopped && !rendererPaused && isLivePresentationContent
+      && scene.effectiveMediaIntegrationEnabled
+  }
+  /// Whether this surface is presenting an unpaused lock screen or screen saver that
+  /// should receive live Now Playing media updates. Never true for previews, unlocked
+  /// desktop settle surfaces, plain videos, or paused surfaces.
+  var isLiveMediaEligible: Bool {
+    guard !preview, !stopped, !rendererPaused, firstFrameReply == nil,
+      isLivePresentationContent, scene.effectiveMediaIntegrationEnabled
+    else { return false }
+    if renderer != nil { return true }
+    if let web, contentError == nil { return web.isMediaSubscribed }
+    return false
+  }
+  /// Whether this surface is presenting an unpaused lock screen or screen saver that
+  /// reads system audio and needs live spectrum forwarding from the main app.
+  var isLiveAudioEligible: Bool {
+    guard !preview, !stopped, !rendererPaused, firstFrameReply == nil,
+      isLivePresentationContent, scene.effectiveAudioResponseEnabled
+    else { return false }
+    if renderer != nil { return sceneRequiresAudio }
+    if let web, contentError == nil { return web.isAudioSubscribed }
+    return false
+  }
+  /// Display whose global bounds map cursor coordinates onto this surface.
+  var pointerDisplayID: UInt32 { displayID ?? scene.displayID }
+  /// Whether this surface is an active, unpaused lock-screen scene or web wallpaper that
+  /// should react to cursor movement (parallax and hover effects). Never true for previews,
+  /// unlocked desktop settle surfaces, screen savers, paused/held surfaces, or plain videos.
+  var isLivePointerEligible: Bool {
+    let kind: LockScreenPointerPolicy.SurfaceKind
+    if renderer != nil {
+      kind = .scene(acceptsPointerInput: sceneAcceptsPointerInput)
+    } else if let web {
+      kind = .web(ready: web.isReady, hasError: contentError != nil)
+    } else if video != nil {
+      kind = .video
+    } else {
+      kind = .none
+    }
+    return LockScreenPointerPolicy.isEligible(
+      preview: preview, stopped: stopped, paused: rendererPaused,
+      loading: firstFrameReply != nil, held: heldFailure != nil,
+      content: content, kind: kind)
+  }
+  /// True when hover input can be delivered right now without racing web page suspension.
+  var canDeliverPointerNow: Bool {
+    guard isLivePointerEligible else { return false }
+    if let web { return web.canDeliverPointer }
+    return renderer != nil
+  }
+  /// True when this surface has not yet received its initial cursor state since becoming active.
+  var needsInitialPointerSample: Bool {
+    canDeliverPointerNow && pointerDelivery.entered == nil
+  }
+  var isSceneSurface: Bool { renderer != nil && !stopped }
+  var isWebSurface: Bool { web != nil && !stopped && contentError == nil }
+  private var layerHandoff = LockScreenSceneLayerHandoff()
+  var pendingLayerRequest: LockScreenSceneLayerRequest? { layerHandoff.pendingRequest }
   /// When this surface started presenting, set once its first frame arrived.
   /// Kept apart from readiness so rendering one frame for a snapshot or a
   /// readiness reply cannot become a permanent right to keep rendering.
@@ -100,7 +173,7 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
         try startWeb(project: project, entry: entry, completion: completion)
         return
       }
-      guard scene.fps > 0, (0...4).contains(scene.scalingMode), scene.scalingFactor.isFinite,
+      guard scene.fps > 0, (0...5).contains(scene.scalingMode), scene.scalingFactor.isFinite,
         scene.scalingFactor > 0, scene.framing?.isValid ?? true
       else {
         throw WallpaperRuntime.failure("Invalid lock-screen playback configuration.")
@@ -111,8 +184,8 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
       }
       try startEngine(project: project, assets: assets, completion: completion)
     } catch {
-      stop()
       completion(error)
+      stop()
     }
   }
 
@@ -152,7 +225,9 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
       owe_scene_wallpaper_init_metal(
         renderer, Unmanaged.passUnretained(metal).toOpaque(), UInt32(metal.drawableSize.width),
         UInt32(metal.drawableSize.height), 0, 0, Double(scale)))
-    // The lock-screen process never plays sound, reads input, or receives media data.
+    // The lock-screen process never plays sound or forwards clicks/keyboard input; hover
+    // cursor tracking, media integration and audio response stay off until `syncLiveCapabilities()`
+    // confirms an active, unpaused lock-screen (or screen-saver, for media/audio) presentation.
     try check(
       owe_scene_wallpaper_set_property_bool(
         renderer, owe_property_audio_response_enabled(), false))
@@ -161,12 +236,18 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
       let storage = try WallpaperRuntime.asset(path)
       try check(owe_scene_wallpaper_set_storage(renderer, storage.path, key, true))
     }
-    // The saved scene quality and Wallpaper Engine options, in force for the first frame.
+    // The saved scene quality, Wallpaper Engine options and effective render scale, in force for
+    // the first frame. 2D scene resolution is intentionally never set here so the extension keeps
+    // `Canvas size` within ExtensionKit memory limits.
     if let quality = scene.sceneQuality, let renderer {
       try check(SceneEngineOptionsBinding.apply(quality, to: renderer))
     }
     if let options = scene.engineOptions, let renderer {
       try check(SceneEngineOptionsBinding.apply(options, to: renderer))
+    }
+    let renderScale = scene.effectiveRenderScale
+    if renderScale < 1.0 {
+      try check(owe_scene_wallpaper_set_render_scale(renderer, renderScale))
     }
     try check(
       owe_scene_wallpaper_apply_config(
@@ -184,7 +265,7 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
     let framing = scene.effectiveFraming
     try check(owe_scene_wallpaper_set_framing(renderer, framing.panX, framing.panY))
     WallpaperRuntime.log(
-      "Framing display=\(scene.displayID) panX=\(framing.panX) panY=\(framing.panY)")
+      "Framing display=\(scene.displayID) panX=\(framing.panX) panY=\(framing.panY) renderScale=\(renderScale)")
     try installEngineSignals(renderer)
     firstFrameReply = completion
     requestFrame()
@@ -200,6 +281,16 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
   private final class EngineSignalBox {
     let fire: () -> Void
     init(_ fire: @escaping () -> Void) { self.fire = fire }
+  }
+
+  private final class AudioRequirementBox {
+    let fire: (Bool) -> Void
+    init(_ fire: @escaping (Bool) -> Void) { self.fire = fire }
+  }
+
+  private final class PointerInputBox {
+    let fire: (Bool) -> Void
+    init(_ fire: @escaping (Bool) -> Void) { self.fire = fire }
   }
 
   private func installEngineSignals(_ renderer: OpaquePointer?) throws {
@@ -226,6 +317,53 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
     let failedResult = owe_scene_wallpaper_set_render_failure_callback(renderer, fire, failed, drop)
     if failedResult != 0 { drop(failed) }
     try check(failedResult)
+
+    let audioBox = Unmanaged.passRetained(
+      AudioRequirementBox { [weak self] required in
+        Task { @MainActor in self?.audioRequirementChanged(required) }
+      }
+    ).toOpaque()
+    let audioFire: @convention(c) (UnsafeMutableRawPointer?, Bool) -> Void = { pointer, required in
+      guard let pointer else { return }
+      Unmanaged<AudioRequirementBox>.fromOpaque(pointer).takeUnretainedValue().fire(required)
+    }
+    let audioDrop: @convention(c) (UnsafeMutableRawPointer?) -> Void = { pointer in
+      if let pointer { Unmanaged<AudioRequirementBox>.fromOpaque(pointer).release() }
+    }
+    let audioResult = owe_scene_wallpaper_set_audio_requirement_callback(
+      renderer, audioFire, audioBox, audioDrop)
+    if audioResult != 0 { audioDrop(audioBox) }
+    try check(audioResult)
+
+    let pointerBox = Unmanaged.passRetained(
+      PointerInputBox { [weak self] accepts in
+        Task { @MainActor in self?.pointerInputCapabilityChanged(accepts) }
+      }
+    ).toOpaque()
+    let pointerFire: @convention(c) (UnsafeMutableRawPointer?, Bool) -> Void = { pointer, accepts in
+      guard let pointer else { return }
+      Unmanaged<PointerInputBox>.fromOpaque(pointer).takeUnretainedValue().fire(accepts)
+    }
+    let pointerDrop: @convention(c) (UnsafeMutableRawPointer?) -> Void = { pointer in
+      if let pointer { Unmanaged<PointerInputBox>.fromOpaque(pointer).release() }
+    }
+    let pointerResult = owe_scene_wallpaper_set_pointer_input_callback(
+      renderer, pointerFire, pointerBox, pointerDrop)
+    if pointerResult != 0 { pointerDrop(pointerBox) }
+    try check(pointerResult)
+  }
+
+  private func audioRequirementChanged(_ required: Bool) {
+    guard !stopped, renderer != nil, sceneRequiresAudio != required else { return }
+    sceneRequiresAudio = required
+    syncLiveCapabilities()
+  }
+
+  private func pointerInputCapabilityChanged(_ accepts: Bool) {
+    guard !stopped, renderer != nil, sceneAcceptsPointerInput != accepts else { return }
+    if !accepts { clearPointerState() }
+    sceneAcceptsPointerInput = accepts
+    syncLiveCapabilities()
   }
 
   private func engineSignalled(_ signal: EngineSignal) {
@@ -272,6 +410,10 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
       finishSnapshots(error: latestSnapshot == nil ? WallpaperRuntime.failure("Wallpaper frame is not ready.") : nil)
     case .renderFailed:
       // After the scene drew: nothing to replace. The note reaches the app with the next readiness.
+      if pendingLayerRequest != nil {
+        layerHandoff = LockScreenSceneLayerHandoff()
+        WallpaperController.shared.reconcileLiveFeed()
+      }
       WallpaperController.shared.acknowledge(surface: self)
     }
   }
@@ -302,10 +444,10 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
       do { try await Task.sleep(for: .seconds(30)) } catch { return }
       guard let self, let reply = self.firstFrameReply else { return }
       self.firstFrameReply = nil
-      self.stop()
       reply(
         WallpaperRuntime.failure(
           "The lock-screen renderer did not produce a frame within 30 seconds."))
+      self.stop()
     }
   }
 
@@ -457,8 +599,8 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
     } catch {
       if let reply = firstFrameReply {
         firstFrameReply = nil
-        stop()
         reply(error)
+        stop()
       }
       finishSnapshots(error: error)
     }
@@ -502,9 +644,31 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
       // pauses it after that frame. Created paused it would hold its first frame while this
       // surface counted it as playing, and the settling desktop and a lock in its first
       // seconds would never resume it.
-      paused: rendererPaused)
+      paused: rendererPaused,
+      renderScale: scene.effectiveRenderScale,
+      language: scene.effectiveLanguage,
+      mediaIntegrationEnabled: desiredWebMediaEnabled,
+      audioResponseEnabled: !preview && isLivePresentationContent && scene.effectiveAudioResponseEnabled)
     web = page
     firstFrameReply = completion
+    page.onAudioSubscriptionChanged = { [weak self] _ in
+      self?.syncLiveCapabilities()
+    }
+    page.onMediaSubscriptionChanged = { [weak self] subscribed in
+      guard let self else { return }
+      self.syncLiveCapabilities()
+      if subscribed, self.isLiveMediaEligible {
+        WallpaperController.shared.replayMedia(to: self)
+      }
+    }
+    page.onBecameActive = { [weak self] in
+      guard let self else { return }
+      if self.isLiveMediaEligible {
+        WallpaperController.shared.replayMedia(to: self)
+      }
+      WallpaperController.shared.reconcileLiveFeed()
+      WallpaperController.shared.refreshPointerIfNeeded()
+    }
     page.onFrame = { [weak self] image in
       guard let self, !self.stopped else { throw CancellationError() }
       guard let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
@@ -582,17 +746,24 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
   }
 
   func update(scene: LockScreenScene) {
+    let previousRenderScale = self.scene.effectiveRenderScale
     self.scene = scene
     if let renderer {
       do { try check(owe_scene_wallpaper_set_target_fps(renderer, scene.fps)) } catch {
         WallpaperRuntime.log(error.localizedDescription)
+      }
+      if scene.effectiveRenderScale != previousRenderScale {
+        do { try check(owe_scene_wallpaper_set_render_scale(renderer, scene.effectiveRenderScale)) } catch {
+          WallpaperRuntime.log(error.localizedDescription)
+        }
       }
     }
     if let web {
       do {
         // The page keeps the state this surface tracks; `applyPolicy` below changes both together.
         try web.update(propertiesJSON: scene.propertiesJSON ?? "{}", fps: scene.fps,
-          paused: rendererPaused)
+          paused: rendererPaused, renderScale: scene.effectiveRenderScale,
+          language: scene.effectiveLanguage)
       } catch {
         contentError = error
         web.stop()
@@ -619,21 +790,30 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
       hostActivity: activity == "suspended" ? .suspended : .active,
       presentedFor: presentingSince.map { ContinuousClock.now - $0 },
       continuousPreviewRequested: continuousPreviewRequested,
-      lockScreenEnabled: WallpaperController.shared.configuration?.lockScreenEnabled ?? false,
-      screenSaverEnabled: WallpaperController.shared.configuration?.screenSaverEnabled ?? false)
+      lockScreenEnabled: WallpaperController.shared.configuration?.scene(for: .lockScreen, displayID: displayID) != nil,
+      screenSaverEnabled: WallpaperController.shared.configuration?.scene(for: .screenSaver, displayID: displayID) != nil)
+  }
+
+  var mayReplaceContent: Bool {
+    WallpaperPresentationAuthority.mayPrepareReplacement(
+      authorityRequest, hasPendingAcquire: pendingAcquires.hasPending)
   }
 
   func applyPolicy() {
     guard firstFrameReply == nil, !stopped, renderer != nil || web != nil || video != nil else {
       return
     }
+    defer { syncLiveCapabilities() }
     let request = authorityRequest
+    layerHandoff.update(scene: scene, content: content, configuration: WallpaperController.shared.configuration,
+      presentation: request, rendererReady: renderer != nil && presentingSince != nil && heldFailure == nil)
     // Keep the last drawable and scene state through unlock/sleep. Replacing
     // them with a poster forces a cold load after the display is already lit.
     let reasons = WallpaperPresentationAuthority.suspensionReasons(for: request)
     let shouldPause = !reasons.isEmpty
     schedulePreviewExpiry(for: request)
     guard shouldPause != rendererPaused else { return }
+    if shouldPause { clearPointerState() }
     do {
       if let web {
         web.setPaused(shouldPause)
@@ -652,6 +832,207 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
         "Playback display=\(scene.displayID) mode=\(presentation) activity=\(activity) locked=\(request.sessionLocked) console=\(request.sessionOnConsole) paused=\(shouldPause) reasons=\(reasons.rawValue)"
       )
     } catch { WallpaperRuntime.log(error.localizedDescription) }
+  }
+
+  func applyLayerState(from states: [UUID: String]) -> Bool {
+    guard let renderer, let state = layerHandoff.takeState(from: states) else { return false }
+    do { try check(owe_scene_wallpaper_apply_layer_state(renderer, state)) }
+    catch { WallpaperRuntime.log("Scene layer handoff failed: \(error.localizedDescription)") }
+    return true
+  }
+
+  /// Syncs live media-integration and audio-response switches on the running scene or
+  /// web surface and updates `WallpaperController`'s aggregate demand.
+  func syncLiveCapabilities() {
+    if let renderer {
+      let wantAudio = isLiveAudioEligible
+      if appliedAudioResponseEnabled != wantAudio {
+        appliedAudioResponseEnabled = wantAudio
+        _ = owe_scene_wallpaper_set_property_bool(
+          renderer, owe_property_audio_response_enabled(), wantAudio)
+      }
+      let wantMedia = isLiveMediaEligible
+      if appliedMediaIntegrationEnabled != wantMedia {
+        if !wantMedia {
+          if let status = LockScreenMediaCodec.sceneStatusJSON(enabled: false) {
+            _ = owe_scene_wallpaper_submit_media_event_json(renderer, status)
+          }
+          _ = owe_scene_wallpaper_apply_system_media_artwork(renderer, 0, 0, nil, 0)
+        }
+        appliedMediaIntegrationEnabled = wantMedia
+        _ = owe_scene_wallpaper_set_property_bool(
+          renderer, owe_property_media_integration_enabled(), wantMedia)
+        lastDeliveredMediaGeneration = 0
+        lastDeliveredArtworkRevision = 0
+        if wantMedia {
+          if let status = LockScreenMediaCodec.sceneStatusJSON(enabled: true) {
+            _ = owe_scene_wallpaper_submit_media_event_json(renderer, status)
+          }
+          WallpaperController.shared.replayMedia(to: self)
+        }
+      }
+    } else if let web {
+      let wantWebMedia = desiredWebMediaEnabled
+      let wantWebAudio = isLiveAudioEligible
+      web.setMediaIntegrationEnabled(wantWebMedia)
+      web.setAudioResponseEnabled(wantWebAudio)
+      if !wantWebAudio {
+        web.setLiveAudioActive(false)
+      }
+      let wantLiveMedia = isLiveMediaEligible
+      if appliedMediaIntegrationEnabled != wantLiveMedia {
+        appliedMediaIntegrationEnabled = wantLiveMedia
+        lastDeliveredMediaGeneration = 0
+        lastDeliveredArtworkRevision = 0
+        if wantLiveMedia {
+          WallpaperController.shared.replayMedia(to: self)
+        }
+      }
+      appliedAudioResponseEnabled = wantWebAudio
+    }
+    if !isLivePointerEligible {
+      clearPointerState()
+    }
+    WallpaperController.shared.reconcileLiveFeed()
+  }
+
+  /// Delivers one global CoreGraphics cursor sample into this lock-screen surface, deduplicating
+  /// unchanged positions and enter/leave transitions. Never delivers clicks or keyboard input.
+  func deliverPointer(cursor: CGPoint, in bounds: CGRect?) {
+    guard canDeliverPointerNow else { return }
+    guard let bounds else {
+      clearPointerState()
+      return
+    }
+    let update = pointerDelivery.update(cursor: cursor, in: bounds)
+    guard !update.isEmpty else { return }
+    if let renderer {
+      if let entered = update.entered {
+        _ = owe_scene_wallpaper_mouse_enter(renderer, entered)
+      }
+      if let position = update.position {
+        _ = owe_scene_wallpaper_mouse_input(renderer, position.x, position.y)
+      }
+      counters.record(.pointerDelivered, for: surfaceKey)
+    } else if let web {
+      if let position = update.position {
+        if web.deliverPointerMove(normalizedX: position.x, normalizedY: position.y) {
+          counters.record(.pointerDelivered, for: surfaceKey)
+        }
+      } else if update.entered == false {
+        web.deliverPointerExit()
+        counters.record(.pointerDelivered, for: surfaceKey)
+      }
+    }
+  }
+
+  /// Leaves hover cleanly when this surface pauses, unlocks, sleeps, or switches away from
+  /// an active lock-screen presentation.
+  func clearPointerState() {
+    guard pointerDelivery.exit() else { return }
+    if let renderer {
+      _ = owe_scene_wallpaper_mouse_enter(renderer, false)
+    } else if let web {
+      web.deliverPointerExit()
+    }
+  }
+
+  func deliverMedia(
+    snapshot: LockScreenMediaSnapshot,
+    artworkRGBA: Data?,
+    artworkPNGDataURL: String,
+    timelineAt now: Date,
+    forceReplay: Bool
+  ) {
+    guard isLiveMediaEligible else { return }
+    guard forceReplay || snapshot.generation != lastDeliveredMediaGeneration else { return }
+    lastDeliveredMediaGeneration = snapshot.generation
+
+    if let renderer {
+      if let status = LockScreenMediaCodec.sceneStatusJSON(enabled: true) {
+        _ = owe_scene_wallpaper_submit_media_event_json(renderer, status)
+      }
+      if let props = LockScreenMediaCodec.scenePropertiesJSON(snapshot.properties) {
+        _ = owe_scene_wallpaper_submit_media_event_json(renderer, props)
+      }
+      if let thumb = snapshot.thumbnail {
+        if forceReplay || thumb.artworkRevision != lastDeliveredArtworkRevision {
+          lastDeliveredArtworkRevision = thumb.artworkRevision
+          if let rgba = artworkRGBA, thumb.width > 0, thumb.height > 0 {
+            rgba.withUnsafeBytes { raw in
+              let pointer = raw.bindMemory(to: UInt8.self).baseAddress
+              _ = owe_scene_wallpaper_apply_system_media_artwork(
+                renderer, UInt32(thumb.width), UInt32(thumb.height), pointer, UInt(rgba.count))
+            }
+          } else {
+            _ = owe_scene_wallpaper_apply_system_media_artwork(renderer, 0, 0, nil, 0)
+          }
+        }
+        if let thumbJSON = LockScreenMediaCodec.sceneThumbnailJSON(thumb) {
+          _ = owe_scene_wallpaper_submit_media_event_json(renderer, thumbJSON)
+        }
+      } else if forceReplay || lastDeliveredArtworkRevision != 0 {
+        lastDeliveredArtworkRevision = 0
+        _ = owe_scene_wallpaper_apply_system_media_artwork(renderer, 0, 0, nil, 0)
+      }
+      if let playback = LockScreenMediaCodec.scenePlaybackJSON(webRawState: snapshot.playbackState) {
+        _ = owe_scene_wallpaper_submit_media_event_json(renderer, playback)
+      }
+      if let timeline = snapshot.interpolatedTimeline(at: now),
+        let timelineJSON = LockScreenMediaCodec.sceneTimelineJSON(
+          position: timeline.position, duration: timeline.duration)
+      {
+        _ = owe_scene_wallpaper_submit_media_event_json(renderer, timelineJSON)
+      }
+    } else if let web {
+      var events: [(slot: String, payload: [String: Any])] = [
+        ("status", ["enabled": true]),
+        ("properties", LockScreenMediaCodec.webPropertiesPayload(snapshot.properties)),
+      ]
+      if let thumb = snapshot.thumbnail {
+        events.append((
+          "thumbnail",
+          LockScreenMediaCodec.webThumbnailPayload(thumb, dataURL: artworkPNGDataURL)
+        ))
+      }
+      events.append((
+        "playback",
+        LockScreenMediaCodec.webPlaybackPayload(webRawState: snapshot.playbackState)
+      ))
+      if let timeline = snapshot.interpolatedTimeline(at: now) {
+        events.append((
+          "timeline",
+          LockScreenMediaCodec.webTimelinePayload(
+            position: timeline.position, duration: timeline.duration)
+        ))
+      }
+      web.deliverMediaEvents(events)
+    }
+  }
+
+  func deliverTimelineTick(position: Double, duration: Double) {
+    guard isLiveMediaEligible else { return }
+    if let renderer {
+      if let json = LockScreenMediaCodec.sceneTimelineJSON(position: position, duration: duration) {
+        _ = owe_scene_wallpaper_submit_media_event_json(renderer, json)
+      }
+    } else if let web {
+      web.deliverMediaEvents([
+        ("timeline", LockScreenMediaCodec.webTimelinePayload(position: position, duration: duration))
+      ])
+    }
+  }
+
+  func deliverWebAudio(bins: [Double]?, liveActive: Bool) {
+    guard let web else { return }
+    guard isLiveAudioEligible else {
+      web.setLiveAudioActive(false)
+      return
+    }
+    web.setLiveAudioActive(liveActive)
+    if let bins {
+      web.deliverAudio(bins)
+    }
   }
 
   /// Re-evaluates a preview when its budget runs out, or a desktop when it has
@@ -795,6 +1176,7 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
   }
 
   private func releaseRenderer(keepingFrame: Bool = false) {
+    layerHandoff = LockScreenSceneLayerHandoff()
     deadline?.cancel()
     deadline = nil
     previewExpiry?.cancel()
@@ -824,15 +1206,24 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
       reply(CancellationError())
     }
     rendererPaused = true
+    sceneRequiresAudio = false
+    sceneAcceptsPointerInput = true
+    pointerDelivery.reset()
+    appliedMediaIntegrationEnabled = false
+    appliedAudioResponseEnabled = false
+    lastDeliveredMediaGeneration = 0
+    lastDeliveredArtworkRevision = 0
     let waiters = readyWaiters
     readyWaiters.removeAll()
     waiters.forEach { $0(CancellationError()) }
     finishSnapshots(error: CancellationError())
     latestSnapshot = nil
     if !keepingFrame { root.contents = nil }
+    WallpaperController.shared.reconcileLiveFeed()
   }
 
   func clear() {
+    pendingAcquires.cancel()
     releaseRenderer()
     CATransaction.flush()
   }
@@ -840,6 +1231,7 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
   func stop() {
     guard !stopped else { return }
     stopped = true
+    pendingAcquires.cancel()
     releaseRenderer()
     context.invalidate()
   }

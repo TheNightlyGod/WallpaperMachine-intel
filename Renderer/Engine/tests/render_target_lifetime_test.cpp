@@ -347,6 +347,23 @@ rg::PassNode* AddTempPass(rg::RenderGraph& graph, const char* name, const std::v
     });
 }
 
+TEST(RenderTargetLifetime, APrivateSnapshotCanShareItsSourceSchedulingPreference) {
+    rg::RenderGraph graph;
+    const auto first = AddTempPass(graph, "scene", {}, "scene")->ID();
+    const auto copy = AddTempPass(graph, "snapshot", {"scene"}, "snapshot")->ID();
+    const auto effect = AddTempPass(graph, "effect", {}, "effect")->ID();
+    const auto blend = AddTempPass(graph, "blend", {"snapshot", "effect"}, "scene")->ID();
+    const auto ordinary = graph.topologicalOrder();
+    const std::array hints {copy};
+    const auto grouped = graph.topologicalOrder(hints);
+    const auto at = [&](rg::NodeID pass) { return std::find(grouped.begin(), grouped.end(), pass); };
+    ASSERT_EQ(grouped.size(), 4u);
+    EXPECT_LT(at(effect), at(first));
+    EXPECT_EQ(at(copy), at(first) + 1);
+    EXPECT_EQ(at(blend), at(copy) + 1);
+    EXPECT_EQ(graph.topologicalOrder(), ordinary);
+}
+
 TEST(RenderTargetLifetime, ABufferIsNotFilledAheadOfUnrelatedWorkBeforeItsReader) {
     // Two draws onto the output, a pass that samples the output so far into a buffer of its
     // own, a draw that reads that buffer and draws onto the output again, then three layers

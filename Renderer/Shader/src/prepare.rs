@@ -67,6 +67,24 @@ fn add_if_absent(list: &mut Vec<Combo>, name: &str, value: &str) {
     }
 }
 
+fn shader_defines(combos: &[Combo], requested: usize) -> Vec<Combo> {
+    let (requested, switches) = combos.split_at(requested);
+    requested.iter().chain(switches.iter().filter(|c| c.value != "0")).cloned().collect()
+}
+
+fn add_discovered_defaults(
+    combos: &mut Vec<Combo>,
+    defines: &mut Vec<Combo>,
+    defaults: Vec<(String, String)>,
+) -> bool {
+    let before = combos.len();
+    for (name, value) in defaults {
+        add_if_absent(combos, &name, &value);
+    }
+    defines.extend_from_slice(&combos[before..]);
+    before != combos.len()
+}
+
 /// Runs the protocol above for a validated request with Wallpaper Engine's dialect macros.
 pub fn prepare_program(request: &ValidRequest, includes: &dyn IncludeSource) -> Result<PreparedProgram, ShaderError> {
     prepare_program_with(request, includes, Prelude::Direct3D)
@@ -115,30 +133,27 @@ pub fn prepare_program_with(
         views.push(view.text);
     }
 
-    // 3: evaluated text for request plus texture-derived combos; annotation defaults that survive.
+    // 3: an absent sampler reports an off switch but does not define a macro. Request zeros do.
+    let mut defines = shader_defines(&compile_combos, request.combos().len());
     let mut discovered: Vec<(String, String)> = Vec::new();
     let mut first_pass = Vec::new();
     for stage in &inputs {
-        let evaluated = preprocess_stage_with(stage.kind, &stage.source, &compile_combos, &cache, Mode::Evaluated, prelude)
+        let evaluated = preprocess_stage_with(stage.kind, &stage.source, &defines, &cache, Mode::Evaluated, prelude)
             .map_err(|e| e.into_shader_error(name))?;
         let tokens = lex(&evaluated.text);
         let items = scan_items(&tokens, &evaluated.text, BraceMode::Compiled)
             .map_err(|e| e.into_shader_error(stage.kind, name, &evaluated.text))?;
-        let found = extract(&items, &evaluated.text, textures, ExtractMode::Full)?;
+        let found = extract(&items, &evaluated.text, textures, ExtractMode::CompileDefaults)?;
         discovered.extend(found.combos.into_iter().map(|c| (c.name, c.value)));
         first_pass.push(evaluated);
     }
-    let before = compile_combos.len();
-    for (n, v) in &discovered {
-        add_if_absent(&mut compile_combos, n, v);
-    }
-    let changed = compile_combos.len() != before;
+    let changed = add_discovered_defaults(&mut compile_combos, &mut defines, discovered);
 
     // 4: the final text.
     let mut stages = Vec::new();
     for ((stage, view), earlier) in inputs.iter().zip(views).zip(first_pass) {
         let evaluated = if changed {
-            preprocess_stage_with(stage.kind, &stage.source, &compile_combos, &cache, Mode::Evaluated, prelude)
+            preprocess_stage_with(stage.kind, &stage.source, &defines, &cache, Mode::Evaluated, prelude)
                 .map_err(|e| e.into_shader_error(name))?
         } else {
             earlier

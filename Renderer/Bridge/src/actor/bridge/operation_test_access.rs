@@ -74,3 +74,14 @@ impl<E: EngineFacade + Clone> Message<ReadRememberedRows> for BridgeActor<E> {
         Ok(self.state.display_settings.clone())
     }
 }
+
+impl<E: EngineFacade + Clone> Message<ReadRepairsIdle> for BridgeActor<E> {
+    type Reply = Result<bool, BridgeError>;
+    async fn handle(
+        &mut self,
+        _: ReadRepairsIdle,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        Ok(self.operation_repairs_idle())
+    }
+}

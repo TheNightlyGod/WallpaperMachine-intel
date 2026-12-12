@@ -11,11 +11,18 @@ final class SceneMediaSink {
     private let session: DesktopMediaSession
     private let submit: (String) async throws -> Void
     private let applyArtwork: (UInt32, UInt32, Data) async throws -> Void
-    private let fetchHandles: () async -> Set<UInt64>
+    private let fetchScenes: () async -> [UInt64: UInt64]
     private let nextShortcut: (() async throws -> BridgeUserShortcut)?
+    private let shortcutExecutor: UserShortcutExecutor?
     /// Waits for wallpaper button presses. A long wait, not a poll: it returns
     /// only when a press arrives, so an untouched wallpaper costs nothing.
     private var shortcuts: Task<Void, Never>?
+    /// In-flight app/Shortcut launches dispatched off the receive loop so a slow
+    /// Apple Shortcut never blocks media controls or other displays, cancelled
+    /// cleanly on `shutdown()`.
+    private var inFlightShortcuts: [UUID: Task<Void, Never>] = [:]
+    /// Throttles per-frame rate-limit warning logs by `(wallpaperId, property)`.
+    private var lastRateLimitWarning: [String: TimeInterval] = [:]
     /// Held, not derived from a temporary. `ObjectIdentifier` is an address,
     /// and an address freed the moment it was taken can be handed to the next
     /// allocation — which would let two listeners share one key in the shared
@@ -42,10 +49,9 @@ final class SceneMediaSink {
     /// engine in publication order rather than in whatever order the engine
     /// happened to answer.
     private var deliveryChain: Task<Void, Never>?
-    /// Scenes that have already been shown the current state. A scene is born
-    /// with none of it, so a handle absent from this set is what makes a
-    /// replay necessary — not the moment the first consumer appears.
-    private var fedHandles: Set<UInt64> = []
+    /// Renderer load IDs already fed on each display handle. A replacement
+    /// renderer keeps the handle but starts without the previous media state.
+    private var fedScenes: [UInt64: UInt64] = [:]
     /// Reconciles can overlap: a pause and a resume each start one, and the
     /// bridge call is awaited. Applying a stale answer would re-open the
     /// provider after a pause, so only the newest reconcile may act.
@@ -57,14 +63,16 @@ final class SceneMediaSink {
         session: DesktopMediaSession,
         submit: @escaping (String) async throws -> Void,
         applyArtwork: @escaping (UInt32, UInt32, Data) async throws -> Void,
-        fetchHandles: @escaping () async -> Set<UInt64>,
-        nextShortcut: (() async throws -> BridgeUserShortcut)? = nil
+        fetchScenes: @escaping () async -> [UInt64: UInt64],
+        nextShortcut: (() async throws -> BridgeUserShortcut)? = nil,
+        shortcutExecutor: UserShortcutExecutor? = nil
     ) {
         self.session = session
         self.submit = submit
         self.applyArtwork = applyArtwork
-        self.fetchHandles = fetchHandles
+        self.fetchScenes = fetchScenes
         self.nextShortcut = nextShortcut
+        self.shortcutExecutor = shortcutExecutor
         session.relay.addListener(listenerKey) { [weak self] event in
             self?.deliver(event)
         }
@@ -111,15 +119,57 @@ final class SceneMediaSink {
     /// user left a button unbound gets silence, which is what an unbound
     /// button already did.
     private func perform(_ event: BridgeUserShortcut) async {
-        guard let command = SystemMediaCommand(rawValue: event.value) else {
-            AppLog.info("Wallpaper shortcut \(event.property) is bound to nothing this host can do: \"\(event.value)\".")
+        if let command = SystemMediaCommand(rawValue: event.value) {
+            if await session.send(command) {
+                AppLog.info("Carried out \(command.rawValue) for wallpaper shortcut \(event.property).")
+                return
+            }
+            AppLog.warn("No media player took a wallpaper's transport command.")
             return
         }
-        if await session.send(command) {
-            AppLog.info("Carried out \(command.rawValue) for wallpaper shortcut \(event.property).")
+        if let shortcutExecutor, UserShortcutTarget(rawValue: event.value) != nil {
+            // Synchronously verify exact `(wallpaperId, property, target)` approval and record
+            // rate-limit timestamps before dispatching off the receive loop so a slow Shortcut
+            // never stalls `media:*` transport commands or other displays.
+            switch shortcutExecutor.admit(
+                wallpaperID: event.wallpaperId,
+                propertyID: event.property,
+                value: event.value)
+            {
+            case .admitted(let target):
+                let taskID = UUID()
+                let property = event.property
+                let task = Task { @MainActor [weak self, shortcutExecutor] in
+                    defer { self?.inFlightShortcuts.removeValue(forKey: taskID) }
+                    let outcome = await shortcutExecutor.runAdmitted(target)
+                    guard !Task.isCancelled else { return }
+                    switch outcome {
+                    case .executed(let ran):
+                        AppLog.info("Carried out \(ran.rawValue) for wallpaper shortcut \(property).")
+                    case .failed(let reason):
+                        AppLog.warn("Wallpaper shortcut \(property) failed: \(reason).")
+                    default:
+                        break
+                    }
+                }
+                inFlightShortcuts[taskID] = task
+            case .rejected(.rejectedUnapproved):
+                AppLog.warn(
+                    "Rejected unapproved wallpaper shortcut \(event.property) for wallpaper \(event.wallpaperId).")
+            case .rejected(.rateLimitedPerShortcut), .rejected(.rateLimitedGlobalBurst):
+                let now = ProcessInfo.processInfo.systemUptime
+                let warnKey = "\(event.wallpaperId)|\(event.property)"
+                lastRateLimitWarning = lastRateLimitWarning.filter { now - $0.value < 5.0 }
+                if lastRateLimitWarning[warnKey] == nil {
+                    lastRateLimitWarning[warnKey] = now
+                    AppLog.warn("Rate-limited wallpaper shortcut \(event.property) for wallpaper \(event.wallpaperId).")
+                }
+            case .rejected(.rejectedEmptyOrUnsupported), .rejected(.executed), .rejected(.failed):
+                break
+            }
             return
         }
-        AppLog.warn("No media player took a wallpaper's transport command.")
+        AppLog.info("Wallpaper shortcut \(event.property) is bound to nothing this host can do: \"\(event.value)\".")
     }
 
     func reconcile() {
@@ -127,34 +177,37 @@ final class SceneMediaSink {
         let generation = self.generation
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let handles = await self.fetchHandles()
+            let scenes = await self.fetchScenes()
             guard generation == self.generation else { return }
-            self.setConsuming(!handles.isEmpty)
+            self.setConsuming(!scenes.isEmpty)
             // Switching wallpapers, adding a display, rebuilding a scene or
-            // resuming after a pause produces a handle that has seen nothing.
+            // resuming after a pause produces an instance that has seen nothing.
             // Replaying reaches every opted-in scene, not only the new one,
             // because the engine has no per-handle submit here; re-sending an
             // unchanged state is idempotent, and the alternative is a new
             // display staying blank until the track changes.
-            if !handles.subtracting(self.fedHandles).isEmpty {
+            if scenes.contains(where: { self.fedScenes[$0.key] != $0.value }) {
                 for event in self.session.relay.currentEvents(userEnabled: true) {
                     self.deliver(event)
                 }
             }
-            self.fedHandles = handles
+            self.fedScenes = scenes
         }
     }
 
     func shutdown() {
         shortcuts?.cancel()
         shortcuts = nil
+        for task in inFlightShortcuts.values { task.cancel() }
+        inFlightShortcuts.removeAll()
+        lastRateLimitWarning.removeAll()
         // Retires any reconcile still in flight, and any delivery already past
         // its first await, along with the listener. `setConsuming` tells the
         // relay; saying it twice would only rely on its remove-guard.
         generation &+= 1
         setConsuming(false)
         session.relay.removeListener(listenerKey)
-        fedHandles = []
+        fedScenes = [:]
     }
 
     /// Moves the epoch only when the answer actually changed, so an unrelated

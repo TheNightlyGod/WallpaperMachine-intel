@@ -3,6 +3,7 @@
 //
 // Everything is built in memory and parsed headlessly; nothing draws.
 #include "support/schema_fixtures.hpp"
+#include "workshop_fixtures.hpp"
 
 #include "Interface/IShaderValueUpdater.h"
 #include "RenderCommon/SceneRaster.hpp"
@@ -75,7 +76,7 @@ struct Collector {
 
     UpdateUniformOp Op()
     {
-        return [this](std::string_view name, const ShaderValue& value) {
+        return [this](std::string_view name, std::span<const float> value) {
             seen[std::string(name)].assign(value.data(), value.data() + value.size());
         };
     }
@@ -779,6 +780,7 @@ TEST(PuppetSlots, ANestedMaskIsMultipliedIntoItsEnclosingMask)
     options.masked       = true;
     options.nested_masks = true;
     ParseRig rig(PuppetAssets(options));
+    wmfix::ScopedEnv compact_masks("WALLPAPER_MACHINE_R8_PUPPET_MASKS", "1");
     auto     scene = rig.Parse(PuppetScene());
     ASSERT_NE(scene, nullptr);
     SceneMesh* mesh = PuppetMesh(*scene);
@@ -795,7 +797,11 @@ TEST(PuppetSlots, ANestedMaskIsMultipliedIntoItsEnclosingMask)
     EXPECT_EQ(multiply->textures[0], "_rt_puppet_mask_intermediate");
     for (std::uint32_t i : { 0u, 1u, 2u, 3u, 4u, 6u, 7u })
         EXPECT_NE(mesh->MaterialForSlot(i)->blenmode, BlendMode::Multiply) << i;
-    EXPECT_NE(scene->FindRenderTarget("_rt_puppet_mask_intermediate"), nullptr);
+    for (const char* name : { "_rt_puppet_mask", "_rt_puppet_mask_intermediate" }) {
+        const auto* mask = scene->FindRenderTarget(name);
+        ASSERT_NE(mask, nullptr);
+        EXPECT_EQ(mask->format, TextureFormat::R8) << name;
+    }
 }
 
 // R-6.10 / B-6.10

@@ -12,6 +12,9 @@ extension InspectorOptions {
       /// A pop-up of the author's choices. `selection` is the choice the current value matches, and
       /// nil when it matches none: show no selection, and never change the value on its own.
       case choice(selection: BridgePropertyValue?, choices: [Choice])
+      /// A `usershortcut` property: built-in media transport commands plus user-approved macOS
+      /// applications (`app:<bundleID>`) and Apple Shortcuts (`shortcut:<name>`).
+      case userShortcut(UserShortcutState)
       case color(red: Double, green: Double, blue: Double)
       case text(String)
       /// A scene's image picker: the path of the picked image, empty for none. The picker stores
@@ -31,6 +34,14 @@ extension InspectorOptions {
         default: false
         }
       }
+
+      /// Whether this row edits a property value (as opposed to a heading or description note).
+      var isControl: Bool {
+        switch self {
+        case .heading, .description: false
+        default: true
+        }
+      }
     }
 
     struct Slider: Equatable {
@@ -46,6 +57,30 @@ extension InspectorOptions {
       let id: Int
       let label: String
       let value: BridgePropertyValue
+    }
+
+    struct UserShortcutState: Equatable {
+      enum Selection: Equatable {
+        case none
+        case mediaPlayPause
+        case mediaNext
+        case mediaPrevious
+        /// Explicitly user-approved macOS app (`app:<bundleID>`). Display name shown via `Text(verbatim:)`.
+        case application(bundleID: String, displayName: String)
+        /// Explicitly user-approved Apple Shortcut (`shortcut:<name>`). Name shown via `Text(verbatim:)`.
+        case shortcut(name: String)
+      }
+
+      let selection: Selection
+
+      var isCustomBinding: Bool {
+        switch selection {
+        case .application, .shortcut: true
+        default: false
+        }
+      }
+
+      var isBound: Bool { selection != .none }
     }
 
     /// A chosen file or folder, reduced to what the row shows. Names and paths are
@@ -90,11 +125,29 @@ extension InspectorOptions {
     /// decoration. Never the editor's id.
     let name: String
     let label: PropertyLabels.Presentation
-    /// The bridge reports the value as changed, or there is a draft or a value on its way.
+    /// The value differs from the author's default, or there is a draft or a value on its way.
     let isModified: Bool
-    /// The bridge reports this property as changed (not counting the panel's own overlay).
+    /// The bridge reports the value as differing from the author's default (not counting the
+    /// panel's own overlay); it stays so after Apply changes saves it.
     let isDirty: Bool
     /// The author gave a default, so Restore default is offered.
     let canRestoreDefault: Bool
+    /// The value waits for Apply changes: it differs from the saved one, or there is a draft or a
+    /// value on its way. Apply changes saves it and Revert undoes it.
+    let isStaged: Bool
+
+    /// The mark beside a row's label.
+    enum Mark: Equatable {
+      /// **Modified**: the saved value differs from the author's default.
+      case modified
+      /// **Not applied**: the value waits for Apply changes.
+      case notApplied
+    }
+
+    /// Not applied wins over Modified: a value that waits says so first, even back at its default.
+    var mark: Mark? { isStaged ? .notApplied : isModified ? .modified : nil }
+
+    /// Whether the property differs from its default or holds a pending unapplied edit.
+    var isModifiedOrStaged: Bool { isModified || isStaged }
   }
 }

@@ -89,9 +89,10 @@ seconds; cancellation or timeout terminates and reaps it without disturbing the
 long-lived stream. A successful empty snapshot withdraws the old song and cover.
 
 **The setting starts a source; presenting keeps it running.**
-`WallpaperBridge.systemMediaSceneHandles()` names the applied desktop Scenes that
-have the setting on **and** are actually presenting; the host starts and stops its
-provider from that answer plus web consumers. A machine where every wallpaper has
+`WallpaperBridge.systemMediaScenes()` names the applied desktop Scenes that
+have the setting on **and** are actually presenting, with each handle's current
+renderer load ID; the host starts and stops its provider from that answer plus web
+consumers. A machine where every wallpaper has
 the setting off never loads the adapter, never sends an Apple Event and is never
 asked for Automation permission. Pausing playback, a battery or power-policy suspend,
 a global presentation suspend and a single occluded display each remove their scenes
@@ -103,7 +104,13 @@ and does not shrink when playback stops; an incoming `engine.openUserShortcut` i
 judged against it, because a button press must be refused for want of permission,
 never for want of presentation. A scene the host has not fed yet (a replacement
 wallpaper, a newly lit display, a rebuild) is replayed the current state instead of
-waiting for the track to change.
+waiting for the track to change. Display handles survive renderer replacement, so
+the sink compares the process-unique load ID as well as the handle. A new renderer
+on an existing handle receives the title, artwork and playback state again at the
+next host reconciliation; an unchanged renderer receives no extra replay. Apply,
+snapshots and explicit presentation changes trigger reconciliation. Automatic surface
+recovery without a snapshot still waits for the next such trigger. Parked scenes do
+not consume media.
 
 The lock-screen extension does not load the provider or adapter. Lock-screen scenes
 force the setting off after apply, even if the stored desktop config has it on.
@@ -193,7 +200,7 @@ whichever provider is actually answering. Each hop of a press is logged.
 
 To render a media wallpaper without a system media source or Automation permission,
 feed the offscreen probe synthetic events; the variables (`WE_TEST_MEDIA_EVENTS`,
-`WE_TEST_MEDIA_ARTWORK`) are in [renderer testing](../testing/renderer.md#probes).
+`WE_TEST_MEDIA_ARTWORK`) are in renderer testing.
 
 ## Web wallpapers
 
@@ -204,15 +211,38 @@ status stays `enabled: true` while properties are empty, playback is
 `PLAYBACK_STOPPED`, and the timeline listener does not fire at all. The listener
 contract is in [Web wallpapers](web-wallpapers.md#host-protocol).
 
+## Lock screen and screen saver
+
+Scene and Web wallpapers shown on an active, unpaused [lock screen or screen saver](lock-screen.md#audio-media-cursor-and-the-enabled-state)
+follow each wallpaper's own media-integration setting. Previews, unlocked desktop
+settle surfaces and plain videos never receive media updates, and `usershortcut`
+transport buttons do not trigger there because clicks and keyboard input remain
+disabled in lock-screen and screen-saver extensions.
+
+The sandboxed extension never touches MediaRemote or AppleScript directly: while an
+eligible surface is presenting, the extension publishes `live-demand.json` in
+`LockScreenExchange/` and the main app's `LockScreenLiveFeedCoordinator` keeps the
+shared `DesktopMediaSession` alive even while desktop presentation is suspended.
+`media-state.json` (plus `media-artwork.rgba` and `media-artwork.png` when cover art
+changes) is written only on track, playback, artwork or seek changes; while playing,
+the extension interpolates playback time locally at 1 Hz so ordinary progress writes
+nothing to disk. Display sleep, system sleep, user pause, unlock, disabling the
+native provider, extension exit or app shutdown immediately stop consumption and
+delete the exchange media files.
+
 ## Verification
 
 The provider, fallback, artwork and sink tests run against fake streams and injected
-script results (see *SystemMedia* in [coverage](../testing/coverage.md)); Rust bridge
+script results (see *SystemMedia* in coverage); Rust bridge
 tests cover consent, disabling and clearing, invalid states, nonfinite times and
 artwork bounds, and `tests::media_integration_default` the default (a new
 configuration, an older file without the field, saved choices kept, web pages, a
-scene that receives events with no setup step, previews and the lock screen left out); `scenescript_media_event_smoke` and `media_thumbnail_texture_smoke`
+scene that receives events with no setup step, previews left out, and lock-screen
+scenes/web wallpapers inheriting the saved choice while plain videos stay off);
+`LockScreenLiveFeedTests` and `ScreenSaverWebSurfaceTests` cover exchange snapshots,
+timeline interpolation, zero-disk-write tick suppression, sleep/exit teardown and web
+surface media delivery; `scenescript_media_event_smoke` and `media_thumbnail_texture_smoke`
 exercise script delivery and runtime textures without a real player. Live Spotify,
-Apple Music, browser and local-player integration requires an explicit desktop run:
-passing the simulated tests is not proof that a particular player or OS version
-publishes all fields.
+Apple Music, browser, local-player and real macOS lock-screen/screen-saver integration
+requires an explicit desktop run: passing the simulated tests is not proof that a
+particular player or OS version publishes all fields.

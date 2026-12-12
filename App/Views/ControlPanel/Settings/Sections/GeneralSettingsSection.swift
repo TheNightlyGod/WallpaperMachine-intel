@@ -1,8 +1,10 @@
 import SwiftUI
 
-/// Settings › General: the interface language, how the Library plays its previews, what a click on the menu bar icon opens,
-/// what happens at login and after applying a wallpaper, the way back to the welcome guide, resetting every setting, and
-/// translating Workshop searches into English.
+/// Settings › General: the interface language, how the Library and the wallpaper carousel play
+/// their previews, whether the menu bar icon is shown, what a click on the menu bar icon opens,
+/// whether the menu bar shows the app's energy use, what happens at login and after applying a
+/// wallpaper, the way back to the welcome guide, resetting every setting, and translating Workshop
+/// searches into English.
 struct GeneralSettingsSection: View {
   private static let interface = SettingsItem.Group("interface", title: "Interface")
   private static let startup = SettingsItem.Group("startup", title: "Startup")
@@ -19,12 +21,30 @@ struct GeneralSettingsSection: View {
     title: "Play Library previews only on hover",
     note:
       "When this is off, every Library tile on screen plays its animated preview, as in the Steam Workshop. When it is on, a tile plays only while the pointer rests on it.")
+  static let carouselAnimatedPreviews = SettingsItem(
+    id: "general.carousel-animated-previews", section: .general, group: interface,
+    title: "Play animated previews in the wallpaper carousel",
+    note:
+      "When this is on, the wallpaper in the middle of the carousel plays its animated preview, which is usually a small GIF and looks blurry at that size. When it is off, the card shows the sharpest picture there is of the wallpaper.",
+    keywords: ["Wallpaper carousel"])
+  static let showMenuBarIcon = SettingsItem(
+    id: "general.show-menu-bar-icon", section: .general, group: interface,
+    title: "Show menu bar icon",
+    note:
+      "When this is off, WallpaperMachine keeps running in the background. Open the app from Applications or Spotlight to show the Control Panel.",
+    keywords: ["Hide menu bar icon", "Menu bar"])
   static let statusItemClick = SettingsItem(
     id: "general.status-item-click", section: .general, group: interface,
     title: "Clicking the menu bar icon",
     note:
       "The panel shows what is playing on each display, its controls and a quick switcher. Right-click or Control-click the icon for the menu either way.",
     keywords: ["Shows the panel", "Shows the menu"])
+  static let menuBarEnergy = SettingsItem(
+    id: "general.menu-bar-energy", section: .general, group: interface,
+    title: "Show energy use in the menu bar",
+    note:
+      "Shows what this app draws now beside the menu bar icon, measured every few seconds. The menu bar panel shows it either way.",
+    keywords: ["Energy use"])
   static let launchAtLogin = SettingsItem(
     id: "general.launch-at-login", section: .general, group: startup, title: "Launch at login",
     keywords: [
@@ -47,7 +67,7 @@ struct GeneralSettingsSection: View {
     keywords: ["Reset…", "Restore defaults"])
 
   static let items = [
-    language, libraryPreviewsOnHover, statusItemClick, translateSearches, launchAtLogin, hideAfterApplying, welcomeGuide,
+    language, libraryPreviewsOnHover, carouselAnimatedPreviews, showMenuBarIcon, statusItemClick, menuBarEnergy, translateSearches, launchAtLogin, hideAfterApplying, welcomeGuide,
     resetAll,
   ]
 
@@ -61,7 +81,12 @@ struct GeneralSettingsSection: View {
         SettingsRow(Self.libraryPreviewsOnHover) {
           SettingsSwitchControl(key: .libraryPreviewsOnHover)
         }
+        SettingsRow(Self.carouselAnimatedPreviews) {
+          SettingsSwitchControl(key: .carouselAnimatedPreviews)
+        }
+        SettingsRow(Self.showMenuBarIcon) { SettingsSwitchControl(key: .showMenuBarIcon) }
         SettingsRow(Self.statusItemClick) { statusItemClickMenu }
+        SettingsRow(Self.menuBarEnergy) { SettingsSwitchControl(key: .menuBarEnergy) }
       }
       SettingsGroup(Self.translation, in: .general) { SearchTranslationSettingsRow() }
       SettingsGroup(Self.startup, in: .general) {
@@ -118,11 +143,12 @@ struct GeneralSettingsSection: View {
   }
 
   /// The menu bar panel, or the menu. It belongs to the app, not the renderer, so it works while the
-  /// Mac is busy.
+  /// Mac is busy, and is disabled while the menu bar icon is hidden.
   private var statusItemClickMenu: some View {
     SettingsMenuControl(
       key: "statusItemClick", saved: controller.statusItemClick,
-      options: Self.statusItemClickOptions(), waitsForMac: false
+      options: Self.statusItemClickOptions(),
+      isEnabled: controller.generalSettings.showsMenuBarIcon, waitsForMac: false
     ) { click in
       try await controller.setStatusItemClick(click)
     }

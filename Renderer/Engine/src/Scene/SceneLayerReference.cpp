@@ -31,7 +31,10 @@ int32_t ObjectId(const nlohmann::json& object) {
 }
 
 bool ObjectVisibleRoot(const nlohmann::json& object) {
-    if (! object.contains("image") || object.at("image").is_null()) return false;
+    const auto image = object.find("image");
+    const auto model = object.find("model");
+    if ((image == object.end() || image->is_null()) &&
+        (model == object.end() || model->is_null())) return false;
     if (! object.contains("visible")) return true;
     const auto& visible = object.at("visible");
     if (visible.is_object()) return true;

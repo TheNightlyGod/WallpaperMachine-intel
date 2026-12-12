@@ -35,6 +35,12 @@ extension WebWallpaperProtocol {
             WKUserScript(
                 source: WebWallpaperFontAliases.script, injectionTime: .atDocumentStart,
                 forMainFrameOnly: false),
+            WKUserScript(
+                source: WebWallpaperAudioGain.script(
+                    initialGain: seed.audioGain,
+                    mediaScaledByHost: seed.mediaVolumeScaledByHost),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false),
             WKUserScript(source: noDragScript, injectionTime: .atDocumentStart, forMainFrameOnly: false),
             WKUserScript(
                 source: makeHostScript(seed: seed), injectionTime: .atDocumentStart, forMainFrameOnly: true),
@@ -47,7 +53,57 @@ extension WebWallpaperProtocol {
     /// onto the desktop and broke Finder's selection rectangle. Cancelling
     /// `dragstart` before any handler of the page's keeps WebKit from opening the
     /// system drag; the mouse events themselves still reach the page.
+    ///
+    /// Cancelling alone comes too late: before WebKit fires `dragstart` it empties
+    /// the system drag pasteboard for the drag it is about to start. Pressing a
+    /// Finder icon over an image of the page and moving it starts Finder's drag and,
+    /// a moment later, WebKit's attempt, which wiped the icon's file from the
+    /// pasteboard, so the icon could not be dropped anywhere: not moved on the
+    /// desktop, into a folder or onto the Trash. `-webkit-user-drag: none` keeps
+    /// ordinary images, links and `draggable` elements from becoming drag sources,
+    /// so WebKit never prepares their drags or touches the pasteboard. The page
+    /// gets no native `dragstart` from those elements. Drags outside this CSS
+    /// guard still reach the cancel above, after WebKit has emptied the pasteboard.
+    ///
+    /// The rule is installed twice, because a page can drop either copy in the
+    /// ordinary course of setting up its own styles: an adopted sheet, which a page
+    /// assigning `document.adoptedStyleSheets = [its own]` replaces, and a `<style>`
+    /// element on the root, which that assignment does not touch. Only a page that
+    /// both replaces its adopted sheets and removes the element loses both copies.
+    /// If CSP blocks the root sheet, an accessor retains the constructed sheet on
+    /// assignment, preserving native validation and the page's own replacements.
+    /// The root sheet's early cascade layer outranks even more specific important
+    /// page rules. Inline important styles and shadow trees are outside this guard,
+    /// as are existing text selections; this is not a security boundary.
     static let noDragScript = """
     window.addEventListener("dragstart", event => event.preventDefault(), true);
+    (() => {
+      const rule = "@layer { * { -webkit-user-drag: none !important; } }";
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(rule);
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+      const root = document.documentElement;
+      if (!root) return;
+      const style = document.createElementNS("http://www.w3.org/1999/xhtml", "style");
+      style.textContent = rule;
+      root.appendChild(style);
+      if (!style.sheet) {
+        style.remove();
+        // A response-header CSP can block the fallback before any page script runs.
+        // Keep the constructed sheet on ordinary replacement without relaxing CSP
+        // or observing DOM mutations on an animating page.
+        const adopted = Object.getOwnPropertyDescriptor(Document.prototype, "adoptedStyleSheets");
+        Object.defineProperty(document, "adoptedStyleSheets", {
+          configurable: true,
+          enumerable: adopted.enumerable,
+          get() { return adopted.get.call(this); },
+          set(sheets) {
+            adopted.set.call(this, sheets);
+            const current = adopted.get.call(this);
+            if (!current.includes(sheet)) current.unshift(sheet);
+          },
+        });
+      }
+    })();
     """
 }

@@ -1,5 +1,12 @@
 import AppKit
 
+/// Tracks the last multi-display span and screen-origin topology observed by each `AppDelegate`
+/// during desktop poster sync so `.surfacesChanged` / `.snapshot` upgrade to a full `.refresh`
+/// whenever span state, group membership, or screen origins change — including for leader layers
+/// whose `CALayer` instance is reused across Span toggles.
+@MainActor
+private var lastPosterSpanTopologyByDelegate: [ObjectIdentifier: String] = [:]
+
 /// The macOS desktop picture: the poster sync and its one gate, the Settings switch that puts the
 /// user's own picture back, and the posters, pins and kept wallpapers of displays that follow
 /// desktop Spaces.
@@ -23,7 +30,15 @@ extension AppDelegate {
         // sync is suspended: a second sync would write posters the restore then overwrites.
         // The restore re-runs this through `applyDesktopPicturePreference` when it ends.
         guard restoringDesktopPicture == nil else { return }
+        let spanTopology = desktopPosterSpanTopologySignature()
+        let delegateKey = ObjectIdentifier(self)
+        let spanTopologyChanged = lastPosterSpanTopologyByDelegate[delegateKey].map { $0 != spanTopology } ?? false
+        lastPosterSpanTopologyByDelegate[delegateKey] = spanTopology
         if let sync = desktopWallpaperSync, !sync.isSuspended {
+            if spanTopologyChanged {
+                sync.refresh()
+                return
+            }
             switch trigger {
             case .refresh: sync.refresh()
             case .snapshot: sync.snapshotApplied(desktopPosterLayout())
@@ -54,6 +69,10 @@ extension AppDelegate {
         }
         // A wallpaper that comes back with the same look gets its settled poster back.
         sync.settledPosters = makeSettledPosters()
+        // The same settled frame, scaled down, is the wallpaper's still wherever it is drawn large.
+        sync.onPosterSettled = { [weak self] wallpaperID, poster in
+            self?.wallpaperStills.keepDesktopPoster(poster, of: wallpaperID)
+        }
         sync.posterLook = { [weak self] surface in self?.desktopPosterLook(surface) }
         sync.refreshesPeriodically = PlaybackPreferences.shared.refreshesDesktopPicturePeriodically
         sync.start()
@@ -66,7 +85,7 @@ extension AppDelegate {
     /// that a crash or an earlier run left behind is found in the journal and put back too.
     /// Idle while the animated lock screen has the desktop: the switch is locked then, and the
     /// native provider journals the poster as its own original.
-    func applyDesktopPicturePreference() {
+    func applyDesktopPicturePreference(afterNativeRecovery: Bool = false) {
         // Poster writing is optional: prepared windows stay on their own desktops either way.
         defer { spacePinning?.update() }
         guard store != nil, !shutdownInProgress, !shutdownComplete, restoringDesktopPicture == nil,
@@ -81,12 +100,12 @@ extension AppDelegate {
             }
             return
         }
-        guard !desktopPictureRestoreSettled else { return }
+        guard afterNativeRecovery || !desktopPictureRestoreSettled else { return }
         let folder = ClientPaths.desktopPostersURL
         let sync: DesktopWallpaperSync
         if let running = desktopWallpaperSync {
             sync = running
-        } else if DesktopWallpaperLedger.hasRecordedOriginals(in: folder) {
+        } else if DesktopWallpaperLedger.needsRecovery(in: folder, afterNativeRecovery: afterNativeRecovery) {
             do { sync = try DesktopWallpaperSync(folder: folder) } catch {
                 lastError = error
                 AppLog.error("Desktop picture could not be restored: \(error.localizedDescription)")
@@ -125,10 +144,10 @@ extension AppDelegate {
     private func desktopPosterScope(_ physicalDisplay: String) -> DesktopPosterScope {
         guard let store else { return .hold }
         guard let row = Self.settingsRow(onPhysicalDisplay: physicalDisplay, in: store) else {
-            return WallpaperAutomationStore.shared.configurations.values.contains { $0.mode == .spaces } ? .hold : .all
+            return WallpaperAutomationStore.shared.configurations.values.contains { $0.usesSpaces } ? .hold : .all
         }
         guard row.isIndependent,
-              WallpaperAutomationStore.shared.configuration(for: row.displayId).mode == .spaces else { return .all }
+              WallpaperAutomationStore.shared.configuration(for: row.displayId).usesSpaces else { return .all }
         guard store.lockScreenWallpaper?.isRequested != true, store.lockScreenWallpaper?.ownsDesktopProvider != true,
               store.activatingWallpaperID == nil, store.applyingWallpaperID == nil,
               automaticWallpapers?.scheduler.selectionIsSettled(on: row.displayId) == true,
@@ -157,7 +176,7 @@ extension AppDelegate {
         var pins: [UInt32: WallpaperSpacePin] = [:]
         for row in store.settingsSnapshot.displays where row.isIndependent {
             let configuration = WallpaperAutomationStore.shared.configuration(for: row.displayId)
-            guard configuration.mode == .spaces,
+            guard configuration.usesSpaces,
                   let physical = ResolvedDisplayTitles.liveDisplayID(row.displayId, title: row.title),
                   let topology = spaces.displays[String(physical)] else { continue }
             var content = WallpaperSpacePin.Content.ready
@@ -170,21 +189,25 @@ extension AppDelegate {
                     content = scheduler.isApplying(on: row.displayId) ? .loading : .waiting
                 }
             }
+            let ruleFallback = scheduler.stackedRuleTarget(on: row.displayId)
             pins[physical] = .init(space: topology.currentManagedID, content: content,
-                                   desktops: Self.spaceDesktops(configuration, topology: topology), incoming: incoming)
+                                   desktops: Self.spaceDesktops(configuration, topology: topology, ruleFallback: ruleFallback),
+                                   incoming: incoming)
         }
         return pins
     }
 
     /// The desktops (the window server's numbers) each wallpaper of a display is chosen for; a
-    /// desktop without a choice takes Desktop 1's, as it plays it. Playlists are left out.
+    /// desktop without a choice takes the stacked rule target (when active) or Desktop 1's, as it
+    /// plays it. Playlists are left out.
     private static func spaceDesktops(_ configuration: DisplayWallpaperAutomation,
-                                      topology: WallpaperDisplaySpaces) -> [String: Set<UInt64>] {
+                                      topology: WallpaperDisplaySpaces,
+                                      ruleFallback: WallpaperAutomationTarget? = nil) -> [String: Set<UInt64>] {
         let first = topology.spaces.first?.id
         var desktops: [String: Set<UInt64>] = [:]
         for desktop in topology.spaces {
             guard let space = desktop.managedID,
-                  let target = configuration.desktopTarget(desktop.id, firstDesktop: first),
+                  let target = configuration.desktopTarget(desktop.id, firstDesktop: first, ruleFallback: ruleFallback),
                   target.kind == .wallpaper else { continue }
             desktops[target.id, default: []].insert(space)
         }
@@ -202,6 +225,7 @@ extension AppDelegate {
     func desktopWallpaperIsLoaded(display: UInt32, wallpaper: String) -> Bool {
         (store?.sceneWindows().contains { $0.displayId == display && $0.wallpaperId == wallpaper } ?? false)
             || (webWallpaperHost?.containsWallpaper(wallpaper, on: display) ?? false)
+            || (stillImageSpanHost?.containsWallpaper(wallpaper, on: display) ?? false)
             || (nativeVideoHost?.containsWallpaper(wallpaper, on: display) ?? false)
     }
 
@@ -209,11 +233,12 @@ extension AppDelegate {
     /// the first-frame wait yields to manual choices, desktop switches and memory-pressure cleanup.
     func preloadDesktopWallpaper(display: UInt32, wallpaper: String) async throws {
         guard let store else { throw CancellationError() }
+        let wallpaper = store.canonicalWallpaperID(wallpaper)
         do {
             try await prepareDesktopWallpaper(display: display, wallpaper: wallpaper, store: store)
-            try await store.bridge.completeDesktopPreload(displayId: display, wallpaperId: wallpaper, succeeded: true)
+            try await store.completeDesktopPreloadAsync(displayID: display, wallpaperID: wallpaper, succeeded: true)
         } catch {
-            do { try await store.bridge.completeDesktopPreload(displayId: display, wallpaperId: wallpaper, succeeded: false) }
+            do { try await store.completeDesktopPreloadAsync(displayID: display, wallpaperID: wallpaper, succeeded: false) }
             catch { AppLog.warn("space preload: could not close the load journal entry: \(error.localizedDescription)") }
             throw error
         }
@@ -230,7 +255,9 @@ extension AppDelegate {
             try Task.checkCancellation()
             let scene = store.sceneWindows().first { $0.displayId == display && $0.wallpaperId == wallpaper }
             // A concurrent switch owns its own first-frame wait once it promotes this instance.
-            if scene?.parked == false || scene?.ready == true || webWallpaperHost?.wallpaperIsReady(wallpaper, on: display) == true
+            if scene?.parked == false || scene?.ready == true
+                || webWallpaperHost?.wallpaperIsReady(wallpaper, on: display) == true
+                || stillImageSpanHost?.wallpaperIsReady(wallpaper, on: display) == true
                 || nativeVideoHost?.wallpaperIsReady(wallpaper, on: display) == true {
                 spacePinning?.update()
                 return
@@ -267,6 +294,7 @@ extension AppDelegate {
         if store?.sceneWindows().contains(where: { Int($0.windowNumber) == number && $0.ready }) == true { return true }
         guard let display, let wallpaper else { return false }
         return webWallpaperHost?.wallpaperIsReady(wallpaper, on: display) == true
+            || stillImageSpanHost?.wallpaperIsReady(wallpaper, on: display) == true
             || nativeVideoHost?.wallpaperIsReady(wallpaper, on: display) == true
     }
 
@@ -275,6 +303,7 @@ extension AppDelegate {
         var ids: [Int: String] = [:]
         for window in store?.sceneWindows() ?? [] { ids[Int(window.windowNumber)] = window.wallpaperId }
         ids.merge(webWallpaperHost?.windowWallpapers ?? [:]) { $1 }
+        ids.merge(stillImageSpanHost?.windowWallpapers ?? [:]) { $1 }
         ids.merge(nativeVideoHost?.windowWallpapers ?? [:]) { $1 }
         return ids
     }
@@ -304,6 +333,7 @@ extension AppDelegate {
                   window.isVisible, let layer = window.contentView?.layer,
                   scenes.contains(where: { Int($0.windowNumber) == number && $0.ready })
                     || webWallpaperHost?.wallpaperIsReady(wallpaper, on: display) == true
+                    || stillImageSpanHost?.wallpaperIsReady(wallpaper, on: display) == true
                     || nativeVideoHost?.wallpaperIsReady(wallpaper, on: display) == true else { return nil }
             return .init(key: .init(display: display, wallpaper: wallpaper), window: number, layer: layer,
                          frame: window.frame, revision: store?.wallpaperContentRevision ?? 0,
@@ -328,20 +358,21 @@ extension AppDelegate {
               store.lockScreenWallpaper?.ownsDesktopProvider != true,
               let row = Self.settingsRow(onPhysicalDisplay: physicalDisplay, in: store), row.isIndependent else { return nil }
         let configuration = WallpaperAutomationStore.shared.configuration(for: row.displayId)
-        return configuration.mode == .spaces ? (row.displayId, configuration) : nil
+        return configuration.usesSpaces ? (row.displayId, configuration) : nil
     }
 
     /// The last poster of each desktop's wallpaper, by Space id; a desktop without a choice takes
-    /// Desktop 1's, as it plays it. The current desktop's own poster comes from the wallpaper
-    /// playing there once one is taken.
+    /// the stacked rule target (when active) or Desktop 1's, as it plays it. The current desktop's
+    /// own poster comes from the wallpaper playing there once one is taken.
     private func savedDesktopPosters(_ physicalDisplay: String) -> [String: Data] {
         guard let (row, configuration) = spaceModeDisplay(physicalDisplay),
               let spaces = desktopSpaces, spaces.available,
               let topology = spaces.displays[physicalDisplay] else { return [:] }
         let first = topology.spaces.first?.id
+        let ruleFallback = automaticWallpapers?.scheduler.stackedRuleTarget(on: row)
         var posters: [String: Data] = [:]
         for desktop in topology.spaces {
-            guard let target = configuration.desktopTarget(desktop.id, firstDesktop: first),
+            guard let target = configuration.desktopTarget(desktop.id, firstDesktop: first, ruleFallback: ruleFallback),
                   target.kind == .wallpaper else { continue }
             posters[desktop.id] = spacePosters.poster(display: row, wallpaperID: target.id)
         }
@@ -349,12 +380,15 @@ extension AppDelegate {
     }
 
     /// Keeps a poster taken on a desktop when another desktop of the display is set to the same
-    /// wallpaper, or that desktop is.
+    /// wallpaper, that desktop is, or the stacked rule target resolves to it.
     private func keepSpacePoster(_ poster: Data, display physicalDisplay: String) {
         guard let store, let (row, configuration) = spaceModeDisplay(physicalDisplay),
               let wallpaper = store.monitorInformationSnapshot.rows.first(where: { $0.displayId == row })?.wallpaperId,
-              !wallpaper.isEmpty,
-              configuration.spaces.values.contains(where: { $0.kind == .wallpaper && $0.id == wallpaper }) else { return }
+              !wallpaper.isEmpty else { return }
+        let ruleFallback = automaticWallpapers?.scheduler.stackedRuleTarget(on: row)
+        let matchesSpace = configuration.spaces.values.contains { $0.kind == .wallpaper && $0.id == wallpaper }
+        let matchesStacked = configuration.ruleMode != .off && ruleFallback?.kind == .wallpaper && ruleFallback?.id == wallpaper
+        guard matchesSpace || matchesStacked else { return }
         spacePosters.store(poster, display: row, wallpaperID: wallpaper)
     }
 
@@ -362,9 +396,21 @@ extension AppDelegate {
     /// display's settings id, so a display that is unplugged keeps its own.
     func retainSpacePosters() {
         var keys = Set<DesktopSpacePosterCache.Key>()
-        for (display, configuration) in WallpaperAutomationStore.shared.configurations where configuration.mode == .spaces {
+        for (display, configuration) in WallpaperAutomationStore.shared.configurations where configuration.usesSpaces {
             for target in configuration.spaces.values where target.kind == .wallpaper {
                 keys.insert(.init(display: display, wallpaperID: target.id))
+            }
+            switch configuration.ruleMode {
+            case .appearance:
+                for target in [configuration.light, configuration.dark].compactMap({ $0 }) where target.kind == .wallpaper {
+                    keys.insert(.init(display: display, wallpaperID: target.id))
+                }
+            case .schedule:
+                for rule in configuration.rules where rule.isEnabled && rule.target.kind == .wallpaper {
+                    keys.insert(.init(display: display, wallpaperID: rule.target.id))
+                }
+            case .off:
+                break
             }
         }
         guard keys != retainedSpacePosters else { return }
@@ -429,6 +475,26 @@ extension AppDelegate {
                 + " " + (placement.generatedImage(wallpaperID: wallpaper)?.imageFile ?? "")
         }
         let screen = NSScreen.screens.first { SystemDesktopPictureWorkspace.id($0) == surface.display }
+        if let screen {
+            extras["screenOrigin"] = "\(screen.frame.origin.x),\(screen.frame.origin.y)"
+        }
+        let stillSpanActive = UInt32(surface.display).map {
+            stillImageSpanHost?.containsWallpaper(wallpaper, on: $0) == true
+        } ?? false
+        let liveScreens: [(id: String, frame: CGRect, scale: CGFloat)] = NSScreen.screens.compactMap { screen in
+            guard let id = SystemDesktopPictureWorkspace.id(screen) else { return nil }
+            return (id: id, frame: screen.frame, scale: screen.backingScaleFactor)
+        }
+        extras["displaySpan"] = Self.desktopPosterSpanLookSignature(
+            display: surface.display,
+            wallpaperID: wallpaper,
+            kind: kind,
+            spanEnabled: DisplaySpanStore.shared.isEnabled,
+            stillImageSpanActive: stillSpanActive,
+            settings: store.settingsSnapshot,
+            monitors: store.monitorInformationSnapshot.rows,
+            screens: liveScreens,
+            physicalDisplay: { Self.physicalDisplayID(of: $0) })
         let settingsFile = ClientPaths.wallpaperSettingsURL(wallpaperID: wallpaper)
         return DesktopPosterLook.resolve(
             display: surface.display, wallpaperID: wallpaper, kind: kind, settings: store.settingsSnapshot,
@@ -437,6 +503,78 @@ extension AppDelegate {
             contentRevision: store.wallpaperContentRevision,
             wallpaperSettings: try? Data(contentsOf: settingsFile), extras: extras,
             physicalDisplay: { Self.physicalDisplayID(of: $0) })
+    }
+
+    /// Stable digest input capturing whether multi-display span affects `display` together with
+    /// the full span group membership and every member's global frame origin, size, and scale.
+    nonisolated static func desktopPosterSpanLookSignature(
+        display: String,
+        wallpaperID: String,
+        kind: BridgeWallpaperKind?,
+        spanEnabled: Bool,
+        stillImageSpanActive: Bool,
+        settings: BridgeSettingsSnapshot,
+        monitors: [BridgeMonitorInfoRow],
+        screens: [(id: String, frame: CGRect, scale: CGFloat)],
+        physicalDisplay: (BridgeDisplaySettingsRow) -> String?
+    ) -> String {
+        let appliesToSurface: Bool
+        switch kind {
+        case .video: appliesToSurface = spanEnabled
+        case .webpage: appliesToSurface = spanEnabled && stillImageSpanActive
+        case .projectScene, .unknown, nil: appliesToSurface = false
+        }
+        guard appliesToSurface else { return "off" }
+        let screenByID = Dictionary(screens.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var members: [(id: String, frame: CGRect, scale: CGFloat)] = []
+        for row in settings.displays {
+            guard let physical = physicalDisplay(row),
+                  let screen = screenByID[physical],
+                  let monitor = monitors.first(where: { $0.displayId == row.displayId }),
+                  monitor.wallpaperId == wallpaperID
+            else { continue }
+            members.append((physical, screen.frame, screen.scale))
+        }
+        members.sort { $0.id < $1.id }
+        guard members.count >= 2, members.contains(where: { $0.id == display }) else {
+            return "single"
+        }
+        return "on:" + members.map {
+            "\($0.id)=\($0.frame.origin.x),\($0.frame.origin.y),\($0.frame.width)x\($0.frame.height)@\($0.scale)"
+        }.joined(separator: ";")
+    }
+
+    /// Captures the current span preference, screen origins/sizes/scales, and display assignments
+    /// so `startDesktopWallpaperSync` retakes posters across Span toggles and monitor moves even
+    /// when a leader keeps its existing `CALayer`.
+    func desktopPosterSpanTopologySignature() -> String {
+        let screens: [(id: String, frame: CGRect, scale: CGFloat)] = NSScreen.screens.compactMap { screen in
+            guard let id = SystemDesktopPictureWorkspace.id(screen) else { return nil }
+            return (id: id, frame: screen.frame, scale: screen.backingScaleFactor)
+        }
+        return Self.desktopPosterSpanTopologySignature(
+            spanEnabled: DisplaySpanStore.shared.isEnabled,
+            monitors: store?.monitorInformationSnapshot.rows ?? [],
+            screens: screens)
+    }
+
+    nonisolated static func desktopPosterSpanTopologySignature(
+        spanEnabled: Bool,
+        monitors: [BridgeMonitorInfoRow],
+        screens: [(id: String, frame: CGRect, scale: CGFloat)]
+    ) -> String {
+        let screenPart = screens
+            .sorted { $0.id < $1.id }
+            .map {
+                "\($0.id)=\($0.frame.origin.x),\($0.frame.origin.y),\($0.frame.width)x\($0.frame.height)@\($0.scale)"
+            }
+            .joined(separator: ";")
+        guard spanEnabled else { return "off|\(screenPart)" }
+        let assignments = monitors
+            .map { "\($0.displayId)=\($0.wallpaperId)" }
+            .sorted()
+            .joined(separator: ";")
+        return "on|\(screenPart)|\(assignments)"
     }
 
     /// Nil with `WALLPAPER_MACHINE_DESKTOP_POSTER_REUSE=0`, which takes every return again as
@@ -449,13 +587,18 @@ extension AppDelegate {
         return posters
     }
 
-    /// Lets go of the settled posters of wallpapers that left the library.
+    /// Lets go of the settled posters and the stills of wallpapers that left the library.
     func retainSettledPosters() {
-        guard let store, let posters = settledPosters, store.libraryLoadState == .loaded else { return }
+        guard let store, store.libraryLoadState == .loaded else { return }
         let library = Set(store.librarySnapshot.wallpapers.map(\.id))
         guard library != settledPosterLibrary else { return }
         settledPosterLibrary = library
-        posters.retain(wallpaperIDs: library)
+        settledPosters?.retain(wallpaperIDs: library)
+        // Stills outlive a launch, so a library that reads as empty because its drive is away
+        // must not cost every one of them.
+        if !library.isEmpty, LibraryDriveStatus.shared.disconnectedRoot == nil {
+            wallpaperStills.retain(wallpaperIDs: library)
+        }
     }
 
     /// What the current snapshot shows on the displays, as far as desktop posters are concerned.
@@ -472,7 +615,7 @@ extension AppDelegate {
         guard let store else { return [] }
         return Set(store.settingsSnapshot.displays.compactMap { row in
             guard row.isIndependent,
-                  WallpaperAutomationStore.shared.configuration(for: row.displayId).mode == .spaces,
+                  WallpaperAutomationStore.shared.configuration(for: row.displayId).usesSpaces,
                   let physical = ResolvedDisplayTitles.liveDisplayID(row.displayId, title: row.title),
                   automaticWallpapers?.scheduler.inFlight.contains(row.displayId) == true
                     || store.monitorInformationSnapshot.rows.contains(where: { $0.displayId == row.displayId && !$0.wallpaperId.isEmpty }) else { return nil }

@@ -35,9 +35,11 @@ struct DesktopPictureUnconfirmed: Error {}
 /// Tests use an in-memory workspace; no test changes the user's wallpaper.
 @MainActor
 protocol DesktopPictureWorkspace {
+    var coordinator: SystemWallpaperStore? { get }
     func targets() throws -> [DesktopPictureTarget]
     func currentPicture(target: DesktopPictureTarget) throws -> DesktopPicture?
-    func setPicture(_ picture: DesktopPicture, target: DesktopPictureTarget) throws
+    func setPicture(_ picture: DesktopPicture, target: DesktopPictureTarget) async throws
+    func finishPictureWrites() async throws
     /// Selections waiting for WallpaperAgent to reload may not be visible
     /// through the legacy picture API yet.
     func referencedPictureURLs(targets: [DesktopPictureTarget]) throws -> Set<URL>
@@ -46,19 +48,27 @@ protocol DesktopPictureWorkspace {
     /// Replaces the store if it still holds `expected`.
     func replaceStore(_ data: Data, expected: Data) throws
     /// Has WallpaperAgent load the store, which it reads only as it starts.
-    func reloadStore() throws
+    func reloadStore() async throws
+    /// Picture files the lock screen can write back from its current or archived selections.
+    /// Throws when those references cannot be determined.
+    func journaledPictureURLs() throws -> Set<URL>
 }
 
 extension DesktopPictureWorkspace {
+    var coordinator: SystemWallpaperStore? { nil }
+    func finishPictureWrites() async throws {}
     func storeContents() throws -> Data? { nil }
     func replaceStore(_ data: Data, expected: Data) throws {}
-    func reloadStore() throws {}
+    func reloadStore() async throws {}
+    func journaledPictureURLs() throws -> Set<URL> { [] }
 }
 
 @MainActor
 final class DesktopWallpaperLedger {
     enum Failure: LocalizedError {
         case originalUnavailable
+        /// Our native extension still owns a desktop; its stand-in is not an original.
+        case nativeProviderPending
         /// macOS still names a poster in its wallpaper store.
         case restorationPending
         /// A desktop's restored wallpaper does not read back yet.
@@ -68,6 +78,8 @@ final class DesktopWallpaperLedger {
             switch self {
             case .originalUnavailable:
                 String(localized: "The original macOS wallpaper could not be recovered. Select your wallpaper again in System Settings.")
+            case .nativeProviderPending:
+                String(localized: "WallpaperMachine’s lock-screen wallpaper extension is still selected in macOS. Wait a moment and try again, or choose another wallpaper in System Settings.")
             case .restorationPending, .restorationUnconfirmed:
                 String(localized: "macOS is still restoring the desktop wallpaper. Please try quitting again.")
             }
@@ -123,6 +135,14 @@ final class DesktopWallpaperLedger {
     }
     private var storeSnapshot: StoreSnapshot?
     private let storeSnapshotURL: URL
+    private var checkedOriginalStore = false
+
+    /// Share a read across this pass's new originals, without caching it across
+    /// later handovers or external changes. Ordinary poster updates need no read.
+    private enum OriginalStore {
+        case unread
+        case read(Data?)
+    }
 
     /// What macOS shows a new user, through a link to the current release's
     /// picture. It is put back on a desktop whose original no longer exists
@@ -132,6 +152,9 @@ final class DesktopWallpaperLedger {
     /// What each desktop last got in place of a missing original, so a
     /// restoration that is retried logs it once.
     private var reportedStandIns: [DesktopPictureTarget: URL] = [:]
+    private var journalReadForPass: Result<Set<URL>, Error>?
+    private var checkJournalBeforeWriting: Bool
+    private var reportedUnreadableJournal = false
 
     private struct Entry: Codable {
         var original: DesktopPicture
@@ -160,6 +183,7 @@ final class DesktopWallpaperLedger {
         } else {
             entries = [:]
         }
+        checkJournalBeforeWriting = !entries.isEmpty
         if FileManager.default.fileExists(atPath: storeSnapshotURL.path) {
             storeSnapshot = try JSONDecoder().decode(StoreSnapshot.self, from: Data(contentsOf: storeSnapshotURL))
         }
@@ -168,15 +192,15 @@ final class DesktopWallpaperLedger {
     /// Whether the journal in `folder` still names a poster whose original has not been put back,
     /// so a crash, a relaunch or a switched-off preference may have left one on a desktop, or the
     /// store copy is still there: its selections, or WallpaperAgent's reload of them, may not be
-    /// back yet. False for a missing, unreadable or empty journal and no store copy. Reads the
-    /// files only; nothing is created.
-    static func hasRecordedOriginals(in folder: URL) -> Bool {
+    /// back yet. After native recovery even an empty journal warrants one check: an earlier
+    /// version could have pruned the poster the lock screen just returned.
+    static func needsRecovery(in folder: URL, afterNativeRecovery: Bool = false) -> Bool {
         if FileManager.default.fileExists(atPath: folder.appendingPathComponent(storeSnapshotName).path) {
             return true
         }
         guard let data = try? Data(contentsOf: folder.appendingPathComponent(journalName)),
               let entries = try? JSONDecoder().decode([String: Entry].self, from: data) else { return false }
-        return !entries.isEmpty
+        return afterNativeRecovery || !entries.isEmpty
     }
 
     /// Submit a fresh frame to EVERY desktop on its display, without a Space
@@ -186,8 +210,43 @@ final class DesktopWallpaperLedger {
     /// desktop Spaces sends the last poster of each desktop's wallpaper. A desktop outside
     /// `targetSpaces` takes only that; one inside it takes the fresh poster when there is one.
     func synchronize(posters: [String: Data], liveDisplays: Set<String>, targetSpaces: [String: Set<String>] = [:],
-                     spacePosters: [String: [String: Data]] = [:]) throws {
+                     spacePosters: [String: [String: Data]] = [:]) async throws {
+        try await transaction {
+            try await self.synchronizeUncoordinated(posters: posters, liveDisplays: liveDisplays,
+                                                  targetSpaces: targetSpaces, spacePosters: spacePosters)
+        }
+    }
+
+    private func transaction(_ operation: @escaping @MainActor () async throws -> Void) async throws {
+        let drainedOperation = {
+            self.checkedOriginalStore = false
+            defer { self.journalReadForPass = nil }
+            do {
+                try await operation()
+            } catch {
+                try await self.workspace.finishPictureWrites()
+                throw error
+            }
+            try await self.workspace.finishPictureWrites()
+        }
+        if let coordinator = workspace.coordinator {
+            try await coordinator.transaction(drainedOperation)
+        } else {
+            try await drainedOperation()
+        }
+    }
+
+    private func synchronizeUncoordinated(posters: [String: Data], liveDisplays: Set<String>,
+                                         targetSpaces: [String: Set<String>] = [:],
+                                         spacePosters: [String: [String: Data]] = [:], prune: Bool = true) async throws {
+        try Task.checkCancellation()
         let targets = try workspace.targets()
+        var originalStore = OriginalStore.unread
+        if !checkedOriginalStore {
+            // A restarted sync can arrive before its first frame. Do not prune
+            // the old poster journal while the native provider still holds it.
+            _ = try readOriginalStore(&originalStore)
+        }
         var firstError: Error?
         // Cache only within this pass: external edits/missing files must still
         // be detected on the next refresh. Retain no extra image buffers.
@@ -198,6 +257,7 @@ final class DesktopWallpaperLedger {
         let digests = posters.mapValues { Data(SHA256.hash(data: $0)) }
         var applied = Set<DesktopPictureTarget>(), restoring = Set<DesktopPictureTarget>()
         for target in targets {
+            try Task.checkCancellation()
             // A key with an empty set holds every Space on that display. The public
             // fallback has no identity and cannot safely accept a Space-specific poster.
             let desktopID = target.space.map(WallpaperSpaceMonitor.desktopID(for:))
@@ -211,23 +271,40 @@ final class DesktopWallpaperLedger {
                 if let image = fresh ?? ownPoster, liveDisplays.contains(target.display) {
                     applied.insert(target)
                     let digest = fresh != nil ? digests[target.display]! : Data(SHA256.hash(data: image))
-                    try apply(image: image, digest: digest, target: target,
-                              comparisons: &comparisons, fallbacks: fallbacks)
+                    try await apply(image: image, digest: digest, target: target,
+                              comparisons: &comparisons, fallbacks: fallbacks, originalStore: &originalStore)
                 } else if !liveDisplays.contains(target.display) {
-                    try restore(target: target) {
+                    try await restore(target: target) {
                         if let restorable { return restorable }
                         let found = userWallpapers(targets: targets, existing: true)
                         restorable = found
                         return found
                     }
                 }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch Failure.nativeProviderPending {
+                // Its journal may still be referenced by the native recovery
+                // journal even though the picture API only returns a stand-in.
+                throw Failure.nativeProviderPending
             } catch is DesktopPictureUnconfirmed {
                 // `apply` handles its own unconfirmed writes, so this is a
                 // restoration; the next pass reads it back.
                 restoring.insert(target)
             } catch { if firstError == nil { firstError = error } }
         }
-        unconfirmedRestorations = restoring
+        try await workspace.finishPictureWrites()
+        for (target, pending) in unconfirmed {
+            if try workspace.currentPicture(target: target)?.url.standardizedFileURL == pending.url.standardizedFileURL {
+                unconfirmed[target] = nil
+                inFlight[pending.url] = nil
+                refusals[target] = nil
+            }
+        }
+        unconfirmedRestorations = restoring.filter { target in
+            guard let current = try? workspace.currentPicture(target: target) else { return true }
+            return Self.isPoster(current.url, folder: folder)
+        }
         // A desktop no longer receiving posters has nothing left to confirm;
         // its in-flight file stays until the window passes.
         unconfirmed = unconfirmed.filter { applied.contains($0.key) }
@@ -237,7 +314,11 @@ final class DesktopWallpaperLedger {
         // refresh would let posters pile up without bound. A desktop that
         // failed keeps what it shows: a readable picture is never deleted, and
         // an unreadable one leaves its display on the bounded retention.
-        do { try removeUnreferencedPosters(targets: targets) } catch {
+        do {
+            if prune, storeSnapshot?.reloadPending != true {
+                try removeUnreferencedPosters(targets: targets)
+            }
+        } catch {
             if firstError == nil { firstError = error }
         }
         // Keep updating sibling Spaces/displays even when one native call fails.
@@ -249,14 +330,18 @@ final class DesktopWallpaperLedger {
         refusals.removeAll()
     }
 
-    func restoreAll() throws {
-        try synchronize(posters: [:], liveDisplays: [])
+    func restoreAll() async throws {
+        try await transaction { try await self.restoreAllUncoordinated() }
+    }
+
+    private func restoreAllUncoordinated() async throws {
+        try await synchronizeUncoordinated(posters: [:], liveDisplays: [], prune: false)
         // Until a restoration reads back, its desktop may still show a poster,
         // and a store without one does not prove otherwise. A poster write still
         // in flight can also land after its desktop was restored; the next pass
         // restores it, and the window ends well within quit's wait.
         guard unconfirmedRestorations.isEmpty, inFlight.isEmpty else { throw Failure.restorationUnconfirmed }
-        let storeRestored = try restoreStore()
+        let storeRestored = try await restoreStore()
         let targets = try workspace.targets()
         guard try !workspace.referencedPictureURLs(targets: targets)
             .contains(where: { Self.isPoster($0, folder: folder) }) else {
@@ -267,6 +352,10 @@ final class DesktopWallpaperLedger {
             try FileManager.default.removeItem(at: storeSnapshotURL)
             storeSnapshot = nil
         }
+        if storeRestored {
+            try removeUnreferencedPosters(targets: targets)
+            checkedOriginalStore = false
+        }
     }
 
     /// Once every desktop reads back without a poster, puts back the store
@@ -275,7 +364,7 @@ final class DesktopWallpaperLedger {
     /// A store written back but not yet loaded stays pending, so a retry or the
     /// next launch reloads it once rather than finding nothing left to change.
     /// False when there is a copy to put back but no store to read.
-    private func restoreStore() throws -> Bool {
+    private func restoreStore() async throws -> Bool {
         guard var snapshot = storeSnapshot else { return true }
         guard let current = try workspace.storeContents() else { return false }
         if let restored = try DesktopWallpaperStoreRestoration.restored(
@@ -285,20 +374,28 @@ final class DesktopWallpaperLedger {
             try workspace.replaceStore(restored, expected: current)
         }
         guard snapshot.reloadPending == true else { return true }
-        try workspace.reloadStore()
+        try await workspace.reloadStore()
         snapshot.reloadPending = nil
         try save(snapshot)
         return true
     }
 
-    func apply(image: Data, target: DesktopPictureTarget) throws {
+    func apply(image: Data, target: DesktopPictureTarget) async throws {
+        try await transaction { try await self.applyUncoordinated(image: image, target: target) }
+    }
+
+    private func applyUncoordinated(image: Data, target: DesktopPictureTarget) async throws {
+        try Task.checkCancellation()
         var comparisons: [URL: Bool] = [:]
-        try apply(image: image, digest: Data(SHA256.hash(data: image)), target: target,
-                  comparisons: &comparisons, fallbacks: userWallpapers(targets: [target]))
+        var originalStore = OriginalStore.unread
+        try await apply(image: image, digest: Data(SHA256.hash(data: image)), target: target,
+                  comparisons: &comparisons, fallbacks: userWallpapers(targets: [target]), originalStore: &originalStore)
     }
 
     private func apply(image: Data, digest: Data, target: DesktopPictureTarget,
-                       comparisons: inout [URL: Bool], fallbacks: [String: DesktopPicture]) throws {
+                       comparisons: inout [URL: Bool], fallbacks: [String: DesktopPicture],
+                       originalStore: inout OriginalStore) async throws {
+        try Task.checkCancellation()
         guard refusals[target, default: 0] < Self.refusalsBeforePause else { return }
         guard let current = try workspace.currentPicture(target: target) else {
             throw NSError(domain: "DesktopWallpaperSync", code: 2, userInfo: [
@@ -343,29 +440,24 @@ final class DesktopWallpaperLedger {
             refusals[target] = nil
             return
         }
-        // Never reuse a filename for different pixels: WallpaperAgent can cache
-        // inactive-Space thumbnails by URL even after the file is overwritten.
-        // Identical originals/frames may share an immutable file safely.
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        var hash = SHA256()
-        hash.update(data: Data(target.display.utf8))
-        hash.update(data: try encoder.encode(original))
-        // Hash large pixels once per display, not once per Space.
-        hash.update(data: digest)
-        // Posters from before the switch to JPEG keep their .png names until pruned.
-        let name = "poster-" + hash.finalize().map { String(format: "%02x", $0) }.joined()
-            + "." + DesktopPosterEncoder.fileExtension
+        let store: Data?
+        if !checkedOriginalStore || owned == nil || storeSnapshot == nil {
+            store = try readOriginalStore(&originalStore)
+        } else {
+            store = nil
+        }
+        let name = try PosterName.make(display: target.display, original: original, digest: digest)
         let url = folder.appendingPathComponent(name)
         // The same poster is still on its way; rewriting it would not land sooner.
         if unconfirmed[target]?.url == url { return }
         if !FileManager.default.fileExists(atPath: url.path) {
+            if checkJournalBeforeWriting, journaledPictureURLs() == nil { return }
             try image.write(to: url, options: .atomic)
         }
         // The store as the user left it, before the first poster since the last full
         // restoration. A poster file journaled in an earlier run is written again under
         // its old name, so this cannot wait for a new journal entry.
-        if storeSnapshot == nil, let store = try workspace.storeContents() {
+        if storeSnapshot == nil, let store {
             try save(StoreSnapshot(store: store))
         }
         if entries[name] == nil {
@@ -380,8 +472,10 @@ final class DesktopWallpaperLedger {
         }
         comparisons[url] = true
         do {
-            try workspace.setPicture(.poster(url), target: target)
+            try await workspace.setPicture(.poster(url), target: target)
             refusals[target] = nil
+        } catch is CancellationError {
+            throw CancellationError()
         } catch is DesktopPictureUnconfirmed {
             let now = ContinuousClock.now
             unconfirmed[target] = (url, now)
@@ -390,6 +484,17 @@ final class DesktopWallpaperLedger {
             countRefusal(target)
             throw error
         }
+    }
+
+    private func readOriginalStore(_ originalStore: inout OriginalStore) throws -> Data? {
+        if case .read(let data) = originalStore { return data }
+        let data = try workspace.storeContents()
+        if let data, try DesktopWallpaperStoreRestoration.containsNativeDesktop(in: data) {
+            throw Failure.nativeProviderPending
+        }
+        originalStore = .read(data)
+        checkedOriginalStore = true
+        return data
     }
 
     private func countRefusal(_ target: DesktopPictureTarget) {
@@ -408,7 +513,12 @@ final class DesktopWallpaperLedger {
     /// does not exist, so writing such an original would fail on every attempt
     /// and refuse every quit. It gives way to the display's fallback and, when
     /// no original is left at all, to macOS's default picture.
-    private func restore(target: DesktopPictureTarget, fallbacks: () -> [String: DesktopPicture]) throws {
+    ///
+    /// The same holds for a poster with no journal entry (one an earlier version
+    /// pruned while the lock screen's journal still named it): no retry can
+    /// recover an original for it, so it never refuses the quit either.
+    private func restore(target: DesktopPictureTarget, fallbacks: () -> [String: DesktopPicture]) async throws {
+        try Task.checkCancellation()
         guard let current = try workspace.currentPicture(target: target),
               Self.isPoster(current.url, folder: folder) else { return }
         // A poster whose journal entry is gone is still ours, never the user's.
@@ -416,24 +526,28 @@ final class DesktopWallpaperLedger {
         let named = journaled.flatMap { Self.isUserWallpaper($0, folder: folder) ? $0 : nil }
         if let named, Self.fileMayExist(named.url) {
             try recordWritten(named.url)
-            try workspace.setPicture(named, target: target)
+            try await workspace.setPicture(named, target: target)
             return
         }
         let original: DesktopPicture
         let standIn: String
         if let chosen = fallbacks()[target.display] {
             (original, standIn) = (chosen, "another desktop's original")
-        } else if named != nil, let systemDefault = systemDefault() {
+        } else if named != nil || journaled == nil, let systemDefault = systemDefault() {
+            // A poster journaled with an inherited original is not given up: a later pass that
+            // can see the display's picture repairs that entry. One with no entry never can be.
             (original, standIn) = (systemDefault, "macOS's default picture")
         } else {
             throw Failure.originalUnavailable
         }
-        if let named, reportedStandIns[target] != original.url {
+        let lost = named.map { "no longer exists (\($0.url.path))" }
+            ?? (journaled == nil ? "was never recorded for poster \(current.url.lastPathComponent)" : nil)
+        if let lost, reportedStandIns[target] != original.url {
             reportedStandIns[target] = original.url
-            AppLog.warn("Desktop picture: the original of display \(target.display), desktop \(target.space ?? "current") no longer exists (\(named.url.path)); putting back \(standIn) \(original.url.path) instead")
+            AppLog.warn("Desktop picture: the original of display \(target.display), desktop \(target.space ?? "current") \(lost); putting back \(standIn) \(original.url.path) instead")
         }
         try recordWritten(original.url)
-        try workspace.setPicture(original, target: target)
+        try await workspace.setPicture(original, target: target)
     }
 
     /// macOS's default picture, as the file its link points to: a write is
@@ -479,34 +593,13 @@ final class DesktopWallpaperLedger {
         let usable = { [folder] (picture: DesktopPicture) in
             Self.isUserWallpaper(picture, folder: folder) && (!existing || Self.fileMayExist(picture.url))
         }
-        var originals: [String: DesktopPicture] = [:]
-        for target in targets where originals[target.display] == nil {
-            guard let current = try? workspace.currentPicture(target: target) else { continue }
-            let candidate = entry(for: current.url)?.original ?? current
-            if usable(candidate) {
-                originals[target.display] = candidate
-            }
-        }
-        let displays = Set(targets.map(\.display)).sorted()
         let journaled = entries.sorted { $0.key < $1.key }.map(\.value)
-            .filter { usable($0.original) }
-        for display in displays where originals[display] == nil {
-            let visible = DesktopPictureTarget(display: display, space: nil)
-            if let current = try? workspace.currentPicture(target: visible) {
-                let candidate = entry(for: current.url)?.original ?? current
-                if usable(candidate) {
-                    originals[display] = candidate
-                }
-            }
-            if originals[display] == nil {
-                originals[display] = journaled.first { $0.display == display }?.original
-            }
+            .filter { usable($0.original) }.map { (display: $0.display, original: $0.original) }
+        return OriginalFallbacks.resolve(targets: targets, journaled: journaled) { target in
+            guard let current = try? workspace.currentPicture(target: target) else { return nil }
+            let candidate = entry(for: current.url)?.original ?? current
+            return usable(candidate) ? candidate : nil
         }
-        let fallback = displays.compactMap { originals[$0] }.first ?? journaled.first?.original
-        for display in displays where originals[display] == nil {
-            originals[display] = fallback
-        }
-        return originals
     }
 
     /// Deletes the posters no desktop can be showing.
@@ -516,47 +609,38 @@ final class DesktopWallpaperLedger {
     /// goes. Anywhere else an unseen desktop may still show one, so only posters
     /// older than the newest `retainedPostersPerIncompleteDisplay` go. A poster
     /// a readable desktop shows is never deleted, and entries of the legacy
-    /// journal, which name no display, are left alone.
+    /// journal, which name no display, are left alone. Nor is a poster the
+    /// lock screen's journal still names, with its entry: that journal puts the
+    /// poster back when it restores, and only this entry knows what was under it.
     private func removeUnreferencedPosters(targets: [DesktopPictureTarget]) throws {
-        var targeted = Set<String>(), incomplete = Set<String>(), referenced = Set<String>()
+        var facts = PosterRetention.Facts(
+            posters: entries.mapValues(\.display), keep: Self.retainedPostersPerIncompleteDisplay)
         // A native-provider shutdown reloads WallpaperAgent asynchronously.
         // Its persisted poster is still in use even while the legacy API sees
         // an empty selection or an already-updated cache. Keep its original.
         for url in try workspace.referencedPictureURLs(targets: targets) where entry(for: url) != nil {
-            referenced.insert(url.lastPathComponent)
+            facts.referenced.insert(url.lastPathComponent)
         }
         // WallpaperAgent copies a poster some time after the write; deleting it
         // first makes the write fail as "no such file".
         for url in Set(inFlight.keys).union(unconfirmed.values.map(\.url)) where entry(for: url) != nil {
-            referenced.insert(url.lastPathComponent)
+            facts.referenced.insert(url.lastPathComponent)
         }
         for target in targets {
-            targeted.insert(target.display)
+            facts.targeted.insert(target.display)
             // The public-API fallback sees only the current Space.
-            if target.space == nil { incomplete.insert(target.display) }
+            if target.space == nil { facts.incomplete.insert(target.display) }
             guard let current = try? workspace.currentPicture(target: target) else {
-                incomplete.insert(target.display)
+                facts.incomplete.insert(target.display)
                 continue
             }
-            if entry(for: current.url) != nil { referenced.insert(current.url.lastPathComponent) }
+            if entry(for: current.url) != nil { facts.referenced.insert(current.url.lastPathComponent) }
         }
-        var byDisplay: [String: [String]] = [:]
-        for (name, entry) in entries {
-            guard let display = entry.display else { continue }
-            byDisplay[display, default: []].append(name)
-        }
-        var obsolete: [String] = []
-        for (display, names) in byDisplay {
-            if targeted.contains(display) && !incomplete.contains(display) {
-                obsolete += names.filter { !referenced.contains($0) }
-                continue
-            }
-            let dated: [(name: String, date: Date)] = names.map { ($0, modificationDate(of: $0)) }
-            let newestFirst: [String] = dated
-                .sorted { (a, b) -> Bool in a.date != b.date ? a.date > b.date : a.name < b.name }
-                .map { $0.name }
-            obsolete += newestFirst.dropFirst(Self.retainedPostersPerIncompleteDisplay)
-                .filter { !referenced.contains($0) }
+        var obsolete = PosterRetention.obsolete(facts, date: modificationDate(of:))
+        if !obsolete.isEmpty {
+            guard let journaled = journaledPictureURLs() else { return }
+            let kept = Set(journaled.filter { entry(for: $0) != nil }.map(\.lastPathComponent))
+            obsolete.removeAll { kept.contains($0) }
         }
         var removed = false
         var firstError: Error?
@@ -573,6 +657,25 @@ final class DesktopWallpaperLedger {
         }
         if removed { try save() }
         if let firstError { throw firstError }
+    }
+
+    private func journaledPictureURLs() -> Set<URL>? {
+        if let journalReadForPass { return try? journalReadForPass.get() }
+        let read = Result { try workspace.journaledPictureURLs() }
+        journalReadForPass = read
+        switch read {
+        case .success(let pictures):
+            reportedUnreadableJournal = false
+            checkJournalBeforeWriting = false
+            return pictures
+        case .failure(let error):
+            checkJournalBeforeWriting = true
+            if !reportedUnreadableJournal {
+                AppLog.warn("Desktop picture: the lock screen's recovery records could not be read (\(error.localizedDescription)); keeping existing posters and pausing new files until the records can be read")
+                reportedUnreadableJournal = true
+            }
+            return nil
+        }
     }
 
     /// When a poster file was last written; a missing file sorts oldest.

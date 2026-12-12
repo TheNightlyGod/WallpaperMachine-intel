@@ -190,6 +190,46 @@ fn json(document: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn one_step_from_an_integer_slider_reaches_the_applied_scene_as_a_whole_number() {
+    let (engine, _release) = new_engine();
+    engine.set_snapshot(vec![identified_display(1)]);
+    let fixture = super::live_scene_fixture::bridge(&engine, Default::default(), false);
+    let bridge = &fixture.bridge;
+    show_wallpaper(
+        bridge,
+        &engine,
+        "100",
+        r#"{
+            "type":"scene","file":"scene.pkg","general":{"properties":{
+                "frame":{"type":"slider","value":1,"min":1,"max":7,"fraction":false}
+            }}
+        }"#,
+        &[1],
+    )
+    .await;
+
+    let options = bridge.wallpaper_options_snapshot("100".into()).await.unwrap();
+    let frame = options
+        .properties
+        .iter()
+        .find(|property| property.id == "frame")
+        .unwrap();
+    assert_eq!(frame.default_value, number(1.0));
+    let BridgePropertyValue::Number { value } = frame.value else {
+        panic!("expected numeric slider");
+    };
+    let slider = frame.slider.as_ref().unwrap();
+    edit(bridge, "frame", number(value + slider.step)).await;
+    bridge.apply_wallpaper_options("100".into(), true).await.unwrap();
+
+    let scenes = engine.rendered_scenes();
+    let scene = scenes.last().expect("an applied scene on the fake display");
+    let payload = json(scene.property_override_json.as_deref().expect("edited frame"));
+    assert_eq!(payload["frame"].as_f64(), Some(2.0));
+    assert_eq!((slider.step, slider.precision), (1.0, 0));
+}
+
+#[tokio::test]
 async fn a_pending_edit_reaches_every_scene_that_draws_the_wallpaper_and_saves_nothing() {
     let (engine, _release) = new_engine();
     let (bridge, root) = shown_on(&engine, &[1, 2, 3]).await;

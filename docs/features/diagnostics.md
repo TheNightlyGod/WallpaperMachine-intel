@@ -2,7 +2,7 @@
 
 How the app records what happened, and how a user hands that record to us with a
 bug report. The runtime diagnostics counters used for power claims are separate;
-see [power-benchmark.md](../testing/power-benchmark.md#runtime-counters).
+see power-benchmark.md.
 
 ## The application log
 
@@ -178,16 +178,16 @@ already running too, which is how a second Exit or a logout during a user quit s
 quit: reason=logout mode=powerOff from=com.apple.loginwindow (pid 412) frontmost=com.apple.loginwindow panelVisible=false updateInstallPending=false alreadyInProgress=false powerOffNotified=true appleEventReason='rlgo' signal=none
 ```
 
-`mode` is how the quit behaves: `powerOff` when the reason is a logout, restart or shutdown or
-macOS announced one (a signal that arrives during a shutdown is still `powerOff`), otherwise
-`interactive`. A power-off quit has shorter deadlines and is never refused; see
-[desktop picture](desktop-picture.md#logout-restart-and-shutdown).
+`mode` is how the quit behaves. A logout, restart, shutdown or power-off announcement selects
+`powerOff`, with shorter deadlines. A pending update install selects `handover`, with ordinary
+deadlines. Neither mode refuses to quit if restoration fails. Other quits are `interactive`;
+see [desktop picture](desktop-picture.md#updates).
 
 `from` (`QuitRequester`) says who asked: `menu` for the app's own Quit or Exit, the bundle
 identifier (or, for a program without one, its file name) and pid of the process that sent
 the quit Apple event (`com.apple.dock`, `com.apple.loginwindow`, `osascript`, another app;
 `exited` when it is already gone), `self` for an event the app sent itself, and `none` when
-neither applies (a signal, the updater). `frontmost` is not the requester: choosing Exit in
+neither applies (for example, a signal). `frontmost` is not the requester: choosing Exit in
 the menu-bar menu leaves the other app frontmost, so only `from` tells that Exit apart from
 a quit another program sent.
 
@@ -197,14 +197,14 @@ a quit another program sent.
 |---|---|
 | `signal` | SIGTERM or SIGHUP was turned into the quit by `TerminationSignalRelay` ([signals](crash-recovery.md#signals)); `signal=SIGTERM` in the line names it, and the session ledger keeps `terminated by SIGTERM` |
 | `logout`, `restart`, `shutdown` | the quit Apple event names that kind (`why?`: `rlgo`/`logo`, `rest`/`rrst`, `shut`/`rsdn`), or macOS announced a power-off (`NSWorkspace.willPowerOffNotification`) and the event named none. The announcement cannot say which kind it is, so that case reads `shutdown`; `appleEventReason=none` in the line tells it apart |
-| `update` | the updater has started its installer and is waiting for the app to quit (`AppUpdateStore.isInstallPending`). A Quit chosen while the update is still being prepared is the user's: it cancels the preparation |
+| `update` | Sparkle is requesting a relaunch after the user approved an update (`SoftwareUpdateController.isRelaunching`) |
 | `unknown` | the event carries a reason code this build does not know |
 | `user` | anything else: the menu, the Dock, another app's plain quit; `from` names which |
 
 The event's reason is a parameter of the quit event, readable only while that event is being
-handled, so it is read at the top of `applicationShouldTerminate` and nowhere else. A quit
-that comes from a menu or from the updater has no event. The power-off announcement is
-believed for 120 seconds (a judgment, not a measurement) and forgotten when a quit is
+handled, so it is read at the top of `applicationShouldTerminate` and nowhere else. A menu
+quit has no event. Sparkle announces its relaunch before the installer sends a quit event.
+The power-off announcement is believed for 120 seconds (a judgment, not a measurement) and forgotten when a quit is
 refused: nothing tells the app when another app cancels a logout, and a stale announcement
 would otherwise relabel the next Quit. The reason is also written to the session ledger,
 so the next launch's `previous session:` line names it, including for a quit that never
@@ -223,7 +223,7 @@ quit: finished after 1310 ms: restore 840 ms, services 3 ms, imports 2 ms, steam
 monitors and hosts the app runs, `bridge` is the renderer's shutdown; the others are the
 import, SteamCMD, Workshop and pixiv work. The total runs from the start of the quit, so it
 also counts the work between stages. The synchronous teardown in `applicationWillTerminate`
-is not timed. Every stage has a deadline (`QuitSupervisor`, [budgets](../architecture.md#appkit-shell)),
+is not timed. Every stage has a deadline (`QuitSupervisor`, [budgets](../architecture.md)),
 and the lines say what happened when one is missed:
 
 | Log | Meaning |
@@ -232,8 +232,9 @@ and the lines say what happened when one is missed:
 | `quit: stage restore had not finished after N ms and was left behind`, then `quit: cancelled after …` | restoration took longer than 20 s; the quit is refused. `Quit cancelled because wallpaper restoration did not finish within N ms` follows at `ERROR` |
 | `quit: stage <name> had not finished after N ms and was left behind`, then `quit: finished without <names> after …` | a later stage outlived its share of the 10 s teardown budget; the quit went on without it. `quit: going on without <names>, which did not finish in time` follows at `WARN`. A stage that had no time left at all is still started, and logged this way too |
 | `quit: stage <name> took N ms and failed: <error>` | a later stage threw; the quit went on |
-| `quit: power off; desktop restoration unfinished (<why>), the poster journal will finish it at the next launch`, then `quit: finished without restore …` | a logout, restart or shutdown: restoration threw or took longer than 3 s, and the quit went on instead of being refused. The stage line before it says which |
-| `quit: already in progress, this request waits for it` | a request to quit arrived during a quit and was not refused, because it was a logout, restart or shutdown or the quit running was one. The quit that is running answers both when it finishes |
+| `quit: power off; desktop restoration unfinished (<why>), keeping recovery records`, then `quit: finished without restore …` | a logout, restart or shutdown: restoration threw or took longer than 3 s, and the quit went on instead of being refused. The stage line before it says which |
+| `quit: update; desktop restoration unfinished (<why>), keeping recovery records`, then `quit: finished without restore …` | restoration threw or took longer than 20 s. Installation proceeds; the new version retains the originals for [desktop recovery](desktop-picture.md#updates) |
+| `quit: already in progress, this request waits for it` | an update or system quit arrived during another quit, or was already running. The running quit answers both |
 | `quit: a logout, restart or shutdown arrived during this quit; going on under its time limits` | the user's quit failed to restore the desktop after such a request had joined it. Instead of being refused it is run once more with the power-off limits |
 | `quit: already in progress, this request is refused` | a second user quit during a user quit. A SIGTERM that arrives during one is logged this way too: the quit that is running is the answer, and a further signal would end the app at once |
 | `signal: SIGTERM received; quitting in order, and a second one ends the app at once` | the first SIGTERM or SIGHUP, logged off the main thread before it is handed to the main run loop, so a stalled main thread still leaves the reason. The `quit:` line follows when the request is handled |
@@ -331,7 +332,7 @@ reveals it in Finder. It is built off the main actor by `DiagnosticsBundle`
 | `logs/<session>/<N>.log` | Newest 5 sessions, newest files first, at most 64 MB in total. A file that would exceed the budget contributes its tail, marked `[truncated: …]` |
 | `lock-screen/extension.log` | The extension's log, if present |
 | `load-journal.json` | The crash-loop guard's journal, [crash-recovery.md](crash-recovery.md): the strikes per wallpaper and the scenes that were opening when the app last stopped. Wallpaper ids, display numbers, times, the build and an opaque session id; no paths. The file exists once a scene has been opened; without it the report notes that it was not present |
-| `steamcmd-failures.txt` | What SteamCMD printed in the last Steam downloads and sign-ins that failed: per run its last 80 lines (each cut at 400 characters), the step it ended in and the message shown, newest last, at most 64 KB (`SteamCMDFailureLog`, kept as `SteamCMDFailures.log` in app support, `0600`). Each line is redacted when it arrives: the account name signed in with becomes `<account>`, email addresses `<email>`, Steam IDs `<steamid>` and runs of 32 or more token characters `<token>`; passwords and Steam Guard codes are never printed, as SteamCMD's terminal does not echo them. Absent until a run fails, and then not noted |
+| `steamcmd-failures.txt` | Recent SteamCMD transcripts and [native QR download failures](workshop-downloads.md#signing-in-with-a-qr-code), newest last, at most 64 KB (`SteamCMDFailureLog`, kept as `SteamCMDFailures.log` in app support, `0600`). Each SteamCMD transcript keeps its last 80 lines (each cut at 400 characters), the step it ended in and the message shown. Each line is redacted when it arrives: the account name signed in with becomes `<account>`, email addresses `<email>`, Steam IDs `<steamid>` and runs of 32 or more token characters `<token>`; passwords and Steam Guard codes are never printed, as SteamCMD's terminal does not echo them. Absent until a run fails, and then not noted |
 | `crash-reports/*.ips` | Up to 5 macOS crash reports from the last 14 days whose name starts with `WallpaperMachine` (app and extension) |
 | `diagnostic-reports/*.diag`, `*.spin`, `*.hang` | Up to 5 macOS resource, spin and hang reports from the last 14 days whose name starts with `WallpaperMachine`, newest first across both report folders. See [below](#macos-resource-spin-and-hang-reports) |
 | `environment.txt` | The environment lines above, read at export time, plus the saved render settings with the reasons Reduced quality holds and the frame-rate ceiling in force, the backend and live mode of each running scene (`mode stopped_after_failure` for a scene whose renderer stopped after a failure, apart from `user_paused` and `policy_suspended`; see [scene rendering](scene-rendering.md#a-scene-that-stops-drawing)), the state of each wallpaper window with whether the displays have separate Spaces ([below](#wallpaper-window-state)), and the app's memory footprint at export time ([above](#memory-pressure)) |
@@ -345,6 +346,7 @@ Everything except `README.txt` passes through `DiagnosticsRedactor` first:
 | The macOS short and full user name | `<user>` |
 | The saved Steam account name, and the name in SteamCMD's `Logging in user '…'` | `<account>` |
 | Values of authorization, cookie, password, secret, session id, Steam Guard, token and similar keys, in `key=value`, `key: value` and JSON forms | `<redacted>` |
+| Temporary Steam manifest request codes in download paths recorded by older versions | `<redacted>` |
 | The value of the `Beta Identifier:` line of a macOS resource report, a GUID that is the same in every report from this install | `<redacted>` |
 | The Mac's host name in the file name of a macOS resource report | Dropped from the name stored in the zip |
 

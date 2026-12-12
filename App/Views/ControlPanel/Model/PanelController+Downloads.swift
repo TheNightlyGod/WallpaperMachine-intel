@@ -24,13 +24,10 @@ extension PanelController {
     workshop.downloader.downloads.map(mediaDownloadRow)
   }
 
-  /// The Steam job of this item (or `WorkshopStore.sceneAssetsRequestID`, or the sign-in's id).
+  /// The Steam job of this item (or `WorkshopStore.sceneAssetsRequestID`).
   func steamDownloadRow(for id: String) -> DownloadRow? {
     workshop.downloader.downloads.first { $0.id == id }.map(mediaDownloadRow)
   }
-
-  /// The sign-in-only job the first-run guide and Settings start, while it exists.
-  var steamSignInRow: DownloadRow? { steamDownloadRow(for: WorkshopStore.signInRequestID) }
 
   /// Every retained request, with the prerequisite each still needs.
   var downloadRequestRows: [DownloadRequestRow] {
@@ -51,12 +48,6 @@ extension PanelController {
   /// Whether a Steam download can be tried again right now: SteamCMD is installed, or the QR
   /// sign-in downloads without it.
   var steamDownloadsReady: Bool { steamSetup.isReady || workshop.nativeSession?.isSignedIn == true }
-
-  /// The QR sign-in to offer for the dialog's request: never for the sign-in that SteamCMD runs
-  /// (the first-run guide's), which a QR sign-in would not complete.
-  func steamQRSession(for target: String?) -> SteamNativeSession? {
-    target == WorkshopStore.signInRequestID ? nil : workshop.nativeSession
-  }
 
   /// Shows a Steam QR code to scan, replacing one already showing. The code keeps renewing until
   /// it is approved, fails, or `cancelSteamQRSignIn` stops it.
@@ -90,10 +81,9 @@ extension PanelController {
   }
 
   /// The job whose password or Steam Guard request should open the download dialog by itself, or
-  /// nil. `dismissed` holds the requests the user closed with **Not now**; `welcomeIsOpen` keeps
-  /// the first-run guide's own sign-in out of the panel's dialog.
-  func steamAuthRequestToSurface(dismissed: Set<SteamAuthKey>, welcomeIsOpen: Bool) -> DownloadRow? {
-    SteamAuthKey.surfaced(in: steamDownloadRows, dismissed: dismissed, welcomeIsOpen: welcomeIsOpen)
+  /// nil. `dismissed` holds the requests the user closed with **Not now**.
+  func steamAuthRequestToSurface(dismissed: Set<SteamAuthKey>) -> DownloadRow? {
+    SteamAuthKey.surfaced(in: steamDownloadRows, dismissed: dismissed)
   }
 
   /// Where the download dialog stands for the item it is open on, or nil when it should close. A
@@ -220,18 +210,6 @@ extension PanelController {
     }
   }
 
-  /// Signs in to Steam without downloading anything, so the account and its saved sign-in are in
-  /// place before the first download (the first-run guide and Settings do this). It rides the same
-  /// ladder as a download: SteamCMD must be set up first. The password is never an argument: Steam
-  /// asks for it through the job's own prompt, answered with `submitDownloadInput`.
-  func steamSignIn(account: String, remembersSession keepsSession: Bool) async throws {
-    try await run(.queued) {
-      remembersSession = keepsSession
-      workshop.requestSignIn(account: account, rememberSession: keepsSession, bridge: store)
-      try checkDownloadError()
-    }
-  }
-
   /// Drops a retained request, its apply choice and its kept checkpoint. A request that just
   /// started is already gone, so this is not an error.
   func removeDownloadRequest(id: String) async throws {
@@ -258,7 +236,7 @@ extension PanelController {
     try await run(.immediate) { workshop.cancelDownload(id: id) }
   }
 
-  /// Pauses a running or queued download, keeping its content. The sign-in job cannot be paused.
+  /// Pauses a running or queued download, keeping its content.
   func pauseDownload(id: String) async throws {
     try await run(.immediate) {
       guard let job = workshop.downloader.downloads.first(where: { $0.id == id }) else {
@@ -282,16 +260,17 @@ extension PanelController {
     }
   }
 
-  /// Tries a failed or cancelled download again. It re-enters the same prerequisite ladder, and the
-  /// shared resources need their consent again. A job that is still under way is refused.
+  /// Tries a failed or cancelled download again. A failed SteamCMD sign-in opens the account
+  /// choice, including QR sign-in; shared resources still need consent. A pending job is refused.
   func retryDownload(id: String) async throws {
     try await run(.queued) {
       guard let job = workshop.downloader.downloads.first(where: { $0.id == id }), !job.isPending
       else { throw InvalidControlValue() }
-      workshop.continueDownload(
-        id: job.id, account: job.account, rememberSession: remembersSession,
-        includeResources: false, bridge: store)
+      workshop.retryDownload(job, rememberSession: remembersSession, bridge: store)
       try checkDownloadError()
+    }
+    if let target = downloadDialogTarget(afterRequesting: id) {
+      downloads.openDialog(for: target)
     }
   }
 
@@ -305,6 +284,68 @@ extension PanelController {
     }
   }
 
+  /// **Download next**: moves a waiting Steam or pixiv download to the front of its line.
+  func prioritizeDownload(_ row: DownloadRow) async throws {
+    switch row.source {
+    case .steam: try await prioritizeDownload(id: row.id)
+    case .pixiv: try await pixivPrioritizeDownload(id: row.id)
+    }
+  }
+
+  /// **Pause all**: pauses every running or waiting Steam and pixiv download. Waiting jobs pause
+  /// first so cancelling active work never starts another job behind it.
+  func pauseAllDownloads() async throws {
+    try await run(.immediate) {
+      workshop.pauseAllDownloads()
+      pixiv.downloads.pauseAll()
+    }
+  }
+
+  /// **Resume all**: resumes every paused retained request and every paused Steam and pixiv
+  /// download, in list order. A Steam failure stops the remaining Steam resumes and reports why;
+  /// paused pixiv saves still resume.
+  func resumeAllDownloads() async throws {
+    try await run(.queued) {
+      let pausedRequestIDs = workshop.downloadRequests.filter(\.isPaused).map(\.id)
+      let pausedSteamJobs = workshop.downloader.downloads.filter { $0.isPaused && !$0.isPending }
+      let pausedPixivIDs = pixiv.downloads.downloads.filter { $0.status == .paused }.map(\.id)
+      var steamError: Error?
+      for id in pausedRequestIDs {
+        guard steamError == nil else { break }
+        _ = workshop.resumeDownloadRequest(id: id, bridge: store)
+        do { try checkDownloadError() } catch { steamError = error }
+      }
+      for job in pausedSteamJobs {
+        guard steamError == nil else { break }
+        workshop.resumeDownload(job, bridge: store)
+        do { try checkDownloadError() } catch { steamError = error }
+      }
+      for id in pausedPixivIDs {
+        _ = pixiv.downloads.resume(id)
+      }
+      if let steamError { throw steamError }
+    }
+  }
+
+  /// **Cancel queued**: removes waiting Steam and pixiv downloads after confirmation. Active
+  /// downloads are left running.
+  func cancelQueuedDownloads() async throws {
+    errors.clearAction()
+    let count = downloadQueue.queuedCount
+    guard count > 0 else { return }
+    let title =
+      count == 1 ? L("Cancel 1 queued download?") : L("Cancel \(count) queued downloads?")
+    let detail =
+      count == 1
+      ? L("The waiting download will be removed from the queue. Active downloads will keep running.")
+      : L("Waiting downloads will be removed from the queue. Active downloads will keep running.")
+    guard await dialogs.confirm(title, detail: detail, button: L("Cancel Queued")) else { return }
+    try await run(.immediate) {
+      workshop.cancelQueuedDownloads()
+      _ = pixiv.downloads.cancelQueued()
+    }
+  }
+
   /// **Retry failed**: tries every failed or cancelled download again, Steam's and pixiv's, in
   /// the order the list shows them. Steam's are left out while SteamCMD is not ready, as their
   /// own Try again is. The first that cannot start stops the batch and says why.
@@ -312,12 +353,18 @@ extension PanelController {
     for row in retryableDownloads { try await retryDownload(row) }
   }
 
-  /// Whether **Download next** would move this row's job: a Steam job waits behind another.
+  /// Whether **Download next** would move this row's job: a Steam or pixiv job waits behind another.
   func canPrioritizeDownload(_ row: DownloadRow) -> Bool {
-    guard row.source == .steam, row.isQueued,
-      let job = workshop.downloader.downloads.first(where: { $0.id == row.id })
-    else { return false }
-    return workshop.downloader.canPrioritize(job)
+    guard row.isQueued else { return false }
+    switch row.source {
+    case .steam:
+      guard let job = workshop.downloader.downloads.first(where: { $0.id == row.id }) else {
+        return false
+      }
+      return workshop.downloader.canPrioritize(job)
+    case .pixiv:
+      return pixiv.downloads.canPrioritize(row.id)
+    }
   }
 
   /// The downloads **Retry failed** would try again.

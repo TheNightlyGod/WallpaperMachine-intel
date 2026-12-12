@@ -206,8 +206,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(json.loads(settings["properties"]), {"newproperty": False, "numberoficons": 1.0})
         self.assertEqual(settings["fps"], 60)
         overridden = perf_bench.wallpaper_settings(self.home, "111", self.surfaces, self.displays, config,
-                                                   ["stretch"], 30)
-        self.assertEqual([surface["scaling"] for surface in overridden["surfaces"]], ["stretch", "stretch"])
+                                                   ["fill_blurred"], 30)
+        self.assertEqual([surface["scaling"] for surface in overridden["surfaces"]], ["fill_blurred", "fill_blurred"])
         self.assertEqual(overridden["fps"], 30)
 
     def test_the_first_surface_is_the_primary_display_whichever_displays_are_connected(self):
@@ -317,9 +317,31 @@ class RecordTests(unittest.TestCase):
         self.assertAlmostEqual(metrics["draws_executed_per_s"], 601 / seconds)
         # Started from a terminal, the coalition is the terminal's: no own GPU energy.
         self.assertIsNone(metrics["gpu_coalition_mw"])
+        self.assertIsNone(metrics["total_mw"])
+        self.assertIsNone(metrics["coalition_total_mw"])
         own = json.loads(json.dumps(RECORD))
         own["gpu"]["coalition_shared"] = False
-        self.assertAlmostEqual(perf_bench.energy_metrics(own)["gpu_coalition_mw"], 23693.062971 / seconds)
+        own["gpu"]["coalition_cpu_energy_mj"] = 2500.0
+        own_metrics = perf_bench.energy_metrics(own)
+        self.assertAlmostEqual(own_metrics["gpu_coalition_mw"], 23693.062971 / seconds)
+        self.assertAlmostEqual(own_metrics["total_mw"], (2146.20287 + 23693.062971) / seconds)
+        self.assertAlmostEqual(own_metrics["coalition_cpu_mw"], 2500.0 / seconds)
+        self.assertAlmostEqual(own_metrics["coalition_total_mw"], (2500.0 + 23693.062971) / seconds)
+
+    def test_saturated_env_forwards_scaling_and_frame_step(self):
+        session = perf_bench.SimpleNamespace(
+            assets=Path("/tmp/assets"),
+            args=perf_bench.SimpleNamespace(saturated_frames=120),
+            config={"resolution": "display", "render_scale": 0.75,
+                    "quality": {"msaa": 0, "shadows": 2, "volumetrics": 2, "reflection": True, "post_processing": 2}},
+            conditions={"base": {"env": {"EXTRA": "1"}}},
+        )
+        settings = {"project": "/tmp/p/project.json", "fps": 30, "properties": None}
+        surface = {"width": 3456, "height": 2234, "scale": 2.0, "scaling": "fill"}
+        env = perf_bench.saturated_env(session, settings, surface, "base")
+        self.assertEqual(env["WE_TEST_METAL_SCALING"], "fill")
+        self.assertEqual(env["WE_TEST_METAL_FRAME_STEP"], repr(1.0 / 30))
+        self.assertEqual(env["EXTRA"], "1")
 
     def test_anything_but_a_schema_2_record_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -403,6 +425,27 @@ class StatisticsTests(unittest.TestCase):
         self.assertIn("failed frames", runs[3]["reasons"][0])
         self.assertIn("frame rate", runs[4]["reasons"][0])
 
+    def test_runs_are_rejected_for_low_power_mode_or_power_source_change(self):
+        runs = [
+            run("A", 0, 5.0, record=json.loads(json.dumps(RECORD)),
+                power={"before": {"source": "battery", "low_power_mode": False},
+                       "after": {"source": "battery", "low_power_mode": False}}),
+            run("B", 0, 5.0, record=json.loads(json.dumps(RECORD)),
+                power={"before": {"source": "ac", "low_power_mode": False},
+                       "after": {"source": "ac", "low_power_mode": False}}),
+            run("A", 1, 5.0, record=json.loads(json.dumps(RECORD)),
+                power={"before": {"source": "battery", "low_power_mode": True},
+                       "after": {"source": "battery", "low_power_mode": True}}),
+            run("A", 2, 5.0, record=json.loads(json.dumps(RECORD)),
+                power={"before": {"source": "battery", "low_power_mode": False},
+                       "after": {"source": "ac", "low_power_mode": False}}),
+        ]
+        perf_bench.reject_runs(runs)
+        self.assertEqual([entry["accepted"] for entry in runs], [False, False, False, False])
+        self.assertIn("pair power source mismatch", runs[0]["reasons"][0])
+        self.assertIn("Low Power Mode", runs[2]["reasons"][0])
+        self.assertIn("power source changed", runs[3]["reasons"][0])
+
     def test_the_noise_floor_is_the_95th_percentile_of_absolute_aa_differences(self):
         results = {"111@x": {"metrics": {"cpu_mw": {"deltas": [1.0, -2.0, 3.0, -4.0, 5.0]},
                                          "empty": {"deltas": []}}}}
@@ -443,6 +486,28 @@ class IdentityTests(unittest.TestCase):
         second = header + bytes([10, 33, 9, 1, 2, 3])
         self.assertEqual(perf_bench.compare_ppm(first, second),
                          {"same_size": True, "differing_pixels": 1, "max_channel_diff": 1})
+
+    def test_require_comparable_fails_closed_when_a_requested_wallpaper_is_skipped(self):
+        class FakeSession:
+            def __init__(self, skips):
+                self.report = {"skips": list(skips)}
+
+            def require(self, *_labels):
+                pass
+
+            def wallpapers(self):
+                return [{"id": "111", "surfaces": [{"width": 64, "height": 64, "scale": 1.0, "scaling": "fill"}]}]
+
+            def write(self):
+                pass
+
+        args = mock.Mock(a="base", b="cand", frames=60, no_diff=True, require_comparable=True)
+        fake_run = {"status": 0, "log": "log", "hashes": {59: "aaa"}}
+        with mock.patch.object(perf_bench, "identity_run", return_value=fake_run):
+            with mock.patch.object(perf_bench, "Session", return_value=FakeSession([{"id": "222", "reason": "missing"}])):
+                self.assertEqual(perf_bench.run_identity(args), 1)
+            with mock.patch.object(perf_bench, "Session", return_value=FakeSession([])):
+                self.assertEqual(perf_bench.run_identity(args), 0)
 
 
 class ReportTests(unittest.TestCase):

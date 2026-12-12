@@ -310,6 +310,7 @@ gtest_discover_tests(
 add_executable(scenescript_behavior_test
     scenescript_values_test.cpp
     scenescript_cursor_test.cpp
+    scenescript_layer_state_test.cpp
     scenescript_objects_test.cpp
     scenescript_scene_api_test.cpp
     scenescript_general_test.cpp
@@ -369,7 +370,7 @@ add_runtime_behavior_test(material_constant_behavior_test material_constant_beha
 add_runtime_behavior_test(scenescript_puppet_bones_test scenescript_puppet_bones_test.cpp)
 add_runtime_behavior_test(create_layer_behavior_test create_layer_behavior_test.cpp)
 add_runtime_behavior_test(script_host_behavior_test script_host_behavior_test.cpp)
-add_runtime_behavior_test(shader_updater_behavior_test shader_updater_behavior_test.cpp)
+add_runtime_behavior_test(shader_updater_behavior_test shader_updater_behavior_test.cpp support/allocation_tracking.cpp)
 target_link_libraries(shader_updater_behavior_test PRIVATE wpRenderCommon)
 # Explicit CLI diagnostic, not registered with ctest. Never creates a surface.
 add_executable(render_target_lifetime_test render_target_lifetime_test.cpp)
@@ -532,7 +533,7 @@ gtest_discover_tests(
     PROPERTIES TIMEOUT 30
     DISCOVERY_TIMEOUT 60
 )
-add_executable(particle_parity_test particle_parity_test.cpp)
+add_executable(particle_parity_test particle_parity_test.cpp particle_initializer_draws_test.cpp)
 target_link_libraries(particle_parity_test PRIVATE ${PROJECT_NAME} wpScene wpParticle wpAudio wpFs nlohmann_json::nlohmann_json GTest::gtest_main)
 target_include_directories(particle_parity_test PRIVATE .)
 target_compile_features(particle_parity_test PRIVATE cxx_std_20)
@@ -715,8 +716,8 @@ endif()
 if(APPLE)
     pkg_check_modules(TEST_LZ4_SCENE_VIDEO REQUIRED IMPORTED_TARGET liblz4)
     add_executable(scene_video_input_test scene_video_input_test.mm)
-    target_link_libraries(scene_video_input_test PRIVATE ${PROJECT_NAME} wpFs wpScene wmMedia
-        wescene_testing_media PkgConfig::TEST_LZ4_SCENE_VIDEO ${CORE_VIDEO_FRAMEWORK} GTest::gtest_main)
+    target_link_libraries(scene_video_input_test PRIVATE ${PROJECT_NAME} wpFs wpScene wpAudio wmMedia
+        nlohmann_json::nlohmann_json wescene_testing_media PkgConfig::TEST_LZ4_SCENE_VIDEO ${CORE_VIDEO_FRAMEWORK} GTest::gtest_main)
     target_include_directories(scene_video_input_test PRIVATE
         . ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/Scene ${CMAKE_SOURCE_DIR}/src/Scene/include
         ${CMAKE_SOURCE_DIR}/src/Scene/Parse)
@@ -891,12 +892,13 @@ wm_gtest_executable(workshop_corpus_stamps_test
     SOURCES workshop_corpus_stamps_test.cpp
     LIBS workshop_snapshot)
 
-# Native Metal backend: capability gate, blend mapping, clip-space derivation
-# and pipeline cache keys. No device needed for any of it; the one
-# device-backed check skips visibly when no Metal device is present.
-add_executable(metal_backend_test metal_backend_test.cpp)
+# Native Metal backend: capability gate, blend mapping, clip-space derivation,
+# pipeline cache keys and the pass descriptions built from a scene's render
+# graph. No device needed for any of it; the one device-backed check skips
+# visibly when no Metal device is present.
+add_executable(metal_backend_test metal_backend_test.cpp scene_pass_description_test.cpp)
 target_link_libraries(metal_backend_test PRIVATE
-    ${PROJECT_NAME} wpMetalRender wpScene wpRGraph wpParticle
+    ${PROJECT_NAME} wpMetalRender wpScene wpRGraph wpParticle wpAudio wpFs
     nlohmann_json::nlohmann_json GTest::gtest_main)
 target_include_directories(metal_backend_test PRIVATE
     . ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/Scene/MetalRender/include)
@@ -1077,6 +1079,7 @@ if(APPLE)
   add_executable(metal_memory_test
       metal_archive_store_test.mm
       metal_image_levels_test.mm
+      metal_vram_gauges_test.mm
       scene_shared_pictures_test.mm)
   target_link_libraries(metal_memory_test PRIVATE scene_test_support GTest::gtest_main)
   set_target_properties(metal_memory_test PROPERTIES

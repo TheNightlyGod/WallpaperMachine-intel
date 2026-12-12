@@ -1,12 +1,14 @@
 // Clean-room implementation from the WallpaperMachine spec e1b-scene-model.md; written without access to the original source.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <vector>
 #include <string>
 #include <cstddef>
 #include <string_view>
 #include <span>
 #include <memory>
+#include <mutex>
 #include "Core/MapSet.hpp"
 
 #include "Core/Literals.hpp"
@@ -29,7 +31,8 @@ public:
     };
 
     // `count` vertices of room, laid out as `attrs` says.
-    SceneVertexArray(const std::vector<SceneVertexAttribute>& attrs, const std::size_t count);
+    SceneVertexArray(const std::vector<SceneVertexAttribute>& attrs, const std::size_t count,
+                     bool allow_quad_records = false);
     ~SceneVertexArray();
     SceneVertexArray(SceneVertexArray&&) noexcept;
     SceneVertexArray& operator=(SceneVertexArray&&) noexcept;
@@ -39,12 +42,49 @@ public:
     bool SetVertex(std::string_view name, std::span<const float> data) noexcept;
     bool SetVertexs(std::size_t index, std::span<const float> data) noexcept;
 
+    /// The writer fills consecutive vertices from the start and returns the word count.
+    /// Older vertices beyond the new draw remain available up to the high-water mark.
+    template<class Writer>
+    void RewritePrefix(Writer write) {
+        MaterializeQuads();
+        const std::span<float> storage(m_data.get(), m_capacity);
+        const usize written = std::min<usize>(write(storage), storage.size());
+        m_size = std::max(m_size, written);
+        SetDrawnSize(written);
+    }
+
+    bool CanDeferQuadExpansion() const { return m_quads && !m_quads->raw_view.load(std::memory_order_relaxed); }
+
+    /// One vertex-sized record supplies four vertices. The expander accepts overlapping
+    /// input/output at the same address for a raw view, or a separate upload destination.
+    using QuadExpander = void (*)(const float*, float*, std::size_t);
+    template<class Writer>
+    void RewriteQuadRecords(QuadExpander expand, Writer write) {
+        // Arrays without quad storage expand immediately. Existing raw views
+        // see the same data after a rewrite as after a conventional vertex write.
+        if (m_quads && m_quads->expand != expand) MaterializeQuads();
+        const auto capacity = m_stride ? m_capacity / m_stride / 4 : 0;
+        const std::span<float> records(m_data.get(), capacity * m_stride);
+        const usize quads = std::min<usize>(write(records), capacity);
+        if (m_quads) {
+            m_quads->expand = expand;
+            m_quads->count = std::max(m_quads->count, quads);
+            if (!CanDeferQuadExpansion()) MaterializeQuads();
+        } else {
+            expand(records.data(), records.data(), quads);
+        }
+        m_size = std::max(m_size, quads * 4 * m_stride);
+        SetDrawnSize(quads * 4 * m_stride);
+    }
+    /// Copy a logical prefix, expanding repeated vertices directly at the destination.
+    void CopyTo(std::span<float> destination) const noexcept;
+
     // Per-array flags by name.
     bool GetOption(std::string_view) const;
     void SetOption(std::string_view, bool);
 
     // Reading back. Sizes are counted in 4-byte words; the `...Of` forms are in bytes.
-    const float* Data() const { return m_data.get(); }
+    const float* Data() const;
     usize DataSize() const { return m_size; }                                 // words filled
     usize DataSizeOf() const { return m_size * sizeof(float); }               // bytes filled
     usize VertexCount() const { return m_stride == 0 ? 0 : m_size / m_stride; }  // no divide by 0
@@ -83,6 +123,14 @@ private:
     usize                             m_size { 0 };     // words filled
     usize                             m_drawn { 0 };    // words the draw reads, when known
     bool                              m_drawn_known { false }; // any write forgets it
+    void MaterializeQuads() const noexcept;
+    struct QuadRecords {
+        std::mutex readers;
+        QuadExpander expand { nullptr };
+        usize count { 0 };
+        std::atomic<bool> raw_view { false };
+    };
+    std::unique_ptr<QuadRecords> m_quads;
     std::unique_ptr<float[]>          m_data;
     Map<std::string, bool>            m_options;
     std::vector<std::pair<std::string, std::string>> m_aliases; // alias, target

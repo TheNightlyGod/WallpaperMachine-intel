@@ -34,6 +34,8 @@ struct SteamDepotManifest: Sendable, Equatable {
     private(set) var files: [File]
     let depotID: UInt32
     let manifestID: UInt64
+    /// The size of every file together.
+    let totalSize: UInt64
     private(set) var filenamesEncrypted: Bool
 
     init(_ data: Data) throws {
@@ -58,18 +60,15 @@ struct SteamDepotManifest: Sendable, Equatable {
         depotID = UInt32(truncatingIfNeeded: metadata.varint(1) ?? 0)
         manifestID = metadata.varint(2) ?? 0
         filenamesEncrypted = metadata.bool(4) ?? false
-        files = try payload.messages(1).map { mapping in
-            let chunks = try mapping.messages(6).map { chunk in
-                Chunk(id: chunk.bytes(1) ?? Data(), offset: chunk.varint(3) ?? 0,
-                      originalSize: UInt32(truncatingIfNeeded: chunk.varint(4) ?? 0),
-                      compressedSize: UInt32(truncatingIfNeeded: chunk.varint(5) ?? 0))
-            }
-            return File(path: mapping.string(1) ?? "", size: mapping.varint(2) ?? 0,
-                        flags: UInt32(truncatingIfNeeded: mapping.varint(3) ?? 0),
-                        chunks: chunks.sorted { $0.offset < $1.offset },
-                        linkTarget: mapping.string(7).flatMap { $0.isEmpty ? nil : $0 })
+        let files = try payload.messages(1).map { try File($0) }
+        // Summed here, where a manifest whose sizes do not fit together is refused, so the
+        // total is there for every manifest that exists.
+        totalSize = try files.reduce(0) { sum, file in
+            let (total, overflow) = sum.addingReportingOverflow(file.size)
+            guard !overflow else { throw SteamProto.DecodingError(reason: "manifest file sizes overflow") }
+            return total
         }
-        if !filenamesEncrypted { files = files.map(Self.normalized) }
+        self.files = filenamesEncrypted ? files : files.map(Self.normalized)
     }
 
     /// Decrypts the file names with the depot key, when the manifest has them encrypted.
@@ -91,11 +90,33 @@ struct SteamDepotManifest: Sendable, Equatable {
         filenamesEncrypted = false
     }
 
-    var totalSize: UInt64 { files.reduce(0) { $0 + $1.size } }
-
     private static func normalized(_ file: File) -> File {
         var file = file
         file.path = file.path.replacingOccurrences(of: "\\", with: "/")
         return file
+    }
+}
+
+private extension SteamDepotManifest.File {
+    /// One file as the manifest's payload lists it. A chunk is a piece of its file: one that
+    /// ends past the file's size makes the manifest malformed, because a download makes room
+    /// for the sizes the files state and writes each chunk at its offset.
+    init(_ mapping: SteamProto.Message) throws {
+        let size = mapping.varint(2) ?? 0
+        let chunks = try mapping.messages(6).map { chunk in
+            SteamDepotManifest.Chunk(id: chunk.bytes(1) ?? Data(), offset: chunk.varint(3) ?? 0,
+                                     originalSize: UInt32(truncatingIfNeeded: chunk.varint(4) ?? 0),
+                                     compressedSize: UInt32(truncatingIfNeeded: chunk.varint(5) ?? 0))
+        }
+        for chunk in chunks {
+            let (end, overflow) = chunk.offset.addingReportingOverflow(UInt64(chunk.originalSize))
+            guard !overflow, end <= size else {
+                throw SteamProto.DecodingError(reason: "manifest chunk past the end of its file")
+            }
+        }
+        self.init(path: mapping.string(1) ?? "", size: size,
+                  flags: UInt32(truncatingIfNeeded: mapping.varint(3) ?? 0),
+                  chunks: chunks.sorted { $0.offset < $1.offset },
+                  linkTarget: mapping.string(7).flatMap { $0.isEmpty ? nil : $0 })
     }
 }

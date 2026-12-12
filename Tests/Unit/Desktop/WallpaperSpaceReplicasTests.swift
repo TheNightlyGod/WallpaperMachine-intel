@@ -9,6 +9,7 @@ final class WallpaperSpaceReplicasTests: XCTestCase {
         var image: CGImage?
         var closed = false
         var presentations = 0
+        var hiddenCalls: [Bool] = []
         var placedBeforePresentation = false
         let mover: Mover
         init(_ number: Int, mover: Mover) { self.number = number; self.mover = mover }
@@ -17,6 +18,7 @@ final class WallpaperSpaceReplicasTests: XCTestCase {
             presentations += 1
             placedBeforePresentation = mover.membership[number]?.count == 1
         }
+        func setHidden(_ hidden: Bool) { hiddenCalls.append(hidden) }
         func close() { closed = true; image = nil }
     }
 
@@ -217,5 +219,32 @@ final class WallpaperSpaceReplicasTests: XCTestCase {
         let frame = await grab.run(on: CALayer(), timeout: .seconds(1), sleep: { try await Task.sleep(for: $0) })
         XCTAssertNil(frame)
         XCTAssertEqual(requests, 0)
+    }
+
+    func testPresentationHiddenHidesExistingAndNewReplicasUntilRestored() async throws {
+        let rig = Rig()
+        rig.add("A", spaces: [1, 3])
+        rig.replicas.update()
+        defer { rig.replicas.stop() }
+        try await wait { rig.surfaces.count == 2 }
+        XCTAssertEqual(rig.surfaces.map(\.presentations), [1, 1])
+
+        // Hiding orders out existing replicas.
+        rig.replicas.setPresentationHidden(true)
+        XCTAssertEqual(rig.surfaces.map(\.hiddenCalls), [[true], [true]])
+
+        // A new replica planned while hidden creates no window on screen until unhidden.
+        rig.add("B", spaces: [2, 4])
+        rig.replicas.update()
+        try await wait { rig.captures == 2 }
+        XCTAssertEqual(rig.surfaces.count, 2, "no replica windows are created while hidden")
+
+        // Restoring presents existing replicas and builds/presents deferred ones below their sources.
+        rig.replicas.setPresentationHidden(false)
+        XCTAssertEqual(rig.surfaces.count, 4)
+        XCTAssertEqual(rig.surfaces[0].presentations, 2)
+        XCTAssertEqual(rig.surfaces[1].presentations, 2)
+        XCTAssertEqual(rig.surfaces[2].presentations, 1)
+        XCTAssertEqual(rig.surfaces[3].presentations, 1)
     }
 }

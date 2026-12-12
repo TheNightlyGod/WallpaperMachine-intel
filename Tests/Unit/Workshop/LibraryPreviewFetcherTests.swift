@@ -75,6 +75,13 @@ final class LibraryPreviewFetcherTests: XCTestCase {
         try await assertRefused(fetcher, try XCTUnwrap(URL(string: "https://example.com/\(elsewhere.lastPathComponent)")), "an address that is not a file")
     }
 
+    func testAnExplicitAPNGPreviewCanBeReadAsAnAnimation() async throws {
+        let png = try Self.image(type: .png, width: 32, height: 32, frames: 3)
+        let file = try write(png, to: "42/preview.APNG")
+        let data = try await LibraryPreviewFetcher(root: library).fetch(file)
+        XCTAssertEqual(WorkshopThumbnailCache.frameCount(of: data), 3)
+    }
+
     func testRefusesAFileOverTheByteLimitAndReadsOneAtTheLimit() async throws {
         let bytes = try Self.image(type: .png, width: 64, height: 64, frames: 1)
         let file = try write(bytes, to: "5/preview.png")

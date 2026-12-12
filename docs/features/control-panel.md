@@ -3,9 +3,9 @@
 The app window is a native SwiftUI interface in
 [`App/Views/ControlPanel/`](../../App/Views/ControlPanel), hosted in an AppKit window.
 Menus, the status item, file pickers, confirmation sheets and the sign-in and preview
-windows are AppKit (the update window is SwiftUI in its own window), and renderer content is never drawn into the panel. How it
+windows are AppKit; Sparkle manages software update windows. Renderer content is never drawn into the panel. How it
 runs (controller, typed actions, observation, window hosting) is in
-[architecture](../architecture.md#control-panel-swiftui).
+[architecture](../architecture.md).
 
 Documented separately: the [first-run guide and support prompt](first-run.md),
 [live preview, properties, presets, image placement, the compatibility check and
@@ -55,8 +55,8 @@ title bar is one colour across the whole window, the page's, inspector included
 | --- | --- |
 | Name | Beside the traffic lights: the app's mark, **WallpaperMachine** and the version, as the web panel had them. Under 960 points only the mark stays, with the name and version as its tooltip; VoiceOver reads "WallpaperMachine" and the version |
 | Tabs | In the middle of the title bar: **Library** (Installed), **Steam Workshop**, **pixiv** and **Settings**, each as wide as its name; in a window under 960 points they show their symbols alone, with the names as tooltips and VoiceOver labels, so the toolbar's tools keep their places. The page on show is tinted with the accent; VoiceOver reads them as buttons, that one as selected, in a group named **Main navigation** ([Pages and Settings](#pages-and-settings)) |
-| Toolbar | The window title, not drawn in the title bar (the tabs stand for it) but used by the Window menu and Mission Control, names the place on show: **All wallpapers**, **Favorites**, the collection's name, **Steam Workshop**, **pixiv**, or the Settings section's name (**Search results** while searching Settings). The subtitle counts All wallpapers (with the number of updates), Favorites and a collection, and says nothing while the library loads. On the right: activity pills while there is something to report (an import in progress or a result not yet looked at, which opens Import; SteamCMD setup in progress; pixiv saves, which lead to the pixiv page), the target-display menu (named by the screen alone; its items, tooltip and VoiceOver value keep the renderer's full title, and two screens of one name keep it on the button too), the downloads button and **Wallpaper details**, which shows and hides the inspector; Settings shows neither the menu nor **Wallpaper details**. The downloads button appears once there is download activity, rings itself with the batch's mean progress while anything transfers, and carries the batch summary (status, percent, network speed, time left, **needs attention**) as its label and tooltip. |
-| Page | Installed, Steam Workshop and pixiv open with one full-width search bar at the top (Command-F puts the keyboard in it), which stays in place when moving between them; VoiceOver names it for what it searches (**Search installed wallpapers**, **Search Steam Workshop**, **Search pixiv by tag**). Settings' search field heads its section list instead. **Installed**: a row of view chips, **All wallpapers** (its count, and an accent dot while Workshop updates exist, whose tooltip and VoiceOver value say how many) and **Favorites** (its count; it is Installed's own Favorite filter), lit for the view on show, plus the shown collection's chip, which puts the collection away ([Local collections](#local-collections)), and at the row's end **Play**, sharing one capsule with its order menu, which names the order (**In order** or **Shuffle**); they make the target display rotate through the view on show ([playlists](playlists.md#playing-from-installed)); then a header row (**Filter** with its count, the sort menu and its direction, then **Select**, **Refresh** and **Import**; in a narrow column the controls keep their places and drop their words, which stay as tooltips and VoiceOver names), the tile grid and a footer (how many a search or filter leaves, **Update N wallpapers**, the selection tools, the drag-select tip, what the last action did, or *Loading your library…*; with none of these it is not shown, since the subtitle counts the view). **Refresh** (also **File › Refresh Library**, `Command`-`R`) shows a progress ring while it rescans and the footer then says what it found (**Your library is up to date.**, or how many wallpapers were added and removed). A library that could not be read at all shows **Your wallpaper library could not be read** with the reason and **Try again**, never the empty-library invitation to import; a failed rescan of a library that was read before leaves its wallpapers on show and reports in the banner. **Steam Workshop** (the Discover page): a header with its lists (**Wallpapers**, **Collections**, **Your subscriptions**; one menu in the narrowest column), Filter, sort and Refresh (it searches from the page's search bar, which an author's or a collection's list leaves out); then the grid and a footer with the result summary and the pager (Previous, an editable page number with the number of pages, Next). A Workshop page is one Steam page of 30 tiles, at most 1,000 pages. **pixiv**: see [pixiv](pixiv.md#browsing) |
+| Toolbar | The window title, not drawn in the title bar (the tabs stand for it) but used by the Window menu and Mission Control, names the place on show: **All wallpapers**, **Favorites**, the collection's name, **Steam Workshop**, **pixiv**, or the Settings section's name (**Search results** while searching Settings). The subtitle counts All wallpapers (with the number of updates), Favorites and a collection, and says nothing while the library loads. On the right: activity pills while there is something to report (an import in progress or a result not yet looked at, which opens Import; SteamCMD setup in progress; pixiv saves, which lead to the pixiv page), the target-display menu (the button and its menu items show just the screen name, or the full title when names match; the tooltip and VoiceOver value always keep the full title), Library’s [Workshop updates](workshop-downloads.md#updates) button when updates are available, the downloads button and **Wallpaper details**, which shows and hides the inspector; Settings shows neither the menu nor **Wallpaper details**. The downloads button appears once there is download activity, rings itself with the batch's mean progress while anything transfers, and carries the batch summary (status, percent, network speed, time left, **needs attention**) as its label and tooltip. |
+| Page | Installed, Steam Workshop and pixiv open with one full-width search bar at the top (Command-F puts the keyboard in it), which stays in place when moving between them; VoiceOver names it for what it searches (**Search installed wallpapers**, **Search Steam Workshop**, **Search pixiv by tag**). Settings' search field heads its section list instead. **Installed**: a row of view chips, **All wallpapers** (its count, and an accent dot while Workshop updates exist, whose tooltip and VoiceOver value say how many) and **Favorites** (its count; it is Installed's own Favorite filter), lit for the view on show, plus the shown collection's chip, which puts the collection away ([Local collections](#local-collections)), and at the row's end **Play**, sharing one capsule with its order menu, which names the order (**In order** or **Shuffle**); they make the target display rotate through the view on show ([playlists](playlists.md#playing-from-installed)); in a narrow column Play and its order drop their words first, then **All wallpapers** and **Favorites** keep only their symbol and count, their names staying as tooltips and VoiceOver names, while the collection's chip always keeps its name, which shows in full as its tooltip when it is too long for the chip; then a header row (**Filter** with its count, the sort menu and its direction, then **Select**, **Refresh** and **Import**; in a narrow column the controls keep their places and drop their words, which stay as tooltips and VoiceOver names), the tile grid and a footer (how many a search or filter leaves, **Update N wallpapers**, the selection tools, the drag-select tip, or what the last action did; with none of these it is not shown, since the subtitle counts the view; the first read of the library is said once, by the grid's **Loading wallpapers** and its progress ring). **Refresh** (also **File › Refresh Library**, `Command`-`R`) shows a progress ring while it rescans and the footer then says what it found (**Your library is up to date.**, or how many wallpapers were added and removed). A library that could not be read at all shows **Your wallpaper library could not be read** with the reason and **Try again**, never the empty-library invitation to import; a failed rescan of a library that was read before leaves its wallpapers on show and reports in the banner. **Steam Workshop** (the Discover page): a header with its lists (**Wallpapers**, **Collections**, **Your subscriptions**; one menu in the narrowest column), Filter, sort and Refresh (it searches from the page's search bar, which an author's or a collection's list leaves out); then the grid and a footer with the result summary and the pager (Previous, an editable page number with the number of pages, Next). A Workshop page is one Steam page of 30 tiles, at most 1,000 pages. **pixiv**: see [pixiv](pixiv.md#browsing) |
 | Filters sidebar | A floating panel at the page's leading edge, opened from the page's **Filter** button on Installed, Discover and pixiv ([Filtering](#filtering)) |
 | Inspector | A column of the page along its trailing edge (not the system's inspector column, which gave the title bar a second shade): preview, title, facts, actions, tags, and the selected wallpaper's options and properties ([wallpaper properties](wallpaper-properties.md)). 300 points wide; dragging its leading edge resizes it from 260 to 420. It starts open in a window 960 points wide or more and closed in a narrower one, and follows the width once a resize has settled, until the person opens or closes it with **Wallpaper details**: that choice then holds whatever the width, also across a visit to Settings, which has none. Nothing is stored. The top of an installed wallpaper's inspector is washed with a blurred copy of its still (never the animation); the sections below are collapsible cards |
 | Now Playing | The bar along the bottom of the window, on every page: the target display's wallpaper, which opens its details, and the playback controls ([Now Playing](#now-playing)) |
@@ -73,7 +73,7 @@ Download. Symbols are SF Symbols. Light/dark mode, surface tone and custom accen
 preferences continue to apply ([appearance](appearance.md)).
 
 Wallpapers appear as square, image-first tiles with the title (12 pt semibold) and the
-kind (11 pt) beneath. A tile stays still on hover and draws a focus ring under
+kind (11 pt) beneath; a title too long for its line shows in full as the caption's tooltip. A tile stays still on hover and draws a focus ring under
 keyboard focus; selection is an accent ring with a
 surface-coloured gap so blue artwork does not hide it. Each grid fills its width with as
 many columns as fit at a preferred tile size (140 points, 14-point gaps) that shrinks
@@ -164,9 +164,17 @@ floor and `AppDelegate.windowWillResize` enforces it, because the SwiftUI hostin
 controller resets `contentMinSize` once it attaches.
 
 Arrow keys, `Home` and `End` move focus across a grid, and `Return` or `Space` on a
-focused tile acts as a click. `Escape` cancels a collection's name field, then closes an
+focused tile acts as a click. On Installed, Steam Workshop and pixiv, `Command`-`Return` does
+what a double click does: on Installed it applies the wallpaper, on Steam Workshop it applies one
+in the library and otherwise downloads it (or opens a collection, or the setup a download waits
+for), and on pixiv it applies the page when it is already in the library and otherwise downloads it (the
+page the inspector shows for that work, else its first). While the [welcome guide](first-run.md#first-run)
+is open `Escape` is its **Skip setup**; otherwise it cancels a collection's name field, then closes an
 open popover, then leaves selection mode. `Command-F` puts the keyboard in the page's
-search field (on Settings, the one above its sections). Errors show in a banner at the top of the page
+search field (on Settings, the one above its sections). **View → Show Filters** (⌃⌘S) and
+**Show Wallpaper Details** (⌥⌘I) open and close the Filters sidebar and the inspector as their
+buttons do, taking turns in a narrow window; the menu says Hide while the column is open, and
+both are unavailable on Settings and while the guide is open. Errors show in a banner at the top of the page
 with their original details, which can be selected and copied, and **Dismiss**; VoiceOver
 announces them.
 
@@ -183,6 +191,12 @@ when the drive is connected again; it has no button and goes once they play agai
 ([library location](library-location.md#a-drive-that-is-not-connected)).
 
 ## Pages and Settings
+
+Choosing a tab moves one accent capsule to the new tab with a short spring. On macOS 26
+and later it uses the toolbar's Liquid Glass material; macOS 15 uses a tint, and Reduce
+Transparency uses an opaque, outlined capsule. With Reduce Motion the selection changes
+immediately. The page itself changes without a crossfade so the outgoing grid and its
+keyboard controls don't linger.
 
 The tabs open the pages:
 
@@ -210,13 +224,26 @@ Library & Steam, Storage and About. Each section opens with a header: its tile a
 System Settings draws them: the title and its explanation on the left, the control
 at the trailing edge. A long explanation keeps its first sentence under the title;
 the rest opens in a popover from the ⓘ beside the title.
+Desktop Widgets is the one section drawn otherwise: without a search it is a workspace of a large
+canvas, the widgets' layers and an inspector with tabs, which do not scroll as one page
+([desktop widgets](desktop-widgets.md#what-the-user-sees)).
 
 - **Search** filters rows across every section by their own words in the language
-  on show (titles, explanations, keywords, choices and button labels). The page then
+  on show (section titles, group titles, row titles, explanations, keywords, choices
+  and button labels) as well as live entries: display names, saved layouts, saved
+  playlists, listed display wallpapers, app rules (name and bundle ID) and desktop
+  widgets (label, type, city/time zone and pinned display). The page then
   lists every section with a match, one under another, with only the matching rows;
   the section list counts the matches per section and dims the rest; disclosures holding a
-  match open for the search and fold again when it clears. `Escape` clears the field,
-  and **No settings match “…”.** shows when nothing matches.
+  match (including **App rules** when an app rule matches) open for the search and fold
+  again when it clears. Clicking a matching section in the section list scopes results to
+  that section without discarding the search query, showing a bar with **All results**
+  and **Clear search**; clicking a dimmed section with no matches clears search and opens
+  it directly. `Escape` clears the field,
+  and **No settings match “…”.** shows when nothing matches. Results load near the visible
+  part of the list as it scrolls. Editing the query returns to the top without rebuilding
+  every matching section or repeating its system-state reads; clearing it returns to the
+  selected section with the person's disclosure choices intact.
 - **Quick Settings** collects Control Center-style tiles that switch the same
   preferences as their full rows and stay in sync with them: **Open at Login**,
   **Mute All**, **Lock Screen** and **Screen Saver** (both experimental),
@@ -229,7 +256,8 @@ the rest opens in a popover from the ⓘ beside the title.
   its row). Below the tiles are modules with
   segmented controls: the **Quality** preset (Low, Medium, High; Custom shows when
   the values match none), **On battery** (on a Mac with a battery, or when it is
-  not Keep running), **When windows cover the desktop** and **Appearance**
+  not Keep running), **When windows cover the desktop** (Pause, Mute, Reduce volume,
+  Keep running; the level for Reduce volume is on its Playback & Power row) and **Appearance**
   (System, Light, Dark). Each module has a chevron to its full section. While a
   condition lowers quality, Quality names it under its segments in place of its hint,
   and On battery does too while the Mac runs on battery, so a choice another rule
@@ -239,8 +267,10 @@ the rest opens in a popover from the ⓘ beside the title.
   filters, app rules and **When another app is in front** (its **Pause on battery**
   included) keep to their own rows
   ([performance](performance.md#low-battery-low-power-mode-heat-and-focus)).
-- **General** starts with the [Language](#language) picker and **Clicking the menu bar icon**
-  ([menu bar panel](#menu-bar-panel)) under Interface, then Translation
+- **General** starts with the [Language](#language) picker, **Play animated previews in the
+  wallpaper carousel** ([wallpaper carousel](wallpaper-carousel.md#pictures)), **Clicking the
+  menu bar icon** ([menu bar panel](#menu-bar-panel)) and **Show energy use in the menu bar**
+  ([below](#energy-use-in-the-menu-bar)) under Interface, then Translation
   (**Translate Workshop searches into English**, see
   [Workshop](workshop-downloads.md#searching-in-another-language)), then Startup
   (**Launch at login** and **Hide window after applying a wallpaper**), Help (the
@@ -266,7 +296,8 @@ the rest opens in a popover from the ⓘ beside the title.
   coming back clears the note and the button. The first-run Preferences page carries
   the same note.
 - **Appearance** holds the window's look: appearance, accent color, surface tone,
-  app icon, the Halloween look and **Reset appearance** ([appearance](appearance.md)).
+  window style (**Solid** or **Liquid Glass** with a transparency slider), app icon,
+  the Halloween and Christmas seasonal looks and **Reset appearance** ([appearance](appearance.md)).
 - **Desktop & Lock Screen** holds the Desktop group (**Different wallpaper for each
   desktop** for the display the Library applies wallpapers to, named when there are several,
   with **Choose…** opening that display's card in Displays to pick each desktop's wallpaper;
@@ -298,28 +329,34 @@ the rest opens in a popover from the ⓘ beside the title.
   per hour, once it has one
   ([Per-wallpaper energy rating](performance.md#per-wallpaper-energy-rating)).
 - **Displays** holds each display's settings ([Target display](#target-display)).
+  Its sound controls save volume and mute for that wallpaper on that independent
+  display; another display showing the same wallpaper keeps its own sound.
 - **Keyboard shortcuts** holds the shortcut rows and the **Shortcuts app and
   links** disclosure (see [automation](automation.md)).
 - **About** opens with the app icon, name and version (`MARKETING_VERSION` in
-  `project.yml`) and the Git revision. **Check for Updates** reads the latest GitHub
-  Release. **Update mode** chooses notification only, automatic downloading with
-  manual restart, or full automatic installation while the Mac is locked/display
-  asleep. New installations default to full automatic; existing choices are preserved
-  (see [updates](updates.md)). The Updates card shows the status with the last
-  successful check and progress/cancel/retry; **Release notes** is a card of its own,
-  the newest version open and earlier ones folded. **Remind Me Later** defers this version
-  for 24 hours across launches, and **Skip This Version** prevents its automatic update.
-  The application menu item **Check for Updates…** opens this section. **Spread the word** has **Share WallpaperMachine…** and **Star on
-  GitHub** ([one-time prompts](first-run.md#star-prompt-the-performance-data-question-and-the-subscriptions-offer)).
+  `project.yml`) and the Git revision. **Check Now** opens Sparkle; **Show Update** brings
+  up a version already found. **Check for updates automatically** controls discovery
+  only. Sparkle asks before downloading and restarting (see [updates](updates.md)).
+  **Release notes** shows the installed build’s bundled history, including earlier versions.
+  **Spread the word** has **Share WallpaperMachine…**, **Star on GitHub** and
+  **Sponsor on Open Collective** (https://opencollective.com/mmfoundation, also in the
+  Help menu; [sponsor prompt](first-run.md#sponsor-prompt)).
+  On macOS 26 and later, **More from MMFoundation** shows OhMyShot, the capture app the same
+  organization makes, and **Get OhMyShot** opens its website (https://www.ohmyshot.org/, the
+  Chinese pages for either Chinese); **Help → OhMyShot Screenshot Tool** opens the same page.
+  An older macOS, which OhMyShot does not run on, shows neither, and a search there does not find it.
   The section ends with the licence note and three links: **GNU General Public License
   v3**, **MMFoundation**, the website of the organization that makes the app
   (https://mmfoundation.dev/), and **Join Discord**, its Discord server
   (https://mmfoundation.dev/discord, also in the Help menu;
   [Discord invitation](first-run.md#discord-invitation)).
 - **Storage** opens with **Wallpaper library location**: where the installed
-  wallpapers and downloads are kept, **Show in Finder**, **Move…** to another folder
-  or an external drive and **Move to This Mac…** ([library location](library-location.md)).
-  It holds the wallpaper files chosen for properties, **Clear unused
+  wallpapers and downloads are kept, along with the asynchronously measured wallpaper
+  library total size and available space on its volume, **Show in Finder**, **Move…**
+  to another folder or an external drive and **Move to This Mac…**
+  ([library location](library-location.md)).
+  It holds the wallpaper files chosen for properties (with their asynchronously
+  measured folder size), **Clear unused
   caches…** with the shader cache, logs and completed downloads,
   [Backup](backup-restore.md), and ends with **Troubleshooting**: Detailed logging, *Allow inspecting web wallpapers*
   (Safari's Web Inspector on the running pages), the diagnostics report
@@ -354,7 +391,7 @@ fresh. Imports and Workshop downloads run in app-owned stores, so closing the wi
 never cancels them.
 
 The panel opens on the Space you are on rather than switching you to the Space it was
-last left on, and so do the update window, the wallpaper preview and the Steam and pixiv sign-in
+last left on, and so do the wallpaper preview and the Steam and pixiv sign-in
 windows. A minimized panel comes back from the Dock when it is opened from the status
 menu, the Dock icon or Command-comma, or when the app is activated; the green button still
 offers full screen. The app keeps its Dock icon while any of these windows is open, on screen
@@ -365,18 +402,20 @@ on every Space as before, unless the display has a
 ### Reopening the panel
 
 Installed's model reports its filters and the grid's scroll offset to
-`ControlPanelNavigation.viewState` as they change: a click on a box or the sort menu at
+`ControlPanelNavigation.viewState` as they change: a click on a box, view or the sort menu at
 once, typing and scrolling at most every 400 ms, and when the page goes away; the
 Discover page merges its own scroll offset into the same value. `PanelViewState.normalized()`
 checks each report (a known sort key, search text up to 200 characters, at most 32 tags of
-128 characters each for the required and the excluded list, scroll offsets of 0 to
+128 characters each for the required and the excluded list, an optional non-empty collection id
+up to 128 characters, scroll offsets of 0 to
 1,000,000 for the Installed, Discover and pixiv grids, 8 KB encoded) and the navigation
 keeps the last valid one in memory, where it outlives the window. An invalid report is
 dropped and the previous one stays. Reporting builds nothing and reaches no store.
 
 A new window restores the stored state once. Installed:
 
-- puts back the search text, sort key, direction and both tag lists;
+- puts back the search text, sort key, direction, both tag lists and the shown collection
+  (falling back to **All wallpapers** if that collection no longer exists);
 - drops a required tag that no wallpaper in the library carries any more, once the
   library has loaded, so a library that changed in between shows its wallpapers
   instead of an empty grid. It keeps excluded tags, which only hide, and a tag the
@@ -385,12 +424,26 @@ A new window restores the stored state once. Installed:
   holds.
 
 Discover restores its own offset the same way; pixiv starts at the top. Nothing is
-written to disk, so a fresh launch starts clean. Property drafts, the selection,
-disclosures and the library view (Favorites or a collection) are not restored.
+written to disk, so a fresh launch starts clean. Property drafts, the selection and
+disclosures are not restored.
+
+Closing the window lets go of what Discover and pixiv read for it
+(`WorkshopStore.unload()`, `PixivStore.unload()`) and of the decoded thumbnails
+(`PanelImagePipeline.releaseMemory()`); next-page prefetching stops with it. Each keeps
+its place: the search and filters, the page on show, the selected item, and for Discover
+the lists Back returns through with their pages, selections and scroll offsets, and where
+each page of screened collections starts among Steam's pages. The next visit to the page
+reads the page on show again (`loadIfNeeded()`), and Back reads a list's page when it returns
+to it; closing again before that visit keeps the same place. A resumed pixiv listing is asked
+for as the account now allows. A search whose typing pause ends after the window closed is
+dropped, as is a queued pixiv load that has not started. A pixiv account check may finish
+after closing and update the sign-in state, but the selected work's pages remain unloaded
+until the next visit. The thumbnails' disk caches stay, so those reads come back without
+downloading the pictures again.
 
 ## Thumbnail corner marks
 
-Installed and Discover tiles wear status marks as small round badges:
+Installed, Discover and pixiv tiles wear status marks as small round badges:
 
 - A pink heart identifies a local favorite, including the same item when it
   appears in Discover. On Installed it is the heart button in the tile's upper-right
@@ -404,38 +457,88 @@ Installed and Discover tiles wear status marks as small round badges:
   for imported wallpapers.
 - A download arrow on Installed marks a Workshop wallpaper whose author has
   published an update ([Updates](workshop-downloads.md#updates)).
-- Discover also retains a check for items already in the library, marks what the
+- Discover and pixiv mark a wallpaper already in the library with the Library tab's own
+  grid symbol, so it is never taken for a ticked tile; Discover also marks what the
   signed-in Steam account subscribes to with a bookmark
   ([subscriptions](workshop-downloads.md#subscriptions)) and a Workshop preset with
   sliders ([presets](workshop-downloads.md#workshop-presets)).
 
-On Discover the marks stack in the upper-left corner. On Installed the trophy and the
-update arrow sit in the lower-right corner, clear of the selection check in the
-upper-left corner, which the Active or Other display capsule sits beside. Both draw
-each mark as the same small round chip: a glyph on a dark disc in either appearance
-(a bright green trophy), and an accent-filled disc for Discover's library check and
-Installed's update arrow. VoiceOver reads the marks with the tile.
+On Discover and pixiv the marks stack in the upper-left corner. On Installed the trophy and
+the update arrow sit in the lower-right corner, clear of the selection check in the
+upper-left corner, which the Active or Other display capsule sits beside. All three draw
+each mark as the same small round chip, smaller on a compact pixiv tile: a glyph on a dark
+disc in either appearance (a bright green trophy, a pink heart). An accent-filled disc is only
+ever Installed's selection tick and its update arrow, something to act on. VoiceOver reads
+the marks with the tile.
 
 ## Selection versus apply
 
 Selecting a tile only selects it: the inspector updates and nothing changes on
 screen. Activation is explicit.
 
+The Installed inspector shows **Resolution** when known and every available tag,
+without truncating the tag list. Local dimensions are read in the background:
+the displayed video-track dimensions (including rotation), the original image
+of an imported/pixiv still, or a loose scene's fixed orthographic canvas.
+A preview image or a web viewport never supplies the wallpaper's resolution.
+When local dimensions cannot be read, the Workshop's resolution tag is used;
+otherwise the row is omitted. Packed scenes do not need to be unpacked or rendered.
+
+**Date added** shows the day the wallpaper's folder entered the library, using the
+same timestamp as the Installed sort. It falls back to the folder's creation date
+and stays hidden if neither date is known.
+
+The **Usage** row shows how many times the
+wallpaper has been used and its total active duration (or **Not used yet** before
+any use is recorded). `WallpaperUsageStore` keeps these per-wallpaper counts and
+durations in `UsageStats.json` under app support, local to this Mac (not included
+in [backup packages](backup-restore.md)) and pruned when a wallpaper is deleted.
+Active duration is measured on the awake uptime clock without background polling
+timers: showing the same wallpaper on several displays at once counts wall-clock
+time once, time stops accumulating while playback is paused, displays sleep, the
+session is locked or the Mac sleeps, and reapplying or update-reloading an active
+wallpaper does not inflate its activation count. While the panel is open on an
+actively tracked wallpaper, the row refreshes once a minute.
+
+Workshop tags supplement the local manifest's tags and inferred facts, with
+duplicates removed without regard to case. Selecting an installed Workshop
+wallpaper reads missing or day-old public details in the background; downloads
+and update checks also supply those details. The cache survives relaunch and
+remains usable offline. A failed read leaves cached/local information visible,
+and selecting the wallpaper again or refreshing the library can retry. Only
+numeric Workshop ids are sent to Steam, even when automatic update checks are
+off. Closing the panel or switching away cancels the selection's request.
+Deleting a wallpaper clears its cached details, and a reinstall replaces them.
+
 A right click on an Installed tile opens the actions for that tile without selecting it
 first: **Apply wallpaper**, **Add to favorites** or **Remove from favorites**, then what
-the inspector's **More actions** menu offers (Preview, **Show in Finder**, **Apply to all
-displays**, the display's list, **Reinstall from Workshop…** and **Move wallpaper to
-Trash**), under the same rules. The two menus are one list of items
-(`WallpaperActionItems`); sharing, the Steam subscription, the author's page and the
-problem report stay in the inspector's. The menu acts on the tile that was clicked, never
-on the ticked selection, whose tools are in the bar under the grid. With the keyboard,
-`Return` or `Space` on a focused tile selects it and `Command`-`Return` applies it, as a
-double click does.
+the inspector's **More actions** menu offers (Preview, **Show in Finder**, **Apply to
+display** when two or more displays are connected, **Apply to all displays**,
+**Collections** to toggle membership in any local collection or start **New collection…**,
+the display's list, **Reinstall from Workshop…** and **Move wallpaper to Trash**), under
+the same rules, with **View on Steam Workshop** after **Show in Finder** for a Workshop
+wallpaper. Choosing a display in **Apply to display** applies the wallpaper directly to
+that display without changing the window's target display (disabled and mirrored displays
+are listed as unavailable). The two menus are one list of items (`WallpaperActionItems`);
+sharing, the Steam subscription, the author's page and the problem report stay in the
+inspector's. The menu acts on the tile that was clicked, never on the ticked selection,
+whose tools are in the bar under the grid. With the keyboard, `Return` or `Space` on a
+focused tile selects it, `Command`-`Return` applies it (as a double click does), and
+`Shift`-`Arrow` (or `Shift`-`Home` / `Shift`-`End`) extends or contracts a contiguous
+range selection in grid order around a fixed anchor.
 
 - **Apply wallpaper** activates the selected wallpaper on the current target
-  display; for the wallpaper already active there it reads **Reapply wallpaper**.
+  display; for the wallpaper already active there it reads **Reapply wallpaper**, with a
+  circular arrow. The Installed, Steam Workshop and pixiv inspectors draw the same button.
+  While two or more displays can show a wallpaper of their own, its help names the target
+  display, as the toolbar's button names it; the label stays the bare verb.
+  Applying has a symbol of its own, a display with a down arrow, also on **Download and
+  apply** and a tile's **Apply wallpaper** item; the play symbol only ever starts a rotation
+  (**Play**) or resumes playback.
   An Installed tile shows an **Applying** spinner while its apply runs and a quiet
-  play mark while it waits behind another apply. A scene Native Metal refused with this
+  Apply mark while it waits behind another apply, on the dark disc a Steam Workshop or pixiv
+  tile's download ring sits on. A picture under any of these statuses darkens the same way on
+  every page, a little more under the **Applying** words so they read on a bright picture. A scene Native Metal refused with this
   app version and these files, when it last ran or its
   [Compatibility check](wallpaper-properties.md#compatibility-check) read it, asks first
   (**Native Metal can’t draw this scene**, with the renderer's reason): applied, it would show
@@ -487,6 +590,7 @@ double click does.
   close the window. On Discover, double-click downloads the tile (or applies it
   once it is in the library); see
   [Workshop downloads](workshop-downloads.md#one-decision-per-download).
+  `Command`-`Return` on a focused tile does the same on both pages.
 - Apply is unavailable when the target display is disabled, is mirroring another
   display, or when the wallpaper kind cannot be rendered (Application or Unknown).
 - Background display refreshes and automatic presentation and audio-policy updates
@@ -501,7 +605,7 @@ double click does.
 The inspector follows Wallpaper Engine's hierarchy: preview (16:10, rounded), title,
 facts (kind and size; on Discover the creator and subscribers too), actions and tags.
 For an installed wallpaper the filled accent button is **Apply wallpaper** (or
-**Reapply wallpaper**), beside the favorite button and **More actions**, a menu with
+**Reapply wallpaper**) while no edit waits to be applied, beside the favorite button and **More actions**, a menu with
 **Preview wallpaper**, **Show in Finder**, **Share…**, **Subscribe on Steam** (signed in
 to Steam Community) and **More by this author** for a Workshop wallpaper (see
 [Collections, authors and subscriptions](workshop-downloads.md#collections-authors-and-subscriptions)),
@@ -509,20 +613,62 @@ to Steam Community) and **More by this author** for a Workshop wallpaper (see
 removing it from the target display's playlist, **Reinstall from Workshop…** for a
 Workshop wallpaper (see
 [Reinstall from Workshop](workshop-downloads.md#reinstall-from-workshop)), **Report this
-problem on GitHub** and **Move wallpaper to Trash**. On Discover the primary action is
-**Download** (with **Download and apply** where it can apply), and **View on Steam
-Workshop** and **More by this author** sit below. The inspector scrolls on its own;
-**Apply changes** and **Revert** (see [Properties](wallpaper-properties.md#properties))
-stay visible in a footer while editing. Its texts can be selected and copied.
+problem on GitHub** and **Move wallpaper to Trash**. On Discover a wallpaper in the library
+leads with the same **Apply wallpaper** (or **Reapply wallpaper**) button, always the accent
+button there, enabled where a
+double click on its tile would apply it, with **Preview wallpaper**, **Subscribe on Steam** (signed in),
+**View on Steam Workshop** and **Share…** below it and **Move to Trash**, drawn in red, last.
+Any other item's primary action is **Download** (with **Download and apply** where it can
+apply), with **View on Steam Workshop** below and **More by this author** beside the creator's
+name. The inspector scrolls on its own and its texts can be selected and copied. While an
+edit of the installed wallpaper waits to be applied, a footer below the scrolling content
+holds **Revert** and **Apply changes** (see [Properties](wallpaper-properties.md#properties))
+under a line saying so and naming the settings that take effect immediately. **Apply changes**
+is then the accent button and **Apply wallpaper**, which still applies, is drawn plain, so
+the two are never the accent at once (a notice's call to action, such as **Update**, and the
+submit button of an open form, such as **Save preset**, keep their own); with nothing waiting the footer is not
+drawn. It fades in and out, at once with Reduce Motion, and VoiceOver says **You have unapplied
+changes.** when it appears. Each setting that waits says **Not applied** beside its name, in
+place of **Modified**, and a display card with one says so under the display's name (see
+[Properties](wallpaper-properties.md#properties)). With two or more displays, each display's
+card starts collapsed under a one-line summary of its settings, and opens while it holds a
+value that waits. A preset's **Apply** is a plain button.
 
-Below the compatibility note, an installed wallpaper that can run (not
+The inspector's card titles (**Compatibility check**, **Wallpaper properties**, **Displays**)
+are group headings at the size of a Settings group's title, and an author's property group
+heading matches them; a display's own card inside **Displays** keeps its label size, and a
+page's own title and the menu bar panel's small capitals are other roles and keep their sizes.
+
+The Installed, Steam Workshop and pixiv inspectors share one set of plain buttons and links. A
+plain button (**Revert**, a preset's **Apply**, **Cancel**, **Choose…**, pixiv's **Pause
+download**) sets the same type at the
+same size as the accent button beside it, on a translucent fill with a hairline that reads on a
+card in either appearance; a link is in the accent colour and underlines under the pointer. An
+action that removes something (**Move to Trash**, a preset's **Delete…** and **Delete**,
+**Remove from display**) is drawn in red. Across the panel, a control that cannot be used is
+faded by the same amount. A link on its own in an inspector card (**Center**, **Check again**,
+**Delete…**) is set in the card's label type and answers clicks over at least 20 points of
+height; the links under an inspector's notes (**Show in downloads**, **View on Steam Workshop**, **View on pixiv**, **Not
+working? Report on GitHub**) are set in the notes' type with their symbols in one column, the
+same in all three inspectors.
+
+Below the compatibility note, an installed Workshop wallpaper links its Workshop page
+with **View on Steam Workshop** (a saved pixiv illustration links its work with **View on
+pixiv** instead), and an installed wallpaper that can run (not
 Application) shows **Not working? Report on GitHub**. It opens the repository's
 bug report form in the browser with the wallpaper's title, Workshop link or id,
 type, app version, while it is on screen the backend drawing it (with the
-renderer's fallback reason) and, when its options are loaded in the inspector, the properties
-changed from the author's defaults pre-filled: each with its value and default, marked when the
-change is not applied yet, at most 20 with the rest counted. Typed text and the paths of chosen
-files are not included, only that they were changed. When the inspector's
+renderer's fallback reason), **Playback: paused** while wallpapers are paused (a paused
+wallpaper holds one frame, which reads like a stalled renderer) and, when its options are loaded in the inspector, the properties
+changed from the author's defaults pre-filled: each with its value and default, marked not
+applied only while the change still waits for **Apply changes** (a change that was applied is
+what the wallpaper uses), at most 20 with the rest counted. Typed text and the paths of chosen
+files are not included, only that they were changed. Wallpaper Engine's own options in effect
+(color adjustments, image filter, flip, mouse parallax and playback rate) are listed the same
+way under the names Wallpaper Engine's project files use (`wec_hue`, `wcc_v`…): each one whose
+value changes the picture or is not its default, so a Workshop preset's colors are in the report
+even when nothing was changed. An option its switch disables is left out, unless turning that
+switch off still waits for **Apply changes**. When the inspector's
 [Compatibility check](wallpaper-properties.md#compatibility-check) of the wallpaper found files
 the scene refers to that are not installed, the report lists each one's path and the layer that
 asked for it. The fields the form requires (what the
@@ -551,22 +697,28 @@ no Share: they have no page to share.
 
 The bar along the bottom of the window shows the target display's wallpaper: its
 still, its title, and the display's name beside a small equalizer that moves only
-while playback runs and the window is on screen; while the display rotates, the name is
-followed by what it rotates through (All wallpapers, Favorites, its list or a collection). When the target display is empty it
-says **Nothing on this display** and the hint to pick a wallpaper; VoiceOver reads the
+while playback runs and the window is on screen; while the display has an active
+playlist, the name is followed by what it plays (All wallpapers, Favorites, its list,
+a collection or **Day and night**). When the target display is empty it
+says **Nothing on this display** and the playback state; while no display shows a wallpaper,
+the line under it says how to apply one instead (double-click a wallpaper or choose **Apply
+wallpaper**); VoiceOver reads the
 global playback state (**Playback running** or **Playback paused**) as the bar's
 value. The wallpaper's part of the bar lights on hover and, clicked, opens its details
 above it: the still at 16:9, a *Now Playing* caption, the title (selectable), its kind,
-the display's full name, the playback state and **Show in library**, which shows the
-wallpaper selected on Installed. Its controls:
+the display's full name, the playback state (while no display shows a wallpaper, how to
+apply one, beside Apply's symbol rather than a playback one) and **Show in library**, which
+shows the wallpaper selected on Installed. Its controls:
 
-- **Previous wallpaper**, play/pause, **Next wallpaper**, **Playlist** and **Recently used**
-  (below). Play/pause acts on every wallpaper and is enabled whenever any display
+- **Previous wallpaper**, play/pause, **Next wallpaper**, **Random wallpaper**, **Playlist** and
+  **Recently used** (below). Play/pause acts on every wallpaper and is enabled whenever any display
   has an assignment, even if the target display is empty; with no assignments it is
   disabled and reports **No wallpaper playing**. The choice outlives a quit: it is
   saved as `paused` under `[general]` in `config.toml`, and an app that quit paused
   pauses again at its next launch once the first wallpaper has drawn its first frame,
-  so no display starts without a picture. Pressing play or pause before then wins. A
+  so no display starts without a picture. Pressing play or pause before then wins. The
+  log records each press (`wallpaper playback paused by the user`, `… resumed by the user`)
+  and each restored pause, so a diagnostics report shows when playback was stopped. A
   pause that a playback rule made (battery, Low Power Mode, another app's sound) is not
   saved, and a saved pause with no wallpaper assigned is dropped, so it never holds
   still a wallpaper applied later. Bridge tests: `Renderer/Bridge/src/tests/saved_pause.rs`.
@@ -575,13 +727,23 @@ wallpaper selected on Installed. Its controls:
   ([playlists](playlists.md#where-it-lives)). Otherwise it takes the library's next supported
   wallpaper, the rule of the Next wallpaper keyboard shortcut ([automation](automation.md)).
   A playlist with nothing else to change to says so.
-- **Playlist** is lit, with the order's symbol (repeat or shuffle), while the target
-  display rotates, and is unavailable for a mirror or a disabled display. It opens the
-  target display's playlist above the bar: what it rotates through, the order and how
-  often, when it changes next (or **Playlist paused**), **Change now** (or **Resume
-  playlist**), **Stop**, which turns the playlist off and leaves the wallpaper on screen,
-  and **Settings…**, which opens Settings → Displays. A display that does not rotate
-  says to press Play on Installed.
+- **Random wallpaper** (a die, since the shuffle symbol is the playlist's Shuffle order) is the
+  menu bar's **Random Wallpaper** for the target display ([Random
+  Wallpaper](playlists.md#random-wallpaper)): a wallpaper from the whole library that can play,
+  other than the one on show and never one held back after a crash, each coming round before one
+  repeats; a rotating playlist gives way to it. It is unavailable for a mirror or a disabled
+  display and when nothing else could be picked.
+- **Playlist** is lit while the target display has an active playlist — with the order's
+  symbol (repeat or shuffle) when rotating, or a sunrise for **Day and night** — and is
+  unavailable for a mirror or a disabled display. It opens the target display's playlist
+  above the bar (restoring the window's light or dark appearance over a dark seasonal
+  bar): what it plays, inline **In order** / **Shuffle** and **How often** rotation
+  controls (for rotating playlists and when starting rotation), when it changes next (or
+  **Playlist paused**), **Change now** (or **Resume playlist**), **Stop**, which turns
+  the playlist off and leaves the wallpaper on screen, and **Settings…**, which opens
+  Settings → Displays. When the target display's playlist is off, the popover lets you
+  choose order and interval and press **Play** to start rotating right away without leaving
+  the page.
 
 ## Previous, next and recently used
 
@@ -607,7 +769,7 @@ nothing.
 The menu bar menu opens on a right click or a Control-click on the icon (a left click opens the
 [menu bar panel](#menu-bar-panel) unless Settings says the menu). With one display that can show
 its own wallpaper it keeps a flat list:
-Previous Wallpaper, Next Wallpaper, Random Wallpaper and Recently used act on that display. Above
+Previous Wallpaper, Next Wallpaper, Random Wallpaper, Wallpaper Carousel and Recently used act on that display. Above
 them, after Play/Pause, **Mute Wallpapers** silences every wallpaper at once and is ticked while it
 is on ([Mute all wallpapers](performance.md#playback)); it is one item for the whole Mac, shown
 the same way with two or more displays, and shown while it is on even with nothing playing so it can
@@ -628,7 +790,8 @@ listed) the menu has one submenu per display, named as the panel names it and or
 the main display first, then left to right as the screens sit; screens with the same
 name get (2), (3). Each submenu holds that display's own Previous, Next, **Random Wallpaper**
 (a random wallpaper other than the one it shows, from the whole library; left out when no
-other wallpaper can play) and Recently used (the wallpaper on the display is ticked), then **Remove from Display** while it
+other wallpaper can play), **Wallpaper Carousel** (opens the [wallpaper carousel](wallpaper-carousel.md)
+over that display; left out when no wallpaper can play) and Recently used (the wallpaper on the display is ticked), then **Remove from Display** while it
 shows a wallpaper or **Start Again** once it is empty (it applies the wallpaper that
 was removed, the newest in the display's history, and is left out when the display has
 none), then **Open in Control Panel**, which makes that display the panel's target.
@@ -658,6 +821,16 @@ wallpaper subsequently displays.
 
 ### Menu bar panel
 
+**Settings → General → Show menu bar icon** (on by default, saved as
+`WallpaperMachine.showMenuBarIcon`, kept by a [backup](backup-restore.md) and turned back on by
+**Reset all settings**) controls whether WallpaperMachine keeps an icon in the menu bar. Turning
+it off removes the status item at once, closes the menu bar panel, disables the menu bar icon
+controls below it (**Clicking the menu bar icon** and **Show energy use in the menu bar**) while
+preserving their saved choices, and stops menu bar energy polling so nothing runs in the
+background; WallpaperMachine keeps running and reopening it from Applications, Finder or
+Spotlight opens the Control Panel. `MenuBarIconVisibility` (`App/Services/Automation/`) holds the
+preference and notifies `AppDelegate+Menus` and `AppDelegate+MenuBarEnergy` immediately.
+
 A click on the menu bar icon opens a panel under it, which closes when you click anywhere
 else; a right click or a Control-click opens the [menu](#menu-bar-one-display-at-a-time)
 instead, and so does VoiceOver's **Show Menu** action on the icon. **Settings → General →
@@ -665,15 +838,27 @@ Clicking the menu bar icon** chooses **Shows the panel** (the default) or **Show
 which makes a left click open the menu on the press, as before the panel existed. The choice is
 saved as `WallpaperMachine.statusItemClick`, kept by a [backup](backup-restore.md), and **Reset
 all settings** returns it to the panel.
-Opening the panel does not bring the app forward; the buttons that open a window or quit close
-it first.
+Opening the panel does not bring the app forward. Its contents settle in from the menu bar
+with a short spring while the system opens the popover. Reduce Motion turns both animations
+off. The buttons that open a window or quit close the panel first.
 
-The panel is about one display at a time. With two or more displays that can show their own
-wallpaper (the menu's displays, in its order) it starts with a picker of their names, the
-renderer's `(id - Role)` left off unless two share a name. It opens on the display it showed
-last, else the control panel's target display, else the main one. Below the picker:
+The panel is about one display at a time. With two displays that can show their own wallpaper
+(the menu's displays, in its order) it starts with a segmented picker of their names, the
+renderer's `(id - Role)` left off unless two share a name, with full-title hover tooltips; with
+three or more displays it switches to a compact display picker menu with checkmarks so names
+stay readable. On shorter screens the body scrolls above the pinned footer within a maximum
+height computed from the anchor screen's `visibleFrame`, while taller screens size the popover
+naturally to its content. It opens on the display it showed last, else the control panel's
+target display, else the main one. Below the picker:
 
-- The display's wallpaper: its still at 16:9, its title, its kind and a state line. The line
+- The display's wallpaper: its preview at 16:9, its title, its kind and a state line. Clicking the
+  16:9 artwork or title closes the popover, opens the Control Panel with that display targeted,
+  opens the inspector, and selects the wallpaper. When the display runs a rotating playlist or
+  **Day and night**, a compact badge below the state line names it (`repeat` / `shuffle` /
+  `sunrise`, plus **Playlist paused** when held). Click the badge to pause, resume or stop that
+  display's playlist, or choose any saved playlist, including smart playlists and schedules.
+  When the display has no active playlist, **Saved playlists** opens the same picker if any
+  plans are saved. The line
   says **Playback running**; **Playback paused** for your own Pause, named before any rule;
   **Changing wallpaper…** while a switch for that display waits or runs. Of what else holds
   every wallpaper, it names the most specific first: **The wallpaper library’s drive is
@@ -685,7 +870,9 @@ last, else the control panel's target display, else the main one. Below the pick
   paused.** (or **stopped**) for an app rule, another app's sound or a Focus filter. While the
   panel is open the line follows the drive and the condition rules at once; an app rule, another
   app's sound or a Focus filter that starts then shows with the next change the panel sees. An
-  empty display says **Nothing on this display**. The heart adds the wallpaper to the favorites
+  empty display says **Nothing on this display**, and its line says to choose a wallpaper from
+  the switcher below or, with nothing in the switcher, to open the Control Panel to find one and
+  apply it. The heart adds the wallpaper to the favorites
   or takes it out: the same favorites as Installed's, and an open control panel shows the change
   at once.
 - **Previous wallpaper**, play/pause, **Next wallpaper** and **Random wallpaper**: the commands
@@ -693,10 +880,25 @@ last, else the control panel's target display, else the main one. Below the pick
   command queue, and a failure shows under the panel and at the foot of the menu. Play/pause acts
   on every display, as the menu's does.
 - The wallpaper's own sound: a mute button and a **Volume** slider, the inspector's **Mute this
-  wallpaper** and **Volume**, saved when the slider is let go or moved by a key. While **Mute
-  All** is on both are locked, the note says so, and **Unmute Wallpapers** turns it off. An open
-  control panel's inspector showing another wallpaper keeps its options, and a drag on them goes
-  on.
+  wallpaper** and **Volume** defaults, saved when the slider is let go or moved by a key.
+  Displays with their own sound choices keep them; the controls' help points to
+  **Settings → Displays** to adjust those. A **Mute All** switch below the slider turns global
+  mute on or off directly from the popover; while **Mute All** is on, the wallpaper's own mute
+  button and slider lock and the note says why. An open control panel's inspector showing
+  another wallpaper keeps its options, and a drag on them goes on.
+- For a scene or a video, how it is drawn on that display, in a row shaped like the sound's: a
+  glyph button opens the **Scaling mode** menu with the inspector's modes (**Original size**,
+  **Stretch**, **Fit**, **Fit with blurred backdrop**, **Fill**, **Fill with blurred
+  backdrop**), saved at once, and beside it the **Scale percentage** slider from 10% to 100%
+  ([scale factor](wallpaper-properties.md#properties)) under the mode's name, applied when the
+  thumb is let go or moved by a key, as Settings → Displays applies it: together with anything
+  else of that wallpaper still waiting for **Apply changes**. A factor above 1 holds the thumb at 100%
+  and its readout says the factor's own percentage; letting the thumb go there changes nothing.
+  Both controls show the value last chosen until it is saved, so a quick second choice is never
+  dropped, and the change goes to that display only, even when another display shows the same
+  wallpaper. If the display shows another wallpaper by the time the change runs, it is refused
+  under the panel. A web page always fills its window, so a web wallpaper has neither control.
+  As with the sound, an open inspector showing another wallpaper keeps its options.
 - A quick switcher of eight wallpapers that can play (supported and not held back after a
   crash), under **Favorites**, or **All wallpapers** when no favorite other than the shown one
   can play. The shown wallpaper is always first and ringed; the others are shuffled. **Show
@@ -706,33 +908,85 @@ last, else the control panel's target display, else the main one. Below the pick
   **Show other wallpapers** then draws from that pool.
 - **Recently used**: the four wallpapers used on the display most recently, other than the one
   it shows; a click applies one again.
-- A passive **update row** when an update is available, downloading, verifying, ready,
-  deferred, needs attention or was just installed. It opens Settings → About after
-  dismissing the popover. It remains available even if no display can play a wallpaper;
-  progress follows the same update store as the main panel, with no additional polling.
+- **Energy use**: what the app draws now, as Settings → Performance measures it
+  ([Energy use](performance.md#energy-use)): the total, its grade or, for a figure a plain video
+  or a busy GPU qualifies, the caveat's title, and the battery share on a Mac with a battery. CPU,
+  GPU and the caveat's note are in its tooltip and what VoiceOver reads; there is no before-and-after
+  comparison. It reads **Measuring…** for the first few seconds unless the menu bar figure was
+  already measuring, and **Unavailable on this Mac** where the kernel's counters cannot be read.
+- An **update row** when a newer app version is waiting. It dismisses the popover and
+  opens Sparkle’s offer. It uses the same discovery state as About, without extra polling.
 - **Control Panel**, which opens the window with this display as its target, **Settings** and
   **Quit WallpaperMachine**.
 
-The main control panel also keeps a passive update banner above its pages. Opening
-updates is a user action; background checks and installation results never activate
-another window. Dismiss the installed-result banner or postpone an available update;
-the menu bar and About remain reachable.
+An active control panel can offer a once-a-day reminder. Postponing it keeps the menu
+entry available without following you across panel pages.
 
-Nothing of it runs while it is closed: it follows the stores, reads the stamps of the covers on
-show (from the Installed covers' cache, never a full-size preview or a live render) and reads
-the wallpaper's volume only from opening to closing, and each opening builds it again.
+The 16:9 artwork, quick switcher and **Recently used** show the Installed cover first. If the
+wallpaper has a budget-fitting GIF, WebP or APNG preview, it plays over the still while that
+cover is in view. The menu bar player schedules both its frame deadline and delivery of the
+next decoded frame in the main run loop's common modes: a nested tracking loop need not drain
+the main queue. Dragging a slider, holding a button or opening the scaling menu therefore does
+not pause a playing cover. Library and Discover grid timers stay in the default mode to yield
+during tracking.
+**Play Library previews only on hover** plays one cover after a short dwell:
+the one under the pointer, or the one with keyboard focus when the pointer leaves. Reduce Motion
+always keeps the still. Copies of the same preview share one load. Scrolling back to a
+single-frame or over-budget file can reuse its rejection until the file changes or the popover
+closes. Closing releases the animations; none is a live render.
+
+Nothing of it runs while it is closed: it follows the stores and reads the stamps of the covers on
+show. It reads the selected display's wallpaper options (its volume, and its scaling on each display) first,
+then prefetches the cover thumbnail and options of the wallpapers assigned to any other displays
+while the panel stays open (sharing one read when displays show the same wallpaper, reusing an
+in-flight read if you switch early, and keeping the **Volume** and scaling rows steady until the
+values land). Each opening builds it again.
 `StatusPanelModel` (`App/Services/Automation/`) decides what it shows and the switcher's draw
 without AppKit; `StatusPanelController` and `StatusPanelView` (`App/Views/ControlPanel/MenuBar/`)
 hold and draw it; `AppDelegate+StatusPanel` routes the click and carries out its commands.
-The large cover ignores pointer hit testing so aspect-filled artwork cropped to 16:9 cannot
-intercept clicks on the display picker above it.
-Tests: `StatusPanelModelTests`, `StatusPanelControllerTests` and `StatusPanelRenderTests`.
+The artwork button keeps its inner cover non-hit-testing and clips its hit area strictly to the
+16:9 frame so aspect-filled covers never intercept clicks on the display picker above it.
+Tests: `StatusPanelModelTests`, `StatusPanelControllerTests`, `StatusPanelPreviewTests` and `StatusPanelRenderTests`.
+
+#### Energy use in the menu bar
+
+**Settings → General → Show energy use in the menu bar** (off by default, saved as
+`WallpaperMachine.menuBarEnergy`, kept by a [backup](backup-restore.md) and turned off by **Reset all
+settings**) puts the app's power beside the menu bar icon, `840 mW` or `1.2 W` in the menu bar's
+font with steady digits, `…` until the first reading. A figure a plain video or a busy GPU
+qualifies is drawn dimmed; the tooltip gives the grade or caveat, CPU, GPU and the battery share.
+On a Mac that cannot measure the icon stays alone. The figure follows the switch at once.
+
+One `MenuBarEnergyMeter` (`App/Services/Diagnostics/MenuBarEnergy.swift`) owns an
+`EnergyUsageMonitor` for both the figure and the panel's row, separate from Settings' readout. It
+samples every 5 s for the figure and every 2 s while the panel is open; a change of pace keeps the
+samples it holds, so opening the panel with the figure on shows a reading at once. With the figure
+off and the panel closed no timer exists. While nobody is at the Mac (displays asleep, session
+locked; `WallpaperPresentationPolicy.onAttendanceChanged`) the figure is dropped and nothing samples.
+`AppDelegate+MenuBarEnergy` draws it. Tests: `MenuBarEnergyMeterTests`, `EnergyReadoutTests` and
+the status panel's tests.
 
 ## Deleting wallpapers
 
 Deletion always moves the managed library copy to the Mac's Trash after a
 confirmation sheet; imported source folders are never touched, and a wallpaper
-playing on a display is ejected first. A disconnected display, or a wallpaper
+playing on a display is ejected first. After successful deletion, each affected
+independent display returns to its most recently used wallpaper that is still
+installed and supported, skipping crash-held wallpapers and every item requested
+in the same deletion batch. Mirrors follow their source. An active playlist
+chooses the replacement from its own source instead, preserving its order or
+shuffle round; an empty source leaves the system wallpaper visible. With no
+usable history, the display likewise stays on the system wallpaper. **Remove
+from display** still deliberately clears it without choosing a replacement.
+
+A failed move to the Trash restores that display's original wallpaper. A
+replacement that cannot load leaves the display empty and reports playback
+recovery separately from which files were deleted, so deleted items still lose
+their library metadata. No succession of older wallpapers is loaded to hide
+the failure. Deletion and replacement share one command; a later user choice
+runs afterwards and takes precedence.
+
+A disconnected display, or a wallpaper
 folder removed outside the app, can keep its assignment: once the library has been
 scanned the renderer leaves that display empty rather than failing every apply,
 and reinstalling the wallpaper brings the assignment back.
@@ -753,7 +1007,9 @@ and reinstalling the wallpaper brings the assignment back.
   favorites** and makes every ticked wallpaper a favorite, or **Remove from favorites**
   when they all are. A batch takes at most 4,096 wallpapers and says so when more are
   ticked. `Delete` acts on the selection from
-  the grid, and `Escape` or **Done** leaves selection mode and clears the selection.
+  the grid, **Select** switches to **Done** whenever selection mode is on or any tile is
+  ticked (including via `Command`-`A` or `Command`-click), and `Escape` or a single click
+  on **Done** leaves selection mode and clears the selection.
   The selection survives a change of view, search or filter. One confirmation sheet
   covers the whole batch, every wallpaper is trashed independently, the library
   refreshes once, and any wallpaper that could not be removed is reported in the
@@ -777,14 +1033,25 @@ and reinstalling the wallpaper brings the assignment back.
 
 The toolbar's target-display menu chooses which display Apply acts on, and which display
 Now Playing shows. In a wide window the button names the chosen display next to its icon; a
-narrow window shows the icon alone and the help names the display. Disabled and mirrored displays are listed but not selectable, annotated
+narrow window shows the icon alone and the help names the display. Inside the menu, each
+enabled display also shows its currently applied wallpaper title beside the display name.
+With two or more displays
+that can show their own wallpaper, the inspectors' **Apply wallpaper** and **Reapply
+wallpaper** help names it too. Disabled and mirrored displays are listed but not selectable, annotated
 `(disabled)` or `(mirrored)`; the menu waits while a wallpaper command runs. A target that
 can no longer be chosen stays stored (the menu bar and automation read it) and the menu reads
 **Target display** until another is picked.
 Per-display enablement, independent/mirror mode, mirror source, scaling (No scaling,
-Stretch, Match, Match with blurred backdrop, Fill), scale factor, frame rate, mute and
+Stretch, Match, Match with blurred backdrop, Fill, Fill with blurred backdrop), **Scale** (combining the 10%–100%
+percentage slider with the numeric scale-factor field, preserving `> 1.0` zoom-in
+cropping values, see
+[wallpaper properties](wallpaper-properties.md)), frame rate, mute and
 volume live in **Settings → Displays**, beside each
-independent display's **Playlist** (see [playlists](playlists.md)). When the frame-rate
+independent display's **Playlist** (see [playlists](playlists.md)). Day/night
+playlist pickers, automatic selection pickers, desktop Space tiles and native
+lock-screen / screen-saver source pickers share one searchable cover-thumbnail
+chooser (`WallpaperThumbnailChooser`) that keeps unavailable saved choices visible
+without overwriting them. When the frame-rate
 ceiling in force is below the saved frame rate, the field notes it and names what set
 it: `Limited to N fps by Performance settings` with a button to Settings → Performance
 while the Performance cap holds it, or `Limited to N fps while the battery is low` (on
@@ -850,7 +1117,7 @@ The renderer titles displays by CoreGraphics vendor and model numbers
 (`Vendor 1552 - Model 41055 (1 - Primary)`). `DisplayTitleResolver`
 (`App/Services/Desktop/`) replaces that label with `NSScreen.localizedName` — the
 name System Settings shows, such as **Built-in Retina Display** — keeping the
-renderer's `(id - Primary)` suffix. Renderer display ids are `primary`, a live
+renderer's `(id)` or `(id - Primary)` suffix. Renderer display ids are `primary`, a live
 CoreGraphics id or `identity:{json}`, so the resolver matches the live id inside
 the title suffix and the identity UUID against `NSScreenNumber` /
 `CGDisplayCreateUUIDFromDisplayID`. It applies to the target picker, Settings →
@@ -862,24 +1129,34 @@ ids are unchanged, so nothing persisted or sent over the bridge moves.
 
 Installed, Discover and pixiv share one **Filters sidebar**. The page's **Filter**
 button opens and closes it: a funnel symbol, the label "Filter" and, when filters are
-active, their count in a badge; the button is tinted with the accent while any filter
+active, their count in a badge; on Installed the button's badge and tint count only
+narrowing filters beyond the active view scope (excluding the Favorites and collection
+view scopes themselves), while the sidebar header's count and **Clear** button still
+include them. The button is tinted with the accent while any such filter
 applies or the sidebar is open, and VoiceOver reads the count and whether it is open.
 The sidebar is a 260-point column at the page's leading edge, a floating panel (glass
 from macOS 26), with the search bar and grid narrowing beside it. It slides out from
 the window's leading edge and back
-(a fade under Reduce Motion). Its header holds **Filters**, the count, **Clear** and,
+(immediately under Reduce Motion). Its header holds **Filters**, the count, **Clear** and,
 at its top-right corner, the sidebar button that closes it. One sidebar serves the
 window: it stays open from one library page to the next, showing that page's
 filters, and waits out Settings, which has none. In a window under 960 points
 there is no room for it beside the inspector, so opening one of them closes the
 other. It is not a popover: it holds neither the support prompt nor other popovers
 back. It starts closed and nothing is stored; closing never changes the search or
-the filters. Each page's groups are listed below. Tags render as chips that start
-out filtering nothing: a click selects one (accent fill and a check) so only
-wallpapers carrying that tag are shown, several selected must all be carried, and a
-second click lets it go. Option-click, or **Hide this tag** in the chip's context
-menu, hides every wallpaper carrying it instead (struck through in red); a click
-lets that go too. The Tags group's **Reset** puts its chips back.
+the filters. While the sidebar is collapsed and active filters narrow the current view
+(narrowing filters on Installed, excluding the Favorites and collection view scopes; any
+non-default filter on Discover or pixiv), a single-line horizontally scrollable active
+filter chips strip (`ActiveFilterChipsBar`) appears under the page header so each active
+filter can be removed individually or cleared together with **Clear** without reopening
+the sidebar. Each page's groups are listed below. Tags in the sidebar and in the
+Installed, Discover and pixiv inspectors render as clickable chips (`TagChip`): on
+Installed and Discover a click selects a tag (accent fill and a check) so only wallpapers
+carrying it are shown, several selected must all be carried, and a second click lets it go;
+Option-click, or **Hide this tag** in the chip's context menu, hides every wallpaper
+carrying it instead (struck through in red) and a click lets that go too; on pixiv a
+click searches pixiv for that tag immediately. The Tags group's **Reset** puts its chips
+back.
 Groups fold open and shut with a short animation (none under Reduce Motion).
 Collapsed groups retain their state and show their own active count:
 Show only counts selected tags, and exclude groups count visible boxes that differ
@@ -891,12 +1168,13 @@ tags are not claimed to be represented by the sum of visible group counts.
   (see below), applied in the page to each wallpaper. **Show only** starts with Favorites,
   Active on target display and Update available, then Approved, Audio responsive
   and Customizable; **Type** (Scene, Video, Web) reads the wallpaper's kind; **Age
-  rating** and **Tags** read its `project.json`, which `LibraryMetricsService`
-  turns into Steam's tags (the row's `tags`: the manifest's genre tags,
+  rating** and **Tags** read cached Workshop details when known, joined with its
+  `project.json`, which `LibraryMetricsService` turns into Steam's tags
+  (the row's `tags`: the manifest's genre tags,
   `contentrating`, `Approved`, `Audio responsive` for
   `general.supportsaudioprocessing` and `Customizable` for user properties beyond
   `schemecolor`); a wallpaper without a genre counts as Unspecified. A manifest
-  carries no resolution or Workshop category, so those boxes are Discover-only.
+  carries no Workshop resolution or category, so those filter boxes remain Discover-only.
   The Show only boxes start unticked and a ticked one requires its tag; Type and Age
   rating are boxes that start ticked (a library hides nothing by default) and an unticked box hides
   every wallpaper carrying that tag, case-insensitively. Search matches the title
@@ -914,16 +1192,22 @@ tags are not claimed to be represented by the sum of visible group counts.
   id finds it through its description. A search that is a local collection's whole
   name (case, accents and surrounding spaces aside) also shows that collection's
   wallpapers. Filtering never activates a wallpaper. The header's
-  sort menu offers Name, Type, Favorites, File size, Date added and Last used, with
+  sort menu offers Name, Type, Favorites, File size, Date added, Last used, Most used and Energy use, with
   a direction button beside it; choosing a key starts in the direction people ask
-  for it (names A→Z; favorites, largest, newest and most recently used first), and
+  for it (names A→Z; favorites, largest, newest, most recently used, most used and heaviest first), and
   names break ties. File size is the wallpaper folder's total and Date added is when
   the folder entered the library (download or import), both measured off the main
   thread by `LibraryMetricsService` and re-checked only after a library reload;
   wallpapers not yet measured sort last. Last used is when the wallpaper was last
   put on a display, the newest across displays ([history](#previous-next-and-recently-used));
   a wallpaper never used since that was recorded sorts last either way, and the
-  list sorts again when a wallpaper is applied.
+  list sorts again when a wallpaper is applied. Most used sorts by total active
+  usage duration from `WallpaperUsageStore` (with activation count breaking ties);
+  wallpapers never used sort last in either direction, and returning to the window
+  commits elapsed active time and re-sorts. Energy use sorts by the wallpaper's
+  measured power ([Per-wallpaper energy rating](performance.md#per-wallpaper-energy-rating));
+  wallpapers without a shown rating sort last in either direction, and returning to
+  the window refreshes ratings recorded in the background while it was away.
 - **Discover:** the sidebar is Wallpaper Engine's own filter list — Show only
   (required tags), then Type, Age rating and Resolution as tick boxes whose
   unticked entries are excluded, and the Tags chips (see [workshop-downloads](workshop-downloads.md)).
@@ -938,7 +1222,15 @@ tags are not claimed to be represented by the sum of visible group counts.
 
 An empty result offers recovery for the actual restriction: **Clear search**,
 **Clear filters** (plus **Show filters** while the sidebar is closed), or **Clear search and
-filters**; on Installed a search alone says no wallpaper matches it. A Workshop link
+filters**; on Installed a search alone says no wallpaper matches it. An empty **Favorites**
+view (when no installed wallpaper is a favorite) says **No favorite wallpapers yet**,
+explains how to favorite one, and offers **Show all wallpapers**, whatever the search and
+filters. An empty local
+collection says **This collection is empty**, names it and how to add wallpapers, and
+offers **Show all wallpapers**, whatever the search and filters; a collection whose
+wallpapers are all gone counts as the filter that hides them. On Steam Workshop a search
+alone suggests a different search; only a search with filters set also suggests removing
+some and says that every selected tag must match. A Workshop link
 whose item is not installed says so whatever the filters, and so does a bare id while no
 filter applies (under filters it may be words they hide) once it arrived whole: pasted,
 dropped, confirmed with Return or restored with the window. An id being typed stays an
@@ -950,24 +1242,33 @@ A link to an id shorter than six digits is an ordinary search, since Discover's 
 looks up no bare id that short.
 A Workshop response with no restrictions offers Refresh instead of an
 ineffective Clear. First loading, Workshop failure/Retry and an empty local library
-keep their own states; a refresh can leave existing results visible.
+keep their own states; a refresh can leave existing results visible. Installed, Steam
+Workshop and pixiv show their first loading with the same small progress ring, which
+stops while the window is hidden and with Reduce Motion.
 
 ### Local collections
 
 The **Collections** group at the top of Installed's Filters sidebar lists named local
 collections with their sizes, separate from Steam's Workshop collections and the
-author's tags; choosing one shows it on Installed (its chip joins the view chips and
-the Filter count includes it), choosing it again or pressing its chip shows every
-wallpaper again, and a collection deleted while it is shown returns the page to All
-wallpapers. **New collection…** under the list creates one with an inline name field
+author's tags; the **Collections** dropdown capsule in Installed's scope bar offers the
+same quick switch (plus **All wallpapers** and **New collection…**) even while the Filters
+sidebar is closed. Choosing a collection shows it on Installed (the dropdown capsule takes
+its name and accent; the
+Filters sidebar count includes it, while the header's Filter badge counts only narrowing
+filters beyond the view scope), choosing it again or switching back to **All wallpapers**
+shows every wallpaper again, and a collection deleted while it is shown returns the page
+to All wallpapers. **New collection…** under the list (or from the scope bar's Collections
+menu or a wallpaper's **Collections** submenu, which opens the sidebar and expands
+Collections) creates one with an inline name field
 (a refused name says why under the field), and a collection's context menu
 (and its VoiceOver actions) offers **Play** and **Shuffle**
 ([playlists](playlists.md#playing-from-installed)), **Rename…**, inline, and **Delete…**, which asks
 in a confirmation sheet. Add selected wallpapers through **Add to collection…** in
 Installed's footer (or **New collection…** there, named from the selection), remove
-selected members of the shown collection, or toggle membership in the inspector's
-Collections card, whose **New collection…** creates one holding the wallpaper. A
-collection filter composes with search and the existing filters. Deleting a
+selected members of the shown collection, toggle membership from a tile's right-click
+**Collections** submenu (or the inspector's **More actions** menu), or toggle membership
+in the inspector's Collections card, whose **New collection…** creates one holding the
+wallpaper. A collection filter composes with search and the existing filters. Deleting a
 collection leaves its wallpapers installed. Collections can feed
 [playlists](playlists.md#collections-and-saved-playlists).
 
@@ -985,7 +1286,9 @@ into the library and leave the originals untouched, with a duplicate policy of
 **Skip duplicates**, **Keep both copies** or **Replace if changed**. Closing a
 popover, or the window,
 never cancels work: `LibraryImportStore` runs the import for the app, not for the
-page. Quitting cancels and awaits an active local import.
+page. Quitting cancels and awaits an active local import. A folder linked in Settings →
+Library & Steam is imported from the same way whenever it gains a file
+([linked folders](linked-folders.md)).
 
 An import takes Wallpaper Engine project folders, a Steam library, a Wallpaper
 Engine folder, a project's own files, videos (`mp4`, `m4v`, `mov`, `webm`, `mkv`,
@@ -1004,7 +1307,16 @@ Pictures may be `jpg`, `jpeg`, `png`, `gif`, `webp`, `heic`,
 format is not one a web view shows as it is (`jpg`, `png`, `gif`, `webp`) or the
 long side exceeds 8,192 px. Its **Image fit** and **Background color** labels are
 translated like pixiv's. A picture ImageIO cannot measure or scale is reported and
-not imported. A Workshop preset folder is imported as one self-contained wallpaper
+not imported. A project is refused when its manifest's `file` names something its
+folder does not hold, with one exception: a scene may keep its entry inside a
+package, so it must bring that entry with `.pkg` in place of its extension, or the
+same name as `.json` beside it. A Workshop item that ships a Windows program in
+their place is reported and never installed. One already in the library is refused
+when it is applied, before any display changes, and when it is previewed, and its
+[Compatibility check](wallpaper-properties.md#compatibility-check) reads the entry
+as missing. The project's own `project.json` is never that `.json`, because it holds
+no scene: an entry called `project.exe` has to bring `project.pkg`.
+A Workshop preset folder is imported as one self-contained wallpaper
 built on its base, found next to it (a Steam library) or already in the library; see
 [Workshop presets](workshop-downloads.md#workshop-presets). Files and folders dropped on
 the Installed page are imported with the popover's duplicate policy (the page shows an

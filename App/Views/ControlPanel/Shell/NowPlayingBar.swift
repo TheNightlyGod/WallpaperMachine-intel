@@ -1,15 +1,18 @@
 import SwiftUI
 
 /// The bar along the bottom of the window: what the target display is showing, and the previous,
-/// play or pause, next, playlist and Recently used buttons. While the target display rotates, the
-/// line under the title names what it rotates through and the playlist button is lit.
+/// play or pause, next, random, playlist and Recently used buttons. While the target display has
+/// an active playlist (rotating or Day and night), the line under the title names it and the
+/// playlist button is lit.
 ///
 /// The wallpaper's part of the bar is a button: it lights on hover and opens the details, a wider
 /// still with the title, its kind, the display and the playback state, and Show in library.
 ///
 /// Play and pause act on every display, so the status reports them even when the target display is
-/// empty and the button works while any display has a wallpaper. Previous and next act on the target
-/// display only. The equalizer moves only while the wallpaper plays and the window is on screen.
+/// empty and the button works while any display has a wallpaper. Previous, next and random act on
+/// the target display only; random is the menu bar's Random Wallpaper, drawn with `dice` because
+/// `shuffle` is the playlist's Shuffle order beside it. The equalizer moves only while the
+/// wallpaper plays and the window is on screen.
 ///
 /// While a season is on, the bar is the ground its horizon (`SeasonHorizon`) rises from: the
 /// horizon's ink in either appearance, its contents in the season's dark palette. What it opens over
@@ -20,11 +23,17 @@ struct NowPlayingBar: View {
 
   @Environment(PanelController.self) private var controller
   @Environment(\.panelTheme) private var theme
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   var body: some View {
     let ground = theme.season.map { PanelTheme(season: $0, appearance: .dark) }
+    let barBackground =
+      theme.season.map {
+        SeasonHorizon.ink(for: $0).color.opacity(
+          theme.seasonalGroundOpacity(reduceTransparency: reduceTransparency))
+      } ?? theme.surfaceFill(reduceTransparency: reduceTransparency)
     bar
-      .background(ground == nil ? theme.surface.surface.color : SeasonHorizon.ink.color)
+      .background(barBackground)
       .overlay(alignment: .top) {
         if ground == nil {
           Rectangle().fill(theme.surface.line.color).frame(height: 0.5)
@@ -61,10 +70,14 @@ struct NowPlayingBar: View {
           systemImage: "forward.fill", label: L("Next wallpaper"),
           isEnabled: state.canGoNext && !shell.isNextBusy, identifier: "now-playing-next"
         ) { shell.nextWallpaper() }
+        NowPlayingControl(
+          systemImage: "dice", label: L("Random wallpaper"),
+          isEnabled: state.canPickRandom && !shell.isRandomBusy, identifier: "now-playing-random"
+        ) { shell.randomWallpaper() }
         NowPlayingPlaylistButton()
         history(shell)
       }
-      .frame(width: 200)
+      .frame(width: 240)
     }
     .padding(.horizontal, 10)
     .frame(height: Self.height)
@@ -141,8 +154,17 @@ private struct NowPlayingSummary: View {
   }
 
   /// The target display as the toolbar's menu button names it, which is what the line has room
-  /// for, and what it rotates through; the details and VoiceOver keep the full title.
+  /// for, and what it rotates through (or Day and night); the details and VoiceOver keep the full
+  /// title.
   private func displayName(_ state: NowPlayingState) -> String {
+    NowPlayingBar.displayName(state, controller: controller)
+  }
+}
+
+extension NowPlayingBar {
+  /// The short subtitle under the Now Playing title: the target display's short name, followed by
+  /// the active playlist's title when one is running.
+  @MainActor static func displayName(_ state: NowPlayingState, controller: PanelController) -> String {
     let displays = controller.targetDisplays
     let target = displays.first { $0.id == controller.targetDisplayID }
     let name = target?.shortLabel(among: displays) ?? state.displayTitle
@@ -159,7 +181,7 @@ extension EnvironmentValues {
 
 extension View {
   /// Gives a popover opened from a part with palettes of its own the window's palettes back.
-  fileprivate func panelWindowLook() -> some View {
+  func panelWindowLook() -> some View {
     modifier(PanelWindowLook())
   }
 }
@@ -222,16 +244,14 @@ struct NowPlayingDetails: View {
       if let item = state.item {
         NowPlayingCover(
           source: item.still, width: coverWidth, height: (coverWidth * 9 / 16).rounded(),
-          cornerRadius: 10)
+          cornerRadius: TileGridLayout.pictureCornerRadius)
       }
       VStack(alignment: .leading, spacing: 3) {
         Text("Now Playing")
-          .font(.system(size: 10, weight: .semibold))
-          .textCase(.uppercase)
-          .tracking(0.4)
+          .panelFont(.eyebrow)
           .foregroundStyle(theme.surface.muted.color)
         Text(verbatim: state.title)
-          .font(.system(size: 15, weight: .semibold))
+          .font(.panel(.headline))
           .foregroundStyle(theme.surface.text.color)
           .lineLimit(3)
           .fixedSize(horizontal: false, vertical: true)
@@ -258,6 +278,9 @@ struct NowPlayingDetails: View {
             Equalizer(isPlaying: state.isEqualizerRunning, barWidth: 2, height: 10)
               .foregroundStyle(theme.accent.accent.color)
               .opacity(state.isEqualizerRunning ? 1 : 0.45)
+          } else if !state.hasWallpaper {
+            // The line says how to apply a wallpaper, so it wears Apply's symbol, not playback's.
+            Image(systemName: ApplyOffer.symbol)
           } else {
             Image(systemName: "pause.circle")
           }

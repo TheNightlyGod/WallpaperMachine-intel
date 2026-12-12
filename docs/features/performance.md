@@ -53,7 +53,7 @@ kernel's resource-coalition accounting (`CoalitionEnergySource`,
 - **What is not.** WindowServer compositing the wallpaper, the hardware video
   decoder, DRAM and the display panel: macOS charges none of them to any app.
   WindowServer's share follows the wallpaper's present rate; see
-  [power benchmarking](../testing/power-benchmark.md#windowservers-share).
+  power benchmarking.
 - **Plain video.** A plain video is decoded by the media engine and drawn by WindowServer,
   so almost none of its cost reaches the app. While the engine's **In use now** report lists a
   video, readings carry `nativeVideo`, the row reads **Video not counted** with a
@@ -62,7 +62,7 @@ kernel's resource-coalition accounting (`CoalitionEnergySource`,
   saving. A window that held a video sample stays flagged until it has aged out.
 - **Loading.** The row's note says that right after a wallpaper is applied the
   figures include loading it (shader compilation can dominate for a few seconds;
-  see [Metal compile across processes](../testing/renderer.md#metal-compile-across-processes)),
+  see Metal compile across processes),
   so for a moment the figures and grade describe the load, not the wallpaper. The
   readout does not detect switches: it samples only while Settings is open, so a
   switch made from another page has already started when it begins.
@@ -110,14 +110,16 @@ kernel's resource-coalition accounting (`CoalitionEnergySource`,
   (`PanelStoreRevisions.energy`), and only the Energy use rows read it, so a two-second
   update redraws those rows and nothing else. The rows show an `EnergyReadout`: the
   figure, its grade, the battery share and the before-and-after comparison when they
-  apply.
+  apply. The [menu bar figure and the menu bar panel's
+  row](control-panel.md#energy-use-in-the-menu-bar) use a monitor of their own at their own pace,
+  so they never restart or drop this readout's comparison.
 - **Unavailable.** The interfaces are private libsystem exports resolved with
   `dlsym`. If a macOS release removes one, the row reads **Unavailable on this
   Mac**.
 
 How the accounting was validated against `powermetrics` and IOReport, and what it
 cannot see, is in
-[power benchmarking](../testing/power-benchmark.md#per-app-energy-without-root),
+power benchmarking,
 which also remains the way to compare builds; this readout is for users.
 
 ## Per-wallpaper energy rating
@@ -125,7 +127,9 @@ which also remains the way to compare builds; this readout is for users.
 The inspector of an installed wallpaper shows, once measured, a line such as
 **Medium energy use, about 1.2 W. About 1% of a full battery charge per hour.
 Measured while it played alone on 1 display at 60 fps, 75% render scale, with this
-window closed.** It is measured in the
+window closed.** Installed's **Energy use** sort
+([Filtering](control-panel.md#filtering)) orders the library by the same measured
+power, placing unrated wallpapers last in either direction. It is measured in the
 background by `WallpaperEnergyRecorder` and kept by `WallpaperEnergyRatings` (both
 in `App/Services/Diagnostics/WallpaperEnergyRatings.swift`), owned by the app
 delegate and reachable from the panel as `BridgeStore.wallpaperEnergyRatings`:
@@ -357,7 +361,7 @@ setting is saved as `scene_resolution` under `[quality]` in `config.toml`.
 
 **Cost** (headless, the production `SceneWallpaper` at 60 fps for 20 seconds on a
 3456×2234 surface backed at 2×, 1920×1080 canvases, alternating Canvas, Display,
-Display, Canvas; [`LocalProjectEnergyIsMeasuredHeadlessly`](../testing/renderer.md#probe-environment-variables)):
+Display, Canvas; `LocalProjectEnergyIsMeasuredHeadlessly`):
 
 | Scene | Renderer | GPU time per frame | Render targets | Process footprint (peak) |
 | --- | --- | --- | --- | --- |
@@ -432,13 +436,57 @@ running scene, what the renderer actually applies, and exported diagnostics appe
 `quality msaa=… shadows=… volumetrics=… reflection=… post=…` to each running scene line.
 The lock screen and screen saver use the saved quality.
 
+### Per-wallpaper quality overrides
+
+Each scene or web wallpaper can override the global **Internal render scale** (and a scene
+wallpaper can also override **Antialiasing (MSAA)**, **Shadows**, **Volumetrics**,
+**Reflections** and **Post-processing**) from the **Quality** card in its Inspector
+([per-wallpaper quality](wallpaper-properties.md#per-wallpaper-quality)).
+
+- Overrides are saved in `wallpapers/<id>.json` (`render_scale` and `scene_quality`,
+  omitted when using global defaults) and take effect immediately without changing other
+  wallpapers or global preferences.
+- A per-wallpaper render scale applies live to the displays showing that wallpaper without
+  reparsing the project. Whenever battery reduced quality, Low Power Mode, low battery or
+  thermal throttling is active, the effective scale is combined with the reduced-quality
+  profile via `.min(...)` so per-wallpaper overrides never bypass battery or thermal
+  throttling.
+- Next to a **High** [per-wallpaper energy rating](#per-wallpaper-energy-rating) in the
+  Inspector, a one-click **Lower quality** button steps that wallpaper's render scale down
+  (100% → 75% → 50%) and eases heavy scene quality settings without changing global
+  settings.
+- Process-level `scene_resolution` and `metalfx_upscaling_enabled` remain global settings.
+
+### Live surface memory and counters
+
+Under **Advanced › Scene wallpapers › Live diagnostics**, **Memory and surface counters**
+reports live per-display allocation gauges and presentation counters while the disclosure is
+expanded:
+
+- **GPU memory**: deduplicated bytes allocated for the surface's Metal render targets
+  (colour, depth, multisample, blurred backdrop and MetalFX targets) plus static and
+  dynamic scene geometry buffers. Backed by lock-free `std::atomic<uint64_t>` gauges updated
+  only when the render graph compiles, targets resize, dynamic geometry grows or resources
+  are released — zero per-frame overhead and zero locks on the draw path.
+- **Video conversion textures**: current live bytes held by the surface's video conversion
+  destination texture cache (`video_conversion_live_bytes`).
+- **Presents skipped (unchanged)** and **Dropped presents**: presentation counts from the
+  surface's unchanged-present gate and display feedback (`presents_skipped_unchanged`,
+  `presents_dropped`).
+- **Extended Dynamic Range (EDR)**: whether EDR output is currently active on the surface.
+
+The panel polls these counters only while **Live diagnostics** is expanded and the panel
+window is visible, stopping immediately with zero idle polling when closed. Exported
+runtime diagnostics lines also include `render_target_bytes=…`, `geometry_buffer_bytes=…`
+and `edr_active=…`.
+
 ### Default per-display frame rate
 
 A display with no saved rate runs at its refresh rate up to 60 fps
 (`DEFAULT_FRAME_RATE_CEILING` in the bridge's `config` module): 60 on a ProMotion
 MacBook Pro, a MacBook Air or a 60 Hz external display, 48 on a 48 Hz one. A
 scene's cost follows its frame rate, and so does WindowServer's compositing share
-([power benchmarking](../testing/power-benchmark.md#windowservers-share)). A higher
+(power benchmarking). A higher
 rate is one choice away: the per-display slider still goes up to the display's
 refresh. Web wallpapers draw near 60 fps below that refresh and at the full
 refresh once the rate reaches it ([frame rate](web-wallpapers.md#runtime-shape)).
@@ -466,6 +514,11 @@ control for that part.
 A display can resume as soon as AppKit reports its wallpaper visible during a
 Mission Control transition, including before the incoming desktop becomes the
 active Space. A full-screen window still pauses the wallpaper while it covers it.
+During a Spaces swipe, macOS can show the [desktop picture](desktop-picture.md#what-the-user-sees)
+instead of the live wallpaper window. Keeping the wallpaper playing does not animate
+that picture. If the animated lock screen is on, its [native provider](lock-screen.md#how-the-surface-behaves)
+holds a still frame after settling. When reporting a freeze, say whether it lasts
+after the swipe finishes on an uncovered desktop.
 
 Each display follows its own visibility even when both use the same wallpaper.
 Waking or unlocking re-evaluates every display in the same pass: one that is visible
@@ -483,9 +536,10 @@ wins. There is no timer and no per-frame check (bridge `tests::playback_reconcil
 | Setting | Values | Default |
 | --- | --- | --- |
 | Mute all wallpapers | On, Off | Off |
-| When windows cover the desktop | **Pause**, **Keep running** | Pause |
+| When windows cover the desktop | **Pause**, **Mute**, **Reduce volume**, **Keep running**; Reduce volume uses the level of **Reduce volume to** | Pause |
 | When another app plays sound | **Keep running**, **Reduce volume**, **Mute**, **Pause**; Reduce volume plays wallpapers at **0%** to **100%** of their own volume | Keep running, 30% |
 | When another app is in front | **Keep running**, **Mute**, **Pause**, **Pause on battery** | Keep running |
+| Hide windows for Screen Time | On, Off | Off |
 | When displays sleep | **Pause**, **Stop (free memory)** | Pause |
 | When the Mac is inactive | **Keep running**, **Pause**, **Stop (free memory)**; inactive after **5**, **10**, **15** or **30 minutes** or **1 hour** without input | Keep running, 10 minutes |
 | Only play on the display I’m using | On, Off; shown with two or more displays | Off |
@@ -531,6 +585,40 @@ leaves the wallpaper animating in the gaps. `WallpaperCoverageProbes` measures t
 with one fully transparent, mouse-transparent window per display just above the
 wallpaper; see [architecture](../architecture.md#desktop-wallpaper-windows-and-private-api-handling).
 
+**Mute** and **Reduce volume** keep the wallpaper animating in the gaps, as **Keep
+running** does, and change only its sound: **Mute** silences every wallpaper and
+**Reduce volume** plays each at the share of its own volume set by **Reduce volume
+to**, the one level **When another app plays sound** uses too. Choosing **Reduce
+volume** here shows that slider under this row, or under the other-app row when only
+that one chose it; when both turn wallpapers down at once they play at that level, not
+at the level of the level. Wallpaper sound is one channel for every display (the
+bridge's mute flag and gain), so these act only once windows cover the working area of
+every display whose wallpaper is in view: a wallpaper on screen and not paused for
+another reason, such as a full-screen app or **Only play on the display I’m using**.
+With one display that is simply a covered desktop; with two, covering one leaves the
+sound alone while the other's wallpaper is still in view, even when the sound comes
+from the covered one's wallpaper. Like a pause, the sound changes after the
+one-second settle and comes back the moment any of those working areas shows again.
+While no wallpaper is in view at all, the last decision stands, so leaving a
+full-screen app for the same covered desktop brings no second of sound first. Changing
+the choice while the desktop is covered prevents a full-volume burst: switching from
+**Pause** to **Mute** or **Reduce volume** applies the sound setting before resuming
+any already-paused wallpaper, without another settle, even if another display only
+just became covered. The same ordering applies when a display reconnects with a
+retained pause or an unacknowledged resume. This still requires every wallpaper in
+view to be covered. A refused sound setting leaves the paused wallpapers paused until it is applied.
+**Mute** to **Reduce volume** sets the level
+before it lifts the mute, and **Mute** or **Reduce volume** to
+**Pause** keeps the wallpapers silent while the covered display waits out the settle,
+until the desktop shows again; **Keep running** gives the sound back at once. They
+compose with the other reasons to mute or turn down as **Reduce volume** below does:
+**Mute all wallpapers**, a mute rule or a Focus filter still silences a wallpaper that
+is turned down, and nothing rewrites a wallpaper's saved volume or mute. A
+[backup](backup-restore.md) carries the choice, and **Reset all settings** puts it back
+on **Pause**. Whether the sound is heard to change on a real output has not been
+checked by a test: the tests follow the decision to the policy's mute and gain
+channels (`PlaybackPolicyCompositionTests`).
+
 **Only play on the display I’m using** is for a Mac with two or more displays. The
 display the pointer is on keeps playing; every other display pauses once the pointer
 has been away from it for 3 seconds, and resumes the moment the pointer returns, so
@@ -574,7 +662,7 @@ wallpaper and does not change the user's own Play/Pause.
 
 **Reduce volume** keeps wallpapers playing and turns them down while another app
 plays sound. Choosing it shows **Reduce volume to**, a slider from 0% to 100%
-(default 30%): each wallpaper plays at that share of its own saved volume, so one
+(default 30%) shared with **When windows cover the desktop** (above): each wallpaper plays at that share of its own saved volume, so one
 saved at 80% plays at 40% with the slider at 50%, and it returns to its own volume
 when the other sound ends. The level is a gain the bridge multiplies every saved
 volume by (`set_audio_gain`, from `PlaybackPreferences.otherAudioVolume`). It is
@@ -588,9 +676,9 @@ not Web Audio, which only **Mute** silences
 ([Page sound](web-wallpapers.md#page-sound)); at 0% the page is muted, as it is at
 zero volume. It does not stand in for a mute: **Mute all wallpapers**, a mute app
 rule and a Focus filter still silence a wallpaper that is turned down, and when they
-end it is still turned down for as long as the other sound lasts. Only this row
-offers it; **When another app is in front** and the app rules mute or pause as
-before. A [backup](backup-restore.md) carries the choice and the level, and **Reset
+end it is still turned down for as long as the other sound lasts. Only this row and
+**When windows cover the desktop** offer it; **When another app is in front** and the
+app rules mute or pause as before. A [backup](backup-restore.md) carries the choice and the level, and **Reset
 all settings** puts them back on **Keep running** and 30%. Whether the lower volume
 is heard as expected on a real output has not been checked by a test: the tests
 follow the gain to the engine's volume call and to the web and video descriptors.
@@ -656,11 +744,37 @@ apps**. A paused wallpaper draws nothing, so for the time another app is in fron
 saves the wallpaper's whole cost: headless, at 60 fps on the 3456x2234@2 built-in panel of an M5
 Pro, two ordinary scenes (3802900973 and 3413921910) drew 1.6 and 2.3 W of GPU power
 (`perf_bench.py cost`), to which WindowServer adds its share for presenting them
-([power benchmarking](../testing/power-benchmark.md#windowservers-share)). How much battery
+(power benchmarking). How much battery
 that keeps depends on the wallpaper and on how much of the time other apps are in front.
 
+**Hide windows for Screen Time** withdraws every desktop-level window the app owns
+(scene, web, video, span, Space replica, coverage probe, desktop widget and notch-mask
+windows) whenever another app is in front or any global rule pauses or stops
+wallpapers, instead of leaving paused windows ordered on screen. Because macOS Screen
+Time attributes app usage whenever an app keeps an on-screen window — including
+desktop-level windows, especially on multi-display setups where one screen remains
+exposed — withdrawing those windows lets macOS stop counting WallpaperMachine while you
+work in other apps or step away. When **Use the wallpaper as the macOS desktop picture**
+is on (the default), the static macOS desktop picture stays visible behind the withdrawn
+windows; clicking the desktop brings Finder to the front and orders the live windows
+back without reloading. If **Use the wallpaper as the macOS desktop picture** is off,
+the row notes that macOS shows the system wallpaper while windows are hidden. The switch
+is off by default, carried in backups, reset by **Reset all settings**, and configured in
+Nix via `settings.playback.hideWindowsForScreenTime`.
+
 **Stop** on display sleep frees renderer memory. The wallpaper is reloaded when the
-display wakes. **Pause** keeps it loaded.
+display wakes. **Pause** keeps it loaded. In both modes — and whenever the Mac sleeps,
+the screen locks or another user takes the console — the app also withdraws all desktop
+windows, coverage probes, desktop widgets and notch masks for the duration of the
+unattended state and restores them on wake, unlock or return to the console.
+`WallpaperPresentationPolicy` checks `DisplayPowerProbe` on startup, wake, screen-list
+changes and lock/unlock transitions so a missed display-sleep or wake notification on
+external monitors does not leave hidden windows stuck in the wrong state. Removing
+coverage probes whenever presentation is globally unloaded or desktop windows are hidden
+ensures no transparent probe window remains on screen during sleep or stop. Note that on
+newer macOS versions, active `AVPlayer` playback while the live video desktop is visible
+may still be reported by macOS's own media usage tracking; pausing or hiding windows
+stops playback too.
 
 **When the Mac is inactive** pauses or stops every wallpaper once the Mac has had no
 keyboard, mouse or trackpad input for the time chosen under **Inactive after**, and
@@ -673,9 +787,8 @@ post into the session too. Reading it needs no permission. **Pause** keeps the l
 the wallpapers and reloads them at the next input, as the other Stop choices do. Like
 the other conditions of the Mac it never changes your own Play/Pause, a playlist
 change that falls due meanwhile waits for the wallpapers to play again
-([Playlists](playlists.md#when-a-change-happens)), and an inactive Mac does not count
-as nobody being at it, so an automatic update still waits for the displays to sleep or
-the session to lock ([Updates](updates.md#automatic-updates)). The row adds `In effect
+([Playlists](playlists.md#when-a-change-happens)). Inactivity never triggers a software
+update ([Updates](updates.md#automatic-updates)). The row adds `In effect
 now. Wallpapers are paused.` (or stopped) while the rule holds, and Quick Settings' **On
 battery** module names it as it names the other conditions below.
 
@@ -836,16 +949,21 @@ is never saved, a restart begins without one, and nothing is polled for it (the
 conditions are observed as above).
 
 - **It only lowers.** The frame-rate ceiling is the lowest of your global cap and the
-  profile's rate, and with a condition holding the render scale is the lower of your
-  saved scale and the profile's, so a cap or scale you already set below the profile
-  stays where it is. When a condition and the battery profile hold together, the
-  stricter rule wins and quality never rises. On battery alone the profile's scale
-  is used as it is, as it always was, so a saved scale lower than the profile's is
-  raised to it there; that difference from the conditions was left as it is.
-- **Heat escalates.** Serious reduces. Critical reduces and also pauses the
-  wallpapers, because reducing is no longer enough; choosing Reduced quality is not
-  a promise never to pause, and the row's note says so. The fair ("warm") state is
-  ignored, as it is for **Pause** and **Stop**, which act from serious.
+  profile's rate, and both on battery and while a reduced-quality condition holds the
+  render scale is the lower of your saved scale and the profile's (`preferred.min(profile)`),
+  so unplugging power or triggering a condition never raises a cap or scale you already set
+  below the profile. When a condition and the battery profile hold together, the stricter
+  rule wins and quality never rises.
+- **Heat escalates and holds before recovering.** Serious reduces. Critical reduces and
+  also pauses the wallpapers, because reducing is no longer enough; choosing Reduced quality
+  is not a promise never to pause, and the row's note says so. The fair ("warm") state is
+  ignored on entry, as it is for **Pause** and **Stop**, which act from serious. Entering
+  elevated heat throttling is immediate, while leaving it uses an asymmetric 45-second
+  recovery hold window: once the thermal state drops from serious/critical to fair/nominal,
+  the heat rule stays engaged until the Mac stays below serious continuously for 45 seconds
+  (any spike back to serious or critical cancels the pending recovery). Cooling from
+  critical to serious or below still lifts the critical-heat pause immediately while keeping
+  Reduced quality held through the recovery window.
 - **It follows the cause.** **Effective now**, the **Reduced quality** line and Quick
   Settings' Quality and On battery modules name the cause (heat, Low Power Mode, a
   low battery or the battery, in that order when several hold), and the frame-rate
@@ -853,12 +971,14 @@ conditions are observed as above).
   frame rate whichever reason lowered it, names that reason and opens Playback &
   Power rather than Performance.
 - **Cost.** Each change of the render scale rebuilds a scene's render graph, the
-  same cost as unplugging the Mac with **On battery** set to Reduced quality, and
-  there is no hold-down: a Mac whose thermal state flaps at the serious boundary
-  would pay it each time, which is not measured. A Web wallpaper drawing at the full
-  refresh of a display above 60 Hz pays more: its cadence is fixed when the page is
-  created, so the lower rate reloads the page, with the loss of what it kept in
-  memory, and the end of the request reloads it again
+  same cost as unplugging the Mac with **On battery** set to Reduced quality. The
+  45-second asymmetric thermal recovery hold window keeps a Mac hovering around the
+  serious thermal boundary from flapping across it and paying repeated render-graph
+  rebuilds or page reloads; the hold uses a single one-shot timer only while cooling
+  down, with zero per-frame work. A Web wallpaper drawing at the full
+  refresh of a display above 60 Hz pays more when a rate change crosses that refresh:
+  its cadence is fixed when the page is created, so the lower rate reloads the page,
+  with the loss of what it kept in memory, and the end of the request reloads it again
   ([frame rate](web-wallpapers.md#runtime-shape)). Nothing is added per frame.
 - **Saving.** The renderer's half was measured headlessly (`perf_bench.py cost`, the
   default profile of 30 fps and 75 % against 60 fps and 100 %, as a `--variant` setting
@@ -866,10 +986,10 @@ conditions are observed as above).
   built-in panel of an M5 Pro): the GPU power of 3802900973 fell from 1.60 to 0.41 W and
   that of 3413921910 from 2.27 to 0.56 W, about three quarters, and the app's CPU power
   about halved. It is a quality tier, not an equal-quality saving
-  ([comparison rules](../testing/power-benchmark.md#comparison-rules)). WindowServer's
+  (comparison rules). WindowServer's
   share, which follows the
   present rate, and the desktop as a whole need an authorized desktop session
-  ([condition matrix](../testing/power-benchmark.md#condition-matrix)).
+  (condition matrix).
   Whether a change made while the Mac is locked behaves as intended has not been
   exercised on a Mac.
 
@@ -992,7 +1112,17 @@ heard from one member (`MirrorAudioOwnership`, the rule [web pages](web-wallpape
 the source while it is in sight and not paused or muted, otherwise the lowest-numbered mirror that
 is, at that display's own volume. The others play silently, so the sound is never heard twice,
 and a covered source hands the sound to a mirror still in sight. The same clip chosen for two
-independent displays is two wallpapers, and both are heard.
+independent displays is two wallpapers, and both are heard unless one is muted or
+its volume is zero. In **Settings → Displays**, an independent display's **Volume**
+and **Mute audio** are saved for that wallpaper on that display, so using the same
+wallpaper on another independent display does not link their sound controls.
+These choices are restored when that wallpaper is applied again. With no saved
+display choice, each field inherits the wallpaper's own default; an explicit
+unmuted choice or zero volume is still a choice. The inspector and menu bar panel
+edit those wallpaper defaults. **Mute all wallpapers** and playback rules compose
+their temporary mute or volume reduction over the resolved per-display sound
+without changing any saved value. Scene, web and plain-video wallpapers use the
+same resolution; mirror displays keep their own existing sound settings.
 
 A plain video that cannot be heard does not decode its sound at all ([below](#background-work-only-while-it-has-a-consumer)):
 one that is muted or at volume 0, muted by **Mute all wallpapers** or a rule (another app in front,
@@ -1085,7 +1215,7 @@ made and whether it is a clone or a full copy.
 **WebM and Matroska.** AVFoundation does not open them, so the desktop plays them with
 `WebMPlayer` (`Shared/WebMPlayer.swift`) in a window of its own (`WebMVideoWallpaperWindow`,
 `MWEWebMVideoDesktopWindow`). The project's own Matroska reader (see
-[container readers](../container-readers.md)) hands compressed samples to an
+container readers) hands compressed samples to an
 `AVSampleBufferDisplayLayer`, and the system decodes and shows them (VP9 through
 VideoToolbox's supplemental decoder), so the process does no per-frame work beyond feeding
 the next sample when the renderer asks for it. The picture and the sound run on one
@@ -1133,8 +1263,9 @@ change nothing is observed.
 
 Playback honours the wallpaper's scaling mode and scale factor by the renderer's own
 layout rule, so a clip sits where the scene engine used to put it: **Fill**,
-**Fit** and **Stretch** scale it to the display, **Fit with blurred backdrop** places
-it as Fit but keeps Fit's black bars, because the native player has no blurred fill
+**Fit** and **Stretch** scale it to the display, **Fit with blurred backdrop** and
+**Fill with blurred backdrop** place it as Fit or Fill respectively and keep black bars
+where the picture leaves room, because the native player has no blurred fill
 (the inspector says so; a mirror of a natively played display gets the same bars and
 no note), **Original size** shows one video
 pixel per point (a 1920x1080 clip covers 1920x1080 points of a Retina display, not
@@ -1152,7 +1283,7 @@ position the app publishes ([lock screen](lock-screen.md#plain-video-wallpapers)
 A mirror is centred. One known difference:
 the players apply a clip's pixel aspect ratio to the picture's size (the scene
 engine ignored it), so an anamorphic clip is laid out by its displayed size. Layer placement is in `NativeVideoLayout`; its expected rectangles come from
-the renderer's own layout code (see [coverage](../testing/coverage.md#nativevideo)).
+the renderer's own layout code (see coverage).
 How a very large factor affects composition cost on a real display has not been
 measured.
 
@@ -1378,8 +1509,8 @@ It applies only to an SDR scene at Display resolution with a zoom of 1 or more, 
 Fill or Original size, and only when the scene is not upscaled by
 [MetalFX](#metalfx-upscaling): MetalFX would upscale the visible part on another grid
 than the whole layout's, and its filter reads across that part's edge, so a scene it
-upscales keeps drawing its whole layout. Fit, Stretch and Fit with blurred backdrop
-show the whole canvas and are untouched; an HDR scene is already drawn over the
+upscales keeps drawing its whole layout. Fit, Stretch, Fit with blurred backdrop and Fill
+with blurred backdrop keep drawing the whole canvas and are untouched; an HDR scene is already drawn over the
 display's own rectangle. A scene whose layout cannot be cut on the grid of its
 screen-sized buffers (a quarter-size bloom buffer needs cuts at multiples of 4; a
 mip-mapped one, or a layout that is not a multiple of that grid, cannot be cut) is
@@ -1403,7 +1534,7 @@ frame. A screen-space effect that reaches across the edge of the screen (bloom, 
 now stops at that edge, as in Wallpaper Engine; near the edges the picture comes about
 0.4% closer to Wallpaper Engine's own frame. No power measurement has been taken.
 `WALLPAPER_MACHINE_SDR_FRAMING=1` or `=0` overrides the setting either way for a
-comparison in one build ([power benchmark](../testing/power-benchmark.md#ab-comparison-entry-points)).
+comparison in one build (power benchmark).
 
 ## Background work only while it has a consumer
 
@@ -1423,7 +1554,7 @@ nothing could see or hear.
   restarts the output without reopening the clip. A WebM clip that opens silent may decode
   its first audio buffers before the host's mute reaches it. No power measurement has been
   taken; `WALLPAPER_MACHINE_MUTED_VIDEO_AUDIO=1` restores the old behaviour for a comparison
-  ([power benchmark](../testing/power-benchmark.md#ab-comparison-entry-points)).
+  (power benchmark).
 - **System audio capture.** Runs only for a presenting wallpaper that actually reads
   the sound; see [audio response](audio-response.md). A wallpaper that reads audio
   still runs the tap, and no drop in coreaudiod cost is claimed for it.
@@ -1487,12 +1618,12 @@ nothing could see or hear.
   begins, including the one read a sleep, wake, session or unlock notice arms
   ([Playback](#playback)). No power saving is claimed.
 - **Renderer counters.** They count only inside a bounded window: a
-  [diagnostic window](../testing/power-benchmark.md#runtime-counters) asked for
+  diagnostic window asked for
   through the environment, or, when **Send performance data** is on, one 60 s
   [frame window](telemetry.md#frame-windows) every four hours. Outside one, each
   counted event costs one relaxed atomic load.
 
 The regression coverage for these is in
-[renderer verification](../testing/renderer.md#regression-areas-that-must-stay-covered).
+renderer verification.
 Those tests prove the work stopped; they are not power measurements, which still
-need the matched conditions in [power benchmarking](../testing/power-benchmark.md).
+need the matched conditions in power benchmarking.

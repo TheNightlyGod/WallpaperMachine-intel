@@ -8,11 +8,20 @@ import SwiftUI
 /// `ControlPanelView` puts there.
 struct PanelRootView: View {
   @Environment(PanelController.self) private var controller
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   var body: some View {
     PanelWindowContent()
-      .panelTheme(theme: controller.theme, locale: PanelLocale.shared)
+      .panelTheme(
+        theme: controller.theme, locale: PanelLocale.shared,
+        isFullScreen: controller.presentation.isFullScreen)
       .environment(\.panelIsVisible, controller.presentation.isVisible)
+      .onChange(of: controller.presentation.isFullScreen, initial: true) { _, isFullScreen in
+        guard let window = controller.presentation.window else { return }
+        ControlPanelWindow.applyWindowStyle(
+          controller.theme.preferences.windowStyle, to: window,
+          reduceTransparency: reduceTransparency, isFullScreen: isFullScreen)
+      }
   }
 }
 
@@ -30,6 +39,13 @@ private struct PanelWindowContent: View {
     return controller.navigation.settingsSectionToken
   }
 
+  /// Counts the wallpaper-inspector reveals the app asked for (the menu bar panel's artwork/title
+  /// click), which arrive through the navigation model from outside the window.
+  private var wallpaperRevealToken: UInt64 {
+    let _ = controller.revisions.navigation
+    return controller.navigation.wallpaperRevealToken
+  }
+
   var body: some View {
     let shell = controller.shell
     VStack(spacing: 0) {
@@ -38,6 +54,11 @@ private struct PanelWindowContent: View {
         SeasonHorizon(season: season).frame(height: SeasonHorizon.groundHeight)
       }
       NowPlayingBar()
+    }
+    .background {
+      WindowGlassBackdrop(
+        presentation: controller.presentation, settledPoster: controller.store.settledDesktopPoster
+      ).ignoresSafeArea()
     }
     // Command-F belongs to the page, not to what has the keyboard, so it is bound out here.
     .background { FindShortcut() }
@@ -59,6 +80,7 @@ private struct PanelWindowContent: View {
     // A popover belongs to the page it was opened on.
     .onChange(of: shell.selection, initial: true) { shell.closePopover() }
     .onChange(of: revealToken, initial: true) { controller.settings.adoptReveal() }
+    .onChange(of: wallpaperRevealToken, initial: true) { controller.shell.adoptWallpaperReveal() }
     // Escape, for what the shell owns; a name field and a popover handle their own first.
     .onExitCommand { shell.handleEscape() }
   }

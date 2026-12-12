@@ -27,7 +27,6 @@ constexpr uint32_t kHopSize = kWindowSize;
 constexpr size_t kInterleavedChannels = 2u;
 constexpr size_t kMaxRetainedMonoFrames = static_cast<size_t>(kAnalysisSampleRate) * 2u;
 constexpr auto kSnapshotStaleAfter = std::chrono::milliseconds(250);
-constexpr float kSnapshotSignalFloor = 0.0001f;
 constexpr float kPcmSignalFloor = 0.00005f;
 
 struct AudioResponseState
@@ -131,10 +130,18 @@ float Sanitize(float sample)
     return std::isfinite(sample) ? std::clamp(sample, -1.0f, 1.0f) : 0.0f;
 }
 
+template<size_t N>
+bool AnyNonZero(const std::array<float, N>& bands)
+{
+    return std::any_of(bands.begin(), bands.end(), [](float v) { return v != 0.0f; });
+}
+
 bool HasSnapshotSignalLocked()
 {
-    const auto& bands = g_state.snapshot.average64;
-    return std::any_of(bands.begin(), bands.end(), [](float v) { return v > kSnapshotSignalFloor; });
+    const auto& s = g_state.snapshot;
+    return AnyNonZero(s.left64) || AnyNonZero(s.right64) || AnyNonZero(s.average64) ||
+           AnyNonZero(s.left32) || AnyNonZero(s.right32) || AnyNonZero(s.average32) ||
+           AnyNonZero(s.left16) || AnyNonZero(s.right16) || AnyNonZero(s.average16);
 }
 
 bool NeverSubmittedLocked()
@@ -160,9 +167,12 @@ bool AnalyzeNextBlock(std::unique_lock<std::mutex>& lock, const std::stop_token&
         std::copy_n(g_state.fifo_right.begin() + begin, kWindowSize, right.begin());
     }
     DropOldestFramesLocked(kHopSize);
+    // Preserve previous spectrum bands so exponential smoothing (when enabled)
+    // blends continuously across 30 Hz blocks; silent blocks and staleness
+    // clear this snapshot to zero.
+    AudioSpectrumSnapshot analysed = g_state.snapshot;
 
     lock.unlock();
-    AudioSpectrumSnapshot analysed {};
     const bool silent = BlockIsSilent(left.data()) && (!stereo || BlockIsSilent(right.data()));
     if (silent) {
         ClearAudioResponseSnapshot(&analysed);
@@ -208,6 +218,8 @@ void WorkerMain(std::stop_token stop_token)
             ClearFifosLocked();
             if (g_state.snapshot.generation > 0u && HasSnapshotSignalLocked()) {
                 PublishSilenceLocked();
+            } else {
+                ClearAudioResponseSnapshot(&g_state.snapshot);
             }
             g_state.last_submit_time = Clock::time_point {};
             continue;
@@ -297,6 +309,7 @@ bool SubmitValidatedFrames(
     const auto now = std::chrono::steady_clock::now();
     if (!NeverSubmittedLocked() && now - g_state.last_submit_time >= kSnapshotStaleAfter) {
         ClearFifosLocked();
+        ClearAudioResponseSnapshot(&g_state.snapshot);
     }
     AppendFramesLocked(pcm_frames, frame_count, stereo);
     g_state.last_submit_time = now;
@@ -336,6 +349,57 @@ bool SubmitAudioFrames(
         sample_rate, frame_count, pcm_frames, static_cast<size_t>(frame_count), true);
 }
 
+bool SubmitAudioSpectrumSnapshot(
+    const float* bands,
+    size_t band_count,
+    bool stereo,
+    std::string* error)
+{
+    const auto fail = [error](const char* message) {
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    if (bands == nullptr) {
+        return fail("audio spectrum bands must not be null");
+    }
+    if (band_count < kAudioSpectrumFullBandCount) {
+        return fail("audio spectrum bands must hold at least 224 values");
+    }
+    const auto sanitize_level = [](float value) {
+        return (std::isfinite(value) && value > 0.0f) ? value : 0.0f;
+    };
+    const auto fill_resolution = [&sanitize_level, stereo](
+        const float* left_in, const float* right_in, auto& left_out, auto& right_out, auto& avg_out) {
+        for (size_t i = 0; i < left_out.size(); ++i) {
+            const float l = sanitize_level(left_in[i]);
+            const float r = stereo ? sanitize_level(right_in[i]) : l;
+            left_out[i]  = l;
+            right_out[i] = r;
+            avg_out[i]   = 0.5f * (l + r);
+        }
+    };
+
+    AudioSpectrumSnapshot next {};
+    next.sample_rate = kAnalysisSampleRate;
+    next.stereo      = stereo;
+    fill_resolution(bands, bands + 64, next.left64, next.right64, next.average64);
+    fill_resolution(bands + 128, bands + 160, next.left32, next.right32, next.average32);
+    fill_resolution(bands + 192, bands + 208, next.left16, next.right16, next.average16);
+
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    EnsureWorkerStartedLocked();
+    ClearFifosLocked();
+    next.generation             = g_state.snapshot.generation + 1u;
+    next.last_submit_sample_rate = g_state.snapshot.last_submit_sample_rate;
+    next.accepted_frame_count   = g_state.snapshot.accepted_frame_count;
+    g_state.snapshot            = next;
+    g_state.last_submit_time    = std::chrono::steady_clock::now();
+    g_state.condition.notify_all();
+    return true;
+}
+
 AudioSpectrumSnapshot CurrentAudioSpectrumSnapshot()
 {
     std::lock_guard<std::mutex> lock(g_state.mutex);
@@ -351,6 +415,7 @@ bool CurrentAudioSpectrumIsStereo()
 void ResetAudioResponseServiceForTesting()
 {
     StopWorker();
+    SetAudioResponseTuning(AudioResponseTuning {});
     std::lock_guard<std::mutex> lock(g_state.mutex);
     ClearFifosLocked();
     g_state.fifo_stereo = false;

@@ -11,6 +11,7 @@ struct DisplaysSettingsSection: View {
   // MARK: Groups
 
   static let card = SettingsItem.Group("display-card")
+  static let span = SettingsItem.Group("span", title: "Multi-display span")
   static let layouts = SettingsItem.Group("layouts", title: "Display layouts")
   static let plans = SettingsItem.Group("plans", title: "Saved playlists")
   static let solar = SettingsItem.Group("solar", title: "Sunrise and sunset")
@@ -39,7 +40,10 @@ struct DisplaysSettingsSection: View {
     keywords: [
       "Desktop \(1)", "Keeps the current wallpaper", "Keep the current wallpaper", "Unavailable desktop",
       "Spaces", "Refresh Spaces",
-      "Turning it on replaces this display’s automatic wallpaper selection.",
+      "Follows time schedule", "Follows system appearance",
+      "Follow time schedule", "Follow system appearance",
+      "Desktops without a chosen wallpaper follow this display’s automatic wallpaper selection.",
+      "Desktops without a chosen wallpaper will keep following your automatic wallpaper selection.",
     ])
 
   // The playlist
@@ -59,14 +63,49 @@ struct DisplaysSettingsSection: View {
   static let playlistSource = SettingsItem(
     id: "displays.playlist-source", section: .displays, inside: playlist, title: "Wallpapers",
     keywords: [
-      "All wallpapers", "Favorites", "This display’s list (\(0))", "Collections",
+      "All wallpapers", "Favorites", "This display’s list (\(0))", "Smart playlist", "Collections",
       "A collection that no longer exists",
       "The collection this rotation used was deleted, so it plays nothing until you choose another source.",
       "Collections you make in Installed appear here too.",
     ])
+  static let playlistSmartTypes = SettingsItem(
+    id: "displays.playlist-smart-types", section: .displays, inside: playlist, title: "Types",
+    note: "Leave all unselected to include every wallpaper type.",
+    keywords: ["Scene", "Video", "Web", "Still image"])
+  static let playlistSmartRequiredTags = SettingsItem(
+    id: "displays.playlist-smart-required-tags", section: .displays, inside: playlist,
+    title: "Must have tags",
+    note: "Matches both wallpaper tags and your custom tags.")
+  static let playlistSmartExcludedTags = SettingsItem(
+    id: "displays.playlist-smart-excluded-tags", section: .displays, inside: playlist,
+    title: "Exclude tags")
+  static let playlistSmartRating = SettingsItem(
+    id: "displays.playlist-smart-rating", section: .displays, inside: playlist,
+    title: "Minimum rating",
+    keywords: ["Any", "At least 1 star", "5 stars"])
+  static let playlistSmartEnergy = SettingsItem(
+    id: "displays.playlist-smart-energy", section: .displays, inside: playlist,
+    title: "Maximum energy",
+    note: "Only wallpapers with a recorded energy rating match an energy limit.",
+    keywords: ["Any", "Low only", "Low & Medium"])
+  static let playlistSmartFavorites = SettingsItem(
+    id: "displays.playlist-smart-favorites", section: .displays, inside: playlist,
+    title: "Favorites only")
+  static let playlistSmartExcludeMature = SettingsItem(
+    id: "displays.playlist-smart-exclude-mature", section: .displays, inside: playlist,
+    title: "Exclude mature")
   static let playlistOrder = SettingsItem(
     id: "displays.playlist-order", section: .displays, inside: playlist, title: "Order",
     keywords: ["In order", "Shuffle"])
+  static let playlistPreferHigherRated = SettingsItem(
+    id: "displays.playlist-prefer-higher-rated", section: .displays, inside: playlist,
+    title: "Prefer higher-rated wallpapers",
+    note: "Pick 4- and 5-star wallpapers more often when shuffling.")
+  static let playlistSkipRecent = SettingsItem(
+    id: "displays.playlist-skip-recent", section: .displays, inside: playlist,
+    title: "Skip recently used",
+    note: "Avoid wallpapers shown within this period. If all candidates were used recently, the full pool is used.",
+    keywords: ["Off", "1 day", "\(3) days", "\(7) days", "\(30) days"])
   static let playlistInterval = SettingsItem(
     id: "displays.playlist-interval", section: .displays, inside: playlist, title: "How often",
     keywords: [
@@ -164,14 +203,25 @@ struct DisplaysSettingsSection: View {
       "Sunrise", "Sunset", "Time", "Offset in minutes",
       "Negative offsets run before the sun event; positive offsets run after it. Set your location below.",
     ])
+  static let automationBattery = SettingsItem(
+    id: "displays.automation-battery", section: .displays, inside: automation,
+    title: "On battery",
+    note:
+      "Temporarily overrides this display’s wallpaper while on battery and restores it on power. Overrides the all-displays battery wallpaper.",
+    keywords: [
+      "Leave as it is", "Follow all-displays setting", "Use wallpaper", "Use saved playlist",
+      "Temporarily overrides this display’s wallpaper while on battery and restores it on power. Currently follows the all-displays battery wallpaper.",
+    ])
   static let automationFooter = SettingsItem(
     id: "displays.automation-footer", section: .displays, inside: automation,
     title: "Open Focus Settings…",
     note:
-      "Choosing a wallpaper stops this display’s playlist. Choosing a saved playlist starts that plan. Focus choices temporarily override these rules.",
+      "Choosing a wallpaper stops this display’s playlist. Choosing a saved playlist starts that plan. Focus filters, app rules and battery choices temporarily override these rules and restore them afterwards.",
     keywords: [
       "Refresh Spaces", "Retry automatic change",
       "A Focus filter is active for this display. Manual choices remain available.",
+      "An app rule is temporarily overriding this display’s wallpaper. Manual choices remain available.",
+      "The battery wallpaper override is active for this display. Manual choices remain available.",
     ])
 
   // Playback and scaling
@@ -180,9 +230,15 @@ struct DisplaysSettingsSection: View {
     keywords: ["Choose a wallpaper to adjust playback."])
   static let scaling = SettingsItem(
     id: "displays.scaling", section: .displays, inside: playback, title: "Scaling",
-    keywords: ["No scaling", "Stretch", "Match", "Fill"])
-  static let scaleFactor = SettingsItem(
-    id: "displays.scale-factor", section: .displays, inside: playback, title: "Scale factor")
+    keywords: [
+      "No scaling", "Stretch", "Match", "Match with blurred backdrop", "Fill",
+      "Fill with blurred backdrop",
+    ])
+  static let scale = SettingsItem(
+    id: "displays.scale", section: .displays, inside: playback, title: "Scale",
+    note:
+      "Zooms the wallpaper after scaling: 1 keeps its size, more than 1 enlarges it and crops what no longer fits, less than 1 shrinks it.",
+    keywords: ["Scale factor", "Scale percentage", "Zoom"])
   static let frameRate = SettingsItem(
     id: "displays.frame-rate", section: .displays, inside: playback, title: "Frame rate",
     keywords: [
@@ -197,12 +253,22 @@ struct DisplaysSettingsSection: View {
 
   // MARK: Page-level groups
 
+  static let spanEnabled = SettingsItem(
+    id: "displays.span-enabled", section: .displays, group: span, title: "Span across displays",
+    note: "Stretch a single video or still-image wallpaper seamlessly across connected displays.",
+    keywords: [
+      "Multi-display span",
+      "Multi-display span applies to video and still-image wallpapers only. Active scene wallpapers stay in their per-display mode.",
+      "Multi-display span applies to video and still-image wallpapers only. Active web wallpapers stay in their per-display mode.",
+      "Apply the same video or still-image wallpaper to multiple displays, or mirror a display, to span it across screens.",
+    ])
+
   static let layoutsSave = SettingsItem(
     id: "displays.layouts-save", section: .displays, group: layouts, title: "Save current layout…",
     note:
       "Save wallpaper choices for enabled independent displays. Empty and mirrored displays are left out. Playlists, automatic rules, properties and scaling are not saved in a layout.",
     keywords: [
-      "Layout name", "Apply", "Rename…", "Delete…",
+      "Layout name", "Apply", "Rename…", "Delete…", "Apply automatically when connected", "Auto-apply",
       "No saved layouts yet. Arrange your wallpapers, then save the layout.",
       "The limit of \(64) layouts is reached. Delete one before saving another.",
     ])
@@ -236,14 +302,17 @@ struct DisplaysSettingsSection: View {
   /// The page's order.
   static let items: [SettingsItem] = [
     refresh, enable, mode, mirrorSource, wallpaper, desktops,
-    playlist, playlistMode, playlistHeld, playlistSource, playlistOrder, playlistInterval,
+    playlist, playlistMode, playlistHeld, playlistSource,
+    playlistSmartTypes, playlistSmartRequiredTags, playlistSmartExcludedTags,
+    playlistSmartRating, playlistSmartEnergy, playlistSmartFavorites, playlistSmartExcludeMature,
+    playlistOrder, playlistPreferHigherRated, playlistSkipRecent, playlistInterval,
     playlistCustom, playlistClipEnd, playlistNext, playlistList, playlistSkipped, playlistDay, playlistDayStart,
     playlistNight, playlistNightStart, playlistSwitch, playlistPlan,
     transfer, transferPeer,
     automation, automationMode, automationLight, automationDark,
-    automationSchedule, automationFooter,
-    playback, scaling, scaleFactor, frameRate, mute, volume,
-    layoutsSave, plansList, solarIntro, solarSource, solarSunrise, solarSunset,
+    automationSchedule, automationBattery, automationFooter,
+    playback, scaling, scale, frameRate, mute, volume,
+    spanEnabled, layoutsSave, plansList, solarIntro, solarSource, solarSunrise, solarSunset,
     solarLongitude, solarActions,
   ]
 
@@ -257,6 +326,9 @@ struct DisplaysSettingsSection: View {
           DisplaysNoDisplays()
         } else {
           ForEach(rows) { DisplaysSettingsCard(display: $0) }
+        }
+        if rows.count >= 2 {
+          DisplaysSpanGroup()
         }
         DisplaysLayoutsGroup()
         DisplaysPlansGroup()

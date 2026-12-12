@@ -18,6 +18,45 @@ enum InspectorWording {
     return parts.joined(separator: " · ")
   }
 
+  static func dateAdded(_ date: Date, locale: Locale? = nil) -> String {
+    date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: locale ?? PanelLocale.shared.locale))
+  }
+
+  /// "3 times · 2 hr 15 min", or "Not used yet" when the wallpaper has no recorded usage.
+  static func usageLine(_ stats: WallpaperUsageStats) -> String {
+    guard stats.hasUsage else { return L("Not used yet") }
+    var parts: [String] = []
+    if stats.useCount > 0 {
+      parts.append(stats.useCount == 1 ? L("1 time") : L("\(stats.useCount) times"))
+    }
+    parts.append(usageDuration(stats.totalSeconds))
+    return parts.joined(separator: " · ")
+  }
+
+  /// Compact active duration for the inspector's Usage row: under a minute, minutes, hours and
+  /// minutes, or days and hours.
+  static func usageDuration(_ seconds: TimeInterval) -> String {
+    let clamped = seconds.isFinite ? max(0, seconds) : 0
+    let totalMinutes = Int(clamped / 60)
+    if totalMinutes == 0 { return L("< 1 min") }
+    if totalMinutes == 1 { return L("1 min") }
+    if totalMinutes < 60 { return L("\(totalMinutes) min") }
+    let totalHours = totalMinutes / 60
+    let remMinutes = totalMinutes % 60
+    if totalHours < 24 {
+      if remMinutes == 0 {
+        return totalHours == 1 ? L("1 hr") : L("\(totalHours) hr")
+      }
+      return L("\(totalHours) hr \(remMinutes) min")
+    }
+    let days = totalHours / 24
+    let remHours = totalHours % 24
+    if remHours == 0 {
+      return days == 1 ? L("1 day") : L("\(days) days")
+    }
+    return days == 1 ? L("1 day \(remHours) hr") : L("\(days) days \(remHours) hr")
+  }
+
   /// The background recorder's rating with the conditions it was measured under: a rating taken on
   /// two displays with no limit says little about one display at 30 fps. The battery sentence is
   /// there only on a Mac with a battery.
@@ -87,9 +126,15 @@ enum InspectorWording {
 
   static func webVolumeStatus(_ volume: InspectorOptions.DeliveryReport.WebOutput.Volume) -> String {
     switch volume {
+    case .mediaAndWebAudio:
+      return L("Volume sets the level of both HTML media elements and Web Audio.")
     case .mediaElements:
       return L(
         "Volume sets the level of the audio and video the page plays through media elements. Sound the page makes with Web Audio does not follow it; only Mute does."
+      )
+    case .webAudioOnly:
+      return L(
+        "Volume sets the level of Web Audio. HTML media volume cannot be changed on this version of macOS."
       )
     case .unavailable: return L("Media volume cannot be changed for this page on this version of macOS.")
     case .unknown: return L("How far Volume reaches is confirmed once the wallpaper is running.")
@@ -163,7 +208,20 @@ enum InspectorWording {
     if warnings > 0 { parts.append(warnings == 1 ? L("1 warning") : L("\(warnings) warnings")) }
     if unknown > 0 { parts.append(unknown == 1 ? L("1 unknown") : L("\(unknown) unknown")) }
     if !parts.isEmpty { return parts.joined(separator: " · ") }
-    return state.checks.isEmpty ? nil : L("No problems found")
+    if state.checks.isEmpty {
+      return state.cachedSummary.map { cachedCompatibilityTitle($0.status) }
+    }
+    return L("No problems found")
+  }
+
+  /// Short status title for a cached post-download / post-import compatibility pre-check badge.
+  static func cachedCompatibilityTitle(_ status: WallpaperCompatibilitySummary.Status) -> String {
+    switch status {
+    case .ok: L("Pre-checked: OK")
+    case .warning: L("Pre-checked: Warning")
+    case .unavailable: L("Pre-checked: Unavailable")
+    case .unknown: L("Pre-checked: Needs runtime check")
+    }
   }
 
   /// The word a screen reader reads for a check's glyph.
@@ -176,18 +234,42 @@ enum InspectorWording {
     }
   }
 
-  /// "Drawn now by metal", with its fallback reason when it has one, or the held-scene sentence when
-  /// Native Metal is the only renderer and could not draw it: nothing draws it, so no backend is named.
-  static func backendLine(_ state: CompatibilityState) -> String? {
+  /// What draws the wallpaper on the target display now, as the Compatibility check card says it.
+  struct BackendLine: Equatable {
+    /// In plain words: Native Metal, the native video player, or only that it plays here; or that
+    /// it is not playing, and why, when the report carries a problem.
+    let text: String
+    /// "Renderer: native_metal", the renderer's own id as a problem report quotes it; nil for a
+    /// scene nothing draws.
+    let detail: String?
+  }
+
+  /// What draws the wallpaper on this display, in words, with the renderer's id beneath; or the
+  /// held-scene sentence when Native Metal is the only renderer and could not draw it: nothing draws
+  /// it, so no renderer is named. Nil until the runtime reports one, including the engine's
+  /// "unknown", which names nothing.
+  ///
+  /// A report with a reason (the bridge's `fallback_reason`) names the renderer that would draw it
+  /// and the problem that stops it: today only a video whose file cannot be found, which nothing
+  /// plays. The line then leads with that problem and never says the wallpaper plays.
+  static func backendLine(_ state: CompatibilityState) -> BackendLine? {
     if let failure = state.failure {
       let sentence = failure.stage.sentence(reason: failure.reason)
-      return sentence.prefix(1).uppercased() + sentence.dropFirst()
+      return BackendLine(text: sentence.prefix(1).uppercased() + sentence.dropFirst(), detail: nil)
     }
-    guard let backend = state.backend else { return nil }
-    if let reason = state.fallbackReason, !reason.isEmpty {
-      return L("Drawn now by \(backend) (fallback: \(reason))")
+    guard let id = state.backend else { return nil }
+    let reason = state.fallbackReason ?? ""
+    let text: String
+    switch SceneBackend(name: id) {
+    case .preparing: return nil
+    case _ where !reason.isEmpty: text = L("Not playing on this display (reason: \(reason)).")
+    case .nativeMetal: text = L("Drawn on this display by Native Metal, the app’s own renderer.")
+    // The bridge's word for a video the native player plays (`RUNNING_BACKEND_NATIVE`).
+    case .other("native"): text = L("Played on this display by the native video player.")
+    // A renderer this build has no words for: said only to play, named in the detail.
+    case .other: text = L("Playing on this display.")
     }
-    return L("Drawn now by \(backend)")
+    return BackendLine(text: text, detail: L("Renderer: \(id)"))
   }
 
   // MARK: Black bars
@@ -260,7 +342,7 @@ enum InspectorWording {
     case .alreadyHidden?: return L("Fill on this display already crops them out.")
     case .implausible?: return L("The bars look too large to be reliable, so nothing is suggested.")
     case nil:
-      guard let mode, mode != .fill else { return nil }
+      guard let mode, mode != .fill, mode != .fillBlurred else { return nil }
       return L(
         "This display uses \(scalingModeName(mode)) scaling. Black bars can be hidden with Fill and a scale factor."
       )
@@ -274,7 +356,31 @@ enum InspectorWording {
     case .match: L("Fit")
     case .fill: L("Fill")
     case .matchBlurred: L("Fit with blurred backdrop")
+    case .fillBlurred: L("Fill with blurred backdrop")
     }
+  }
+
+  // MARK: Displays
+
+  /// The line under a display card's name beside another display (`InspectorPolicy
+  /// .summarizesDisplays`), parts joined by " · ": the scaling mode, with its scale factor when that
+  /// is not 1; the frame rate, or the note of the ceiling that holds the display below it (a choice
+  /// says what overrides it), and none for a clip the native player plays at its own rate. A
+  /// disabled display is Disabled. A value waiting for Apply changes is the card's Not applied mark,
+  /// drawn apart from this line so that cutting the line short never hides it.
+  static func displaySummary(_ display: InspectorOptions.DisplayRow, locale: Locale? = nil) -> String {
+    var parts: [String] = []
+    if display.isEnabled {
+      let mode = scalingModeName(display.scalingMode)
+      parts.append(
+        display.scalingFactor == 1 ? mode : mode + " ×" + factor(display.scalingFactor, locale: locale))
+      if InspectorPolicy.offersFrameRate(for: display) {
+        parts.append(display.frameRateLimit?.note ?? L("\(display.frameRate) fps"))
+      }
+    } else {
+      parts.append(L("Disabled"))
+    }
+    return parts.joined(separator: " · ")
   }
 
   /// The factor the Black bars card may stage, when there is one to set.

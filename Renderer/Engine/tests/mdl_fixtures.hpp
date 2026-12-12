@@ -79,6 +79,7 @@ struct MaskSpec {
 
 struct MeshSpec {
     std::string material { "models/surface.json" };
+    std::vector<std::string> alternateMaterials;
     uint32_t    flag { kPosition };
     // The mesh flag word before the bounding box; bit 2 is followed by one more word (1).
     uint32_t    flagA { 0 };
@@ -132,8 +133,13 @@ inline float streamValue(uint32_t mask, int i, int k) {
     return static_cast<float>(__builtin_ctz(mask)) + 0.1f * static_cast<float>(i) + 0.01f * static_cast<float>(k);
 }
 
-inline void writeMesh(Bytes& b, int version, const MeshSpec& m, Marks* marks = nullptr) {
+inline void writeMeshMaterialPaths(Bytes& b, const MeshSpec& m) {
     b.cstr(m.material);
+    for (const auto& material : m.alternateMaterials) b.cstr(material);
+}
+
+inline void writeMesh(Bytes& b, int version, const MeshSpec& m, Marks* marks = nullptr) {
+    writeMeshMaterialPaths(b, m);
     b.u32(m.flagA);
     if (m.flagA & 2) b.u32(1);
     if (version >= 17) {
@@ -210,7 +216,8 @@ inline Bytes mdlFile(int version, const std::vector<MeshSpec>& meshes,
     Bytes b;
     b.stamp("MDLV", version);
     b.u32(headerFlag ? *headerFlag : (meshes.empty() ? 0 : meshes.front().flag));
-    b.i32(-5).u32(static_cast<uint32_t>(meshes.size()));
+    const uint32_t skinCount = meshes.empty() ? 1 : static_cast<uint32_t>(1 + meshes.front().alternateMaterials.size());
+    b.u32(skinCount).u32(static_cast<uint32_t>(meshes.size()));
     for (const auto& m : meshes) writeMesh(b, version, m, marks);
     return b;
 }
@@ -514,7 +521,8 @@ inline Parsed parse(const Bytes& b) { return parse(b.data()); }
 inline std::unique_ptr<wallpaper::SceneMesh> generate(const wallpaper::WPMdl& mdl,
                                                       bool masks = true) {
     auto mesh = std::make_unique<wallpaper::SceneMesh>();
-    wallpaper::WPMdlParser::GenPuppetMesh(*mesh, mdl, masks);
+    using Parser = wallpaper::WPMdlParser;
+    Parser::GenPuppetMesh(*mesh, mdl, masks ? Parser::MaskDraw::Include : Parser::MaskDraw::Omit);
     return mesh;
 }
 

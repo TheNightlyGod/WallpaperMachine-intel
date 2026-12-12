@@ -26,10 +26,18 @@ struct WorkshopBrowserPage: View {
   private func page(density: WorkshopHeaderDensity) -> some View {
     let model = controller.workshopBrowser
     let browse = controller.workshopBrowse
-    let footer = WorkshopFooterContent.make(browse: browse)
+    let visibleItems = model.visibleItems(in: browse)
+    let activeChips = controller.shell.areFiltersShown ? [] : model.activeFilterChips
+    let footer = WorkshopFooterContent.make(
+      hasItems: !visibleItems.isEmpty, pages: browse.pager.pages)
     return VStack(spacing: 0) {
       WorkshopHeader(density: density)
-      content(browse: browse, model: model)
+      if !activeChips.isEmpty {
+        ActiveFilterChipsBar(
+          chips: activeChips, identifierPrefix: "workshop-active-filters",
+          onClear: { model.clearFilters() })
+      }
+      content(browse: browse, visibleItems: visibleItems, model: model)
       if !footer.isEmpty {
         Divider()
         WorkshopFooter(density: density, content: footer)
@@ -42,14 +50,19 @@ struct WorkshopBrowserPage: View {
   }
 
   @ViewBuilder
-  private func content(browse: WorkshopBrowseState, model: WorkshopBrowserModel) -> some View {
-    if browse.items.isEmpty {
+  private func content(
+    browse: WorkshopBrowseState, visibleItems: [WorkshopItem], model: WorkshopBrowserModel
+  ) -> some View {
+    if visibleItems.isEmpty {
+      let hiddenInstalled =
+        model.filters.hideInstalled && !browse.isLookup ? browse.items.count : 0
       let state = WorkshopEmptyState.make(
-        browse: browse, draftText: model.text, filterCount: model.filterCount)
+        browse: browse, draftText: model.text, filterCount: model.filters.serverFilterCount,
+        allInstalledHiddenCount: hiddenInstalled)
       WorkshopEmptyStateView(state: state, filtersAreOpen: controller.shell.areFiltersShown)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
-      WorkshopGrid(items: browse.items, isLoading: browse.isLoading)
+      WorkshopGrid(items: visibleItems, isLoading: browse.isLoading)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
   }
@@ -58,8 +71,8 @@ struct WorkshopBrowserPage: View {
 // MARK: - Grid
 
 /// The tiles: a lazy grid that fills the width, at least three to a row. It keeps its place across a
-/// closed window, goes back to the top when another list or page opens, and tells the previews which
-/// tiles are on screen.
+/// closed window, goes back to the top when another list or page opens and to where a list was left
+/// when Back brings it back, and tells the previews which tiles are on screen.
 private struct WorkshopGrid: View {
   let items: [WorkshopItem]
   let isLoading: Bool
@@ -79,7 +92,9 @@ private struct WorkshopGrid: View {
   var body: some View {
     let model = controller.workshopBrowser
     let tiles = previewTiles()
-    TileGrid(items, spacing: 14, onActivate: { model.select($0) }) { item in
+    TileGrid(
+      items, spacing: 14, onActivate: { model.select($0) }, onOpen: { model.doubleClick($0) }
+    ) { item in
       WorkshopTileCell(item: item)
     }
     .scrollPosition($position)
@@ -89,7 +104,7 @@ private struct WorkshopGrid: View {
       topInset = metric.inset
       model.scrolled(to: metric.offset)
     }
-    .onChange(of: model.scrollEpoch) { position.scrollTo(edge: .top) }
+    .onChange(of: model.scrollEpoch) { move(to: model.takeScrollTarget() ?? 0) }
     .onChange(of: tiles, initial: true) {
       let pixels = max(16, Int((WorkshopTileCell.pointSize * displayScale).rounded(.up)))
       model.previews.pageChanged(tiles, stillPixels: pixels)
@@ -98,8 +113,7 @@ private struct WorkshopGrid: View {
     .overlay(alignment: .top) {
       // A search that replaces what is on show says so without hiding it.
       if isLoading {
-        ProgressView()
-          .progressViewStyle(.linear)
+        ProgressBar(value: nil)
           .padding(.horizontal, 20)
           .transition(.opacity)
           .accessibilityLabel(Text("Searching Steam Workshop…"))
@@ -124,10 +138,17 @@ private struct WorkshopGrid: View {
     }
   }
 
-  /// The grid returns to where the last window left it, once.
+  /// A grid made after the latest move, which it never heard, goes where that move went; the first
+  /// grid of a window otherwise returns to where the last window left it.
   private func restoreScroll(_ model: WorkshopBrowserModel) {
-    guard let stored = model.takeRestoredScroll(), stored > 0 else { return }
-    position.scrollTo(y: stored - topInset)
+    let target = model.takeScrollTarget()
+    let restored = model.takeRestoredScroll()
+    guard let offset = target ?? restored else { return }
+    move(to: offset)
+  }
+
+  private func move(to offset: Double) {
+    if offset > 0 { position.scrollTo(y: offset - topInset) } else { position.scrollTo(edge: .top) }
   }
 }
 
@@ -146,23 +167,15 @@ struct WorkshopEmptyStateView: View {
     let model = controller.workshopBrowser
     switch state {
     case .signInToSeeSubscriptions(let isSigningIn):
-      signIn(
-        title: L("Sign in to see your subscriptions"),
-        description: L(
-          "Steam shows the wallpapers you subscribe to only to you. You sign in on Steam’s own page; WallpaperMachine keeps the session only until it quits, and uses it only to read this list."
-        ), isSigningIn: isSigningIn, model: model)
+      signIn(title: L("Sign in to see your subscriptions"), isSigningIn: isSigningIn, model: model)
     case .signInToSeeFavorites(let isSigningIn):
-      signIn(
-        title: L("Sign in to see your favorites"),
-        description: L(
-          "Your favorites are read from your own Steam account. You sign in on Steam’s own page, and WallpaperMachine uses the session only to read your lists."
-        ), isSigningIn: isSigningIn, model: model)
+      signIn(title: L("Sign in to see your favorites"), isSigningIn: isSigningIn, model: model)
     case .loading:
       PanelEmptyState(
         verbatim: L("Loading Workshop"), systemImage: "storefront",
         description: L("Fetching wallpapers from Steam.")
       ) {
-        ProgressView().controlSize(.small)
+        LoadingRing()
       }
     case .unavailable(let message):
       PanelEmptyState(
@@ -176,19 +189,67 @@ struct WorkshopEmptyStateView: View {
         }
         .buttonStyle(.panelSecondary)
       }
+    case .allInstalledOnPage(let count, let nextPage):
+      allInstalledOnPage(count: count, nextPage: nextPage, model: model)
     case .noResults(let recovery):
       noResults(recovery, model: model)
+    }
+  }
+
+  @ViewBuilder
+  private func allInstalledOnPage(
+    count: Int, nextPage: Int?, model: WorkshopBrowserModel
+  ) -> some View {
+    let description: String =
+      switch (count, nextPage != nil) {
+      case (1, true):
+        L("The wallpaper on this page is already in your library. Turn off Hide installed to see it, or try the next page.")
+      case (1, false):
+        L("The wallpaper on this page is already in your library. Turn off Hide installed to see it.")
+      case (_, true):
+        L("All \(count) wallpapers on this page are already in your library. Turn off Hide installed to see them, or try the next page.")
+      case (_, false):
+        L("All \(count) wallpapers on this page are already in your library. Turn off Hide installed to see them.")
+      }
+    PanelEmptyState(
+      verbatim: L("Every wallpaper on this page is installed"), systemImage: "checkmark.circle",
+      description: description
+    ) {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) { allInstalledActions(nextPage: nextPage, model: model) }
+        VStack(spacing: 8) { allInstalledActions(nextPage: nextPage, model: model) }
+      }
+      .buttonStyle(.panelSecondary)
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("workshop-all-installed-page")
+  }
+
+  @ViewBuilder
+  private func allInstalledActions(nextPage: Int?, model: WorkshopBrowserModel) -> some View {
+    Button("Show installed") { model.setHideInstalled(false) }
+      .accessibilityIdentifier("workshop-show-installed")
+    if let nextPage {
+      Button {
+        model.showPage(nextPage)
+      } label: {
+        Label("Next page", systemImage: "chevron.right")
+      }
+      .accessibilityIdentifier("workshop-all-installed-next-page")
     }
   }
 
   /// A personal list with no Steam session: why it needs one, and the sign-in.
   @ViewBuilder
   private func signIn(
-    title: String, description: String, isSigningIn: Bool, model: WorkshopBrowserModel
+    title: String, isSigningIn: Bool, model: WorkshopBrowserModel
   ) -> some View {
-    PanelEmptyState(verbatim: title, systemImage: "person.crop.circle", description: description) {
+    PanelEmptyState(
+      verbatim: title, systemImage: "person.crop.circle",
+      description: L("Sign in on Steam’s own page. This Mac remembers your Workshop session.")
+    ) {
       VStack(spacing: 12) {
-        Text("This is separate from the SteamCMD sign-in in Settings, which only downloads wallpapers.")
+        Text("Workshop browsing uses a separate sign-in from downloads.")
           .font(.callout)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
@@ -228,7 +289,7 @@ struct WorkshopEmptyStateView: View {
     case .clearSearch:
       PanelEmptyState(
         verbatim: L("No wallpapers found"), systemImage: "magnifyingglass",
-        description: L("Try a different search or remove some filters. Every selected tag must match.")
+        description: L("Try a different search.")
       ) {
         Button("Clear search") { model.clearSearchAndFilters() }
           .buttonStyle(.panelSecondary)

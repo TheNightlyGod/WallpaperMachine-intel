@@ -22,6 +22,6 @@ struct SidebarCounts: Equatable {
   @MainActor
   var updateTooltip: String? {
     guard updates > 0 else { return nil }
-    return updates == 1 ? L("1 wallpaper has an update") : L("\(updates) wallpapers have updates")
+    return WorkshopUpdatesState.countDescription(updates)
   }
 }

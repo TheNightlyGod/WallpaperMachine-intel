@@ -34,6 +34,21 @@ final class PanelPreferencesTests: XCTestCase {
     XCTAssertTrue(PanelPreferences.playsLibraryPreviewsOnHover(in: defaults))
   }
 
+  func testCarouselAnimatedPreviewsStayOnUntilTurnedOff() throws {
+    let defaults = try defaults()
+    XCTAssertEqual(PanelPreferences.carouselAnimatedPreviewsKey, "WallpaperMachine.carouselAnimatedPreviews")
+    XCTAssertTrue(
+      PanelPreferences.playsCarouselAnimatedPreviews(in: defaults),
+      "the carousel's focused card plays its animated preview unless turned off")
+    PanelPreferences.setCarouselAnimatedPreviews(false, in: defaults)
+    XCTAssertFalse(PanelPreferences.playsCarouselAnimatedPreviews(in: defaults))
+    XCTAssertEqual(defaults.object(forKey: "WallpaperMachine.carouselAnimatedPreviews") as? Bool, false)
+    PanelPreferences.setCarouselAnimatedPreviews(nil, in: defaults)
+    XCTAssertNil(
+      defaults.object(forKey: PanelPreferences.carouselAnimatedPreviewsKey), "the default keeps no explicit choice")
+    XCTAssertTrue(PanelPreferences.playsCarouselAnimatedPreviews(in: defaults))
+  }
+
   func testFavoritesAreTheJSONOfTheSortedArrayAndRoundTrip() throws {
     let defaults = try defaults()
     XCTAssertEqual(PanelPreferences.favorites(in: defaults), [])

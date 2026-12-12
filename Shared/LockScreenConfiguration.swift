@@ -7,7 +7,7 @@ struct LockScreenConfiguration: Codable, Equatable {
   static let extensionIdentifier = "app.wallpapermachine.wallpaper-extension"
   static let changedNotification = "app.wallpapermachine.lock-screen.changed"
   static let fileName = "configuration.json"
-  static let supportedVersion = 2
+  static let supportedVersion = 3
   /// Home-relative exchange directory. The app publishes here and the extension
   /// reads here and writes readiness and its log back. It lies outside both
   /// sandbox containers because macOS asks "would like to access data from other
@@ -36,6 +36,60 @@ struct LockScreenConfiguration: Codable, Equatable {
   var scenes: [LockScreenScene]
   var lockScreenEnabled: Bool = true
   var screenSaverEnabled: Bool = false
+  var lockScreenScenes: [LockScreenScene]? = nil
+  var screenSaverScenes: [LockScreenScene]? = nil
+
+  mutating func removeDisabledSources() {
+    if !lockScreenEnabled { lockScreenScenes = nil }
+    if !screenSaverEnabled { screenSaverScenes = nil }
+    if !lockScreenEnabled && (!screenSaverEnabled || screenSaverScenes != nil) {
+      scenes.removeAll()
+    }
+  }
+
+  func scenes(for content: LockScreenContent) -> [LockScreenScene] {
+    switch content {
+    case .desktop:
+      guard lockScreenEnabled else { return [] }
+      guard let lockScreenScenes else { return scenes }
+      let displays = Set(lockScreenScenes.map(\.displayID))
+      return scenes.filter { displays.contains($0.displayID) }
+    case .lockScreen: return lockScreenEnabled ? (lockScreenScenes ?? scenes) : []
+    case .screenSaver: return screenSaverEnabled ? (screenSaverScenes ?? scenes) : []
+    }
+  }
+
+  func content(
+    presentationMode: String, sessionLocked: Bool, displayID: UInt32? = nil
+  ) -> LockScreenContent {
+    if presentationMode == "idle" { return .screenSaver }
+    if scene(for: .lockScreen, displayID: displayID) == nil, screenSaverEnabled { return .screenSaver }
+    return presentationMode == "locked" || sessionLocked ? .lockScreen : .desktop
+  }
+
+  func scene(for content: LockScreenContent, displayID: UInt32?) -> LockScreenScene? {
+    let candidates = scenes(for: content)
+    guard let displayID else { return candidates.first }
+    return candidates.first { $0.displayID == displayID }
+  }
+}
+
+enum LockScreenContent: String, Codable, Hashable, Sendable {
+  case desktop, lockScreen, screenSaver
+}
+
+extension LockScreenConfiguration {
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    let encodedVersion = try values.decode(Int.self, forKey: .version)
+    version = encodedVersion == 2 ? Self.supportedVersion : encodedVersion
+    revision = try values.decode(String.self, forKey: .revision)
+    scenes = try values.decode([LockScreenScene].self, forKey: .scenes)
+    lockScreenEnabled = try values.decode(Bool.self, forKey: .lockScreenEnabled)
+    screenSaverEnabled = try values.decode(Bool.self, forKey: .screenSaverEnabled)
+    lockScreenScenes = try values.decodeIfPresent([LockScreenScene].self, forKey: .lockScreenScenes)
+    screenSaverScenes = try values.decodeIfPresent([LockScreenScene].self, forKey: .screenSaverScenes)
+  }
 }
 
 struct LockScreenScene: Codable, Equatable {
@@ -46,7 +100,7 @@ struct LockScreenScene: Codable, Equatable {
   var assetsPath: String
   var previewPath: String?
   var fps: UInt32
-  /// Native renderer values: none=0, stretch=1, fit=2, fill=3.
+  /// Native renderer values: none=0, stretch=1, fit=2, fill=3, fit_blurred=4, fill_blurred=5.
   var scalingMode: Int32
   var scalingFactor: Double
   var propertiesJSON: String?
@@ -80,8 +134,46 @@ struct LockScreenScene: Codable, Equatable {
   var sceneQuality: SceneQualitySettings? = nil
   var lutFile: String? = nil
   var borderColor: [Double]? = nil
+  /// Whether this wallpaper allows system media integration on the lock screen or
+  /// screen saver. Absent from older apps and always false for plain videos.
+  var mediaIntegrationEnabled: Bool? = nil
+  /// Whether this wallpaper allows system audio response on the lock screen or
+  /// screen saver. Absent from older apps and always false for plain videos.
+  var audioResponseEnabled: Bool? = nil
+  /// Effective internal render scale (0.25...1.0), carrying the user's setting as reduced by
+  /// battery, Low Power Mode, low battery or heat. Absent from older apps and for plain videos,
+  /// which read as 1.0. Never carries 2D scene resolution (`Display` mode): the extension keeps
+  /// `Canvas size` to stay within ExtensionKit memory limits.
+  var renderScale: Double? = nil
+  /// Lowercase BCP-47 interface language tag for web wallpapers (`applyGeneralProperties`),
+  /// e.g. `"en-us"`, `"zh-cn"`, `"ja-jp"`. Absent from older apps and for scenes/videos.
+  var language: String? = nil
+  /// The desktop assignment a following scene may copy layer choices from. Independent sources
+  /// and manifests from older apps have no such assignment.
+  var desktopLayerStateWallpaperID: String? = nil
+
+  /// Matches `MIN_RENDER_SCALE...MAX_RENDER_SCALE` in `Renderer/Bridge/src/config/app.rs`.
+  static let renderScaleRange: ClosedRange<Double> = 0.25...1.0
+
+  static func clampedRenderScale(_ scale: Double) -> Double {
+    guard scale.isFinite else { return renderScaleRange.upperBound }
+    return min(max(scale, renderScaleRange.lowerBound), renderScaleRange.upperBound)
+  }
 
   var effectiveFraming: LockScreenFraming { framing ?? .centered }
+  var effectiveRenderScale: Double {
+    Self.clampedRenderScale(renderScale ?? Self.renderScaleRange.upperBound)
+  }
+  var effectiveLanguage: String {
+    language.map(WebWallpaperProtocol.generalLanguage(forTag:))
+      ?? WebWallpaperProtocol.systemGeneralLanguage
+  }
+  var effectiveMediaIntegrationEnabled: Bool {
+    plainVideo != true && (mediaIntegrationEnabled ?? false)
+  }
+  var effectiveAudioResponseEnabled: Bool {
+    plainVideo != true && (audioResponseEnabled ?? false)
+  }
 
   /// The border colour as a layer takes it; nil (black) when absent or malformed.
   var borderCGColor: CGColor? {
@@ -90,10 +182,13 @@ struct LockScreenScene: Codable, Equatable {
   }
 
   /// Whether a surface already showing `other` can take this scene without a new
-  /// renderer. Frame rate, title and pause apply to the running renderer, and the
-  /// preview path is not read by it. The scaling and the position are, like the
-  /// project, only read when the renderer is built, so a change of either replaces it.
-  /// So are the kind of wallpaper and the file a video plays.
+  /// renderer. Frame rate, render scale, language, title, pause, media integration and
+  /// audio response apply to the running renderer, and the preview path is not read by it.
+  /// A web project that declares `supportsaudioprocessing` gets the audio response as its
+  /// built-in `audioprocessing` property, so there it travels in `propertiesJSON` like any
+  /// other property change. The scaling and the position are, like the project, only
+  /// read when the renderer is built, so a change of either replaces it. So are the
+  /// kind of wallpaper and the file a video plays.
   func sharesRenderer(with other: LockScreenScene) -> Bool {
     projectPath == other.projectPath && assetsPath == other.assetsPath
       && webEntryFile == other.webEntryFile && propertiesJSON == other.propertiesJSON
@@ -104,6 +199,8 @@ struct LockScreenScene: Codable, Equatable {
       && sceneStorageScreenKey == other.sceneStorageScreenKey
       && engineOptions == other.engineOptions && sceneQuality == other.sceneQuality
       && lutFile == other.lutFile && borderColor == other.borderColor
+      && desktopLayerStateWallpaperID == other.desktopLayerStateWallpaperID
+      && (desktopLayerStateWallpaperID == nil || displayID == other.displayID)
   }
 }
 
@@ -139,6 +236,25 @@ struct LockScreenReadiness: Codable {
   /// The extension process that wrote it, so the app can tell when that renderer is gone.
   /// Absent from copies that predate it.
   var processID: Int32? = nil
+  var content: LockScreenContent? = nil
+
+  static func fileName(displayID: UInt32, content: LockScreenContent = .desktop) -> String {
+    content == .desktop ? "ready-\(displayID).json" : "ready-\(content.rawValue)-\(displayID).json"
+  }
+
+  @MainActor
+  static func deliver(
+    error: Error?, whenReady: (@escaping (Error?) -> Void) -> Void,
+    record: @escaping (Error?) -> Void
+  ) {
+    if let error {
+      if !(error is CancellationError) { record(error) }
+    } else {
+      whenReady { error in
+        if !(error is CancellationError) { record(error) }
+      }
+    }
+  }
 }
 
 /// An empty file the extension leaves in the exchange directory once macOS has closed every
@@ -148,4 +264,17 @@ struct LockScreenReadiness: Codable {
 enum LockScreenHostRelease {
   static func fileName(processID: Int32) -> String { "released-\(processID)" }
   static let prefix = "released-"
+}
+
+/// Published by the sandboxed extension whenever its aggregate live media or audio
+/// demand changes, so the main app keeps Now Playing and CoreAudio capture running
+/// during lock screen or screen saver only while an unpaused surface actually needs them.
+struct LockScreenLiveDemand: Codable, Equatable, Sendable {
+  static let fileName = "live-demand.json"
+  static let changedNotification = "app.wallpapermachine.lock-screen.demand.changed"
+
+  var processID: Int32
+  var needsMedia: Bool
+  var needsAudio: Bool
+  var layerRequests: Set<LockScreenSceneLayerRequest>? = nil
 }

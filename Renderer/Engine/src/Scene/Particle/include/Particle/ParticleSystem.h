@@ -23,6 +23,7 @@ enum class ParticleAnimationMode
 
 class ParticleSystem;
 class SceneNode;
+class DynamicValue;
 namespace wpscene { class ParticleInstanceoverride; }
 
 /// Only allocated on the first SceneScript instance write. The script sees its
@@ -117,6 +118,7 @@ public:
     enum class SpawnType
     {
         STATIC,
+        PARENT_INSTANCE,
         EVENT_FOLLOW,
         EVENT_SPAWN,
         EVENT_DEATH,
@@ -251,6 +253,9 @@ public:
     /// A scrolling rope's measure: its file's rate and average lifetime (0x1402308A0).
     void SetRopeSteady(float rate, float lifetime) { m_rope_rate = rate; m_rope_lifetime = lifetime; }
     void SetRopeUv(float scale, bool scrolling, bool smoothing);
+    using RopeUvInputs = std::array<std::unique_ptr<DynamicValue>, 3>;
+    void BindRopeUv(RopeUvInputs inputs, std::array<float, 3> authored);
+    void ReleaseRopeUvBindings(std::vector<std::unique_ptr<DynamicValue>>& in_flight);
     void SetTrailFades(bool alpha, bool size) { m_trail_fade_flags = (alpha ? 1u : 0u) | (size ? 2u : 0u); }
     float UvScale() const { return m_uv_scale; }
     bool  UvScrolling() const { return m_uv_scrolling; }
@@ -392,6 +397,8 @@ private:
     u32       m_maxcount_instance { 1 };
     double    m_probability { 1.0f };
     SpawnType m_spawn_type { SpawnType::STATIC };
+    struct RopeUvBinding;
+    std::unique_ptr<RopeUvBinding> m_rope_uv_binding;
 };
 
 class Scene;
@@ -421,7 +428,7 @@ public:
     std::shared_ptr<wpscene::ParticleInstanceoverride> InstanceForLayer(std::string_view key) const;
     ParticleInstanceUpdate* PendingInstanceForLayer(std::string_view key, bool create = false);
     void QueueInstanceUpdate(std::string_view key);
-    void RemoveLayer(std::string_view key);
+    void RemoveLayer(std::string_view key, std::vector<std::unique_ptr<DynamicValue>>* in_flight = nullptr);
 
     Scene& scene;
 

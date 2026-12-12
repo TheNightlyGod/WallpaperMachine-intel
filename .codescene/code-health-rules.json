@@ -1,0 +1,90 @@
+{
+  "usage": "CodeScene code health rules for this repository, read by the cs CLI and by scripts/check_code_health.py. Production code has no rule set here and keeps every default. Test code keeps every rule except three that do not point at a defect in a test: Large Assertion Blocks, Duplicated Assertion Blocks and Lines of Code in a Single File. A rule set takes one path glob, relative to the repository root, and the first matching set wins, so each test location has its own set with the same three overrides. See docs/testing/README.md, Test layers.",
+  "rule_sets": [
+    {
+      "matching_content_path": "Tests/**",
+      "rules": [
+        {
+          "name": "Large Assertion Blocks",
+          "weight": 0.0
+        },
+        {
+          "name": "Duplicated Assertion Blocks",
+          "weight": 0.0
+        },
+        {
+          "name": "Lines of Code in a Single File",
+          "weight": 0.0
+        }
+      ]
+    },
+    {
+      "matching_content_path": "Renderer/**/tests/**",
+      "rules": [
+        {
+          "name": "Large Assertion Blocks",
+          "weight": 0.0
+        },
+        {
+          "name": "Duplicated Assertion Blocks",
+          "weight": 0.0
+        },
+        {
+          "name": "Lines of Code in a Single File",
+          "weight": 0.0
+        }
+      ]
+    },
+    {
+      "matching_content_path": "scripts/tests/**",
+      "rules": [
+        {
+          "name": "Large Assertion Blocks",
+          "weight": 0.0
+        },
+        {
+          "name": "Duplicated Assertion Blocks",
+          "weight": 0.0
+        },
+        {
+          "name": "Lines of Code in a Single File",
+          "weight": 0.0
+        }
+      ]
+    },
+    {
+      "matching_content_path": "**/tests.rs",
+      "rules": [
+        {
+          "name": "Large Assertion Blocks",
+          "weight": 0.0
+        },
+        {
+          "name": "Duplicated Assertion Blocks",
+          "weight": 0.0
+        },
+        {
+          "name": "Lines of Code in a Single File",
+          "weight": 0.0
+        }
+      ]
+    },
+    {
+      "matching_content_path": "**/*_tests.rs",
+      "rules": [
+        {
+          "name": "Large Assertion Blocks",
+          "weight": 0.0
+        },
+        {
+          "name": "Duplicated Assertion Blocks",
+          "weight": 0.0
+        },
+        {
+          "name": "Lines of Code in a Single File",
+          "weight": 0.0
+        }
+      ]
+    }
+  ]
+}

@@ -129,18 +129,26 @@ final class WorkshopUpdateNoticeTests: MediaPanelTestCase {
     XCTAssertEqual(notice.action, .update)
     XCTAssertNil(notice.progress)
     XCTAssertEqual(notice.message(locale: english), "Its author updated it on the Workshop on 9/21/2026.")
+    XCTAssertEqual(
+      notice.changelogURL,
+      URL(string: "https://steamcommunity.com/sharedfiles/filedetails/changelog/123"))
+    XCTAssertTrue(try ExternalLink.isAllowed(XCTUnwrap(notice.changelogURL)))
     let undated = try XCTUnwrap(WorkshopUpdateNotice.make(update: update(changed: nil), request: nil, job: nil))
     XCTAssertEqual(undated.message(locale: english), "Its author updated it on the Workshop.")
+    XCTAssertEqual(
+      undated.changelogURL,
+      URL(string: "https://steamcommunity.com/sharedfiles/filedetails/changelog/123"))
   }
 
   func testARequestWaitingForSetupContinuesAndADownloadUnderWayShowsItsProgress() throws {
     let request = DownloadRequestRow(id: "123", title: "Changed", stage: .setup)
-    XCTAssertEqual(
-      try XCTUnwrap(WorkshopUpdateNotice.make(update: update(), request: request, job: nil)).action,
-      .continueSetup)
+    let setup = try XCTUnwrap(WorkshopUpdateNotice.make(update: update(), request: request, job: nil))
+    XCTAssertEqual(setup.action, .continueSetup)
+    XCTAssertFalse(setup.canDismiss, "once setup has started, skip is not offered")
 
     let waiting = try XCTUnwrap(WorkshopUpdateNotice.make(update: update(), request: nil, job: job(queued: true)))
     XCTAssertEqual(waiting.action, .showInDownloads)
+    XCTAssertFalse(waiting.canDismiss)
     XCTAssertEqual(waiting.progress, .waiting)
     XCTAssertEqual(waiting.message(), "The update is waiting to download.")
     let unknown = try XCTUnwrap(WorkshopUpdateNotice.make(update: update(), request: nil, job: job()))
@@ -148,10 +156,23 @@ final class WorkshopUpdateNoticeTests: MediaPanelTestCase {
     let measured = try XCTUnwrap(WorkshopUpdateNotice.make(update: update(), request: nil, job: job(progress: 0.42)))
     XCTAssertEqual(measured.progress, .downloading(percent: 42))
     XCTAssertEqual(measured.message(), "Downloading the update… 42%")
+    XCTAssertNotEqual(waiting.progress?.announcement, measured.progress?.announcement)
+    XCTAssertEqual(unknown.progress?.announcement, measured.progress?.announcement,
+                   "the downloading phase is announced once, not again for each percentage")
+    XCTAssertTrue(
+      try XCTUnwrap(WorkshopUpdateNotice.make(update: update(), request: nil, job: nil)).canDismiss)
   }
 
   func testAnUpdateThatIsDownloadingNeedsNoUpdateRecordAndNothingToSayMeansNoNotice() {
-    XCTAssertNotNil(WorkshopUpdateNotice.make(update: nil, request: nil, job: job()), "an update the store forgot is still on its way")
+    let underway = WorkshopUpdateNotice.make(update: nil, request: nil, job: job())
+    XCTAssertNotNil(underway, "an update the store forgot is still on its way")
+    XCTAssertEqual(
+      underway?.changelogURL,
+      URL(string: "https://steamcommunity.com/sharedfiles/filedetails/changelog/123"))
+    let nonWorkshop = WorkshopUpdateNotice.make(
+      update: nil, request: nil,
+      job: DownloadRow(id: "local-folder", title: "Local", isPending: true))
+    XCTAssertNil(nonWorkshop?.changelogURL, "non-numeric ids build no Workshop changelog link")
     XCTAssertNil(WorkshopUpdateNotice.make(update: nil, request: nil, job: nil))
     let finished = DownloadRow(id: "123", title: "Changed")
     XCTAssertNil(WorkshopUpdateNotice.make(update: nil, request: nil, job: finished))

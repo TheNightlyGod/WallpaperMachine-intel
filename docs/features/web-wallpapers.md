@@ -11,6 +11,10 @@ for them.
 - [Live preview](wallpaper-properties.md#live-preview) runs an installed project in its
   own window and temporary website data store, with independent playback and
   default mute. It never replaces the desktop page or its stored state.
+- With the user's go-ahead, a page that was never on a desktop is also loaded, out of sight
+  and off the network (once, or again when its turn was interrupted), for a
+  [still of it](wallpaper-carousel.md#web-pages) the wallpaper carousel draws. It shares the
+  preview's page: muted, with a temporary website data store, apart from the desktop page.
 - Web wallpapers import, download and apply like scene and video wallpapers, and
   their user properties (combos, sliders, colors, text, booleans) are edited in the
   same inspector. Apply pushes the committed values into the running page.
@@ -46,8 +50,9 @@ for them.
   not part of a backup. See [inspecting a web wallpaper](diagnostics.md#inspecting-a-web-wallpaper).
 - On macOS 26+, **Animate lock screen** and **Use wallpaper as screen saver** present
   web and still-image projects through the native extension, as live pages. They use
-  committed properties and isolated file copies, without audio, capture or
-  interaction. See [web and still wallpapers](lock-screen.md#web-and-still-wallpapers)
+  committed properties and isolated file copies, without sound output, capture, clicks or
+  keyboard input (active lock-screen pages receive hover cursor events, and live media and
+  audio response follow each wallpaper's saved settings). See [web and still wallpapers](lock-screen.md#web-and-still-wallpapers)
   and [Screen saver](lock-screen.md#use-wallpaper-as-screen-saver) for activation,
   independent selection and verification limits.
 
@@ -63,14 +68,15 @@ Security for web content only (`NSAllowsArbitraryLoadsInWebContent` in their
 WebKit still blocks an `http://` subresource of an `https://` page as mixed content.
 The sign-in windows are web content too, and load only Steam's and pixiv's HTTPS pages.
 
-Five scripts are installed at document start, built in one place
+Seven scripts are installed at document start, built in one place
 (`Shared/WebWallpaperUserScripts.swift`) for the desktop page, the preview and the
 screen-saver web surface alike; desktop and preview pages get a copy built for each
 document. The host script (`Shared/WebWallpaperProtocol.swift`) is the author API and
-everything in the table below, and runs in the main frame only. The other four close
-gaps between WebKit and Chromium: one in file requests, one in error stacks
-([below](#error-stacks)), one in idle callbacks ([below](#idle-callbacks)) and one in
-fonts ([below](#windows-fonts)). The first one is described here. WebKit
+everything in the table below, and runs in the main frame only. The other six close
+gaps between WebKit and Chromium and enforce host rules: file requests, error stacks
+([below](#error-stacks)), idle callbacks ([below](#idle-callbacks)), fonts
+([below](#windows-fonts)), WebAudio master gain ([below](#page-sound)) and native drag
+suppression. The first one is described here. WebKit
 answers a `fetch()` or `XMLHttpRequest` of a project file with status 0 and no
 headers, where Chromium answers 200 with a `Content-Type` taken from the extension. The script gives a found `file://` GET/HEAD response that status and
 type, so loaders that check `ok`, and WebGL exports (Unity, Emscripten) that call
@@ -83,7 +89,8 @@ That file-request script runs in every frame, so a page that hosts its player in
 iframe of a project file, or in a `srcdoc` or script-created frame, gets the same
 answers as the page itself; it installs once per document and marks it with a
 non-enumerable `window.__mweFileCompat`. A subframe gets nothing else but
-[idle callbacks](#idle-callbacks) and the [font aliases](#windows-fonts): no
+[idle callbacks](#idle-callbacks), the [font aliases](#windows-fonts) and (for
+same-origin / `srcdoc` subframes) the [WebAudio master gain](#page-sound): no
 `wallpaperPropertyListener` delivery, no audio, media or random-file registration,
 and the host drops any message on the host channel that does not come from the main
 frame, so a frame (a remote embed included) cannot subscribe to audio or ask for
@@ -156,8 +163,8 @@ installs once per document and marks it with a non-enumerable `window.__mweFontA
 
 | Call into the page | When |
 |---|---|
-| `wallpaperPropertyListener.applyUserProperties({ id: { value } })` | Once after load with every property, then after an Apply with only the properties whose values changed; colors are `"r g b"` floats in 0–1 as in `project.json` |
-| `wallpaperPropertyListener.applyGeneralProperties({ fps })` | Once after load, then when the display's target FPS changes; below the rate the page draws at (60 by default) the host also [enforces the limit](#frame-rate-limit) |
+| `wallpaperPropertyListener.applyUserProperties({ id: { value, type, … } })` | Once after load with every property, then after an Apply with only the properties whose values changed; colors are `"r g b"` floats in 0–1 as in `project.json` |
+| `wallpaperPropertyListener.applyGeneralProperties({ fps, language })` | Once after load, then when the display's target FPS or the app's resolved lowercase BCP-47 `language` (e.g. `en-us`, `zh-cn`, `ja-jp`) changes; below the rate the page draws at (60 by default) the host also [enforces the limit](#frame-rate-limit) |
 | `wallpaperPropertyListener.setPaused(bool)` | Play/Pause, battery Pause, presentation suspension; the page's cooperative half, the host suspends it as well ([Suspension](#runtime-shape)) |
 | `wallpaperPropertyListener.userDirectoryFilesAddedOrChanged(property, files)` / `userDirectoryFilesRemoved(property, files)` | A watched `fetchall` folder gained or lost files |
 
@@ -168,6 +175,20 @@ only when the Web payload is exported, so strict comparisons and `switch`
 statements in the page keep working. Property `order`/`index` values are ordering
 hints, not identity: fractional values are preserved and properties that share one
 all stay, in declaration order.
+
+Each property reaches the page as Wallpaper Engine hands it over: its `project.json`
+definition with the current `value` in it. Beside `value` and `type` that is `text`,
+`order` and `condition`, a slider's `min`, `max`, `step`, `precision` and `fraction`,
+a combo's `options` (`{ label, value }`), and a file or directory's authored
+`fileType`. Pages read the definition, not only the value: a combo parser that
+falls back to `options[0]` or a slider clamped to `min`/`max` threw or misread when
+it was missing, and the throw left every property unapplied. A project that declares
+`general.supportsaudioprocessing` also gets Wallpaper Engine's built-in
+`audioprocessing` bool, which it does not list itself; it follows the wallpaper's
+[Audio response](#audio-response) setting, and visualizers that gate drawing on it
+stayed blank without it. Like any property change, turning the setting over rebuilds
+a lock-screen or screen-saver page rather than updating it in place. A property the
+project declares under that id is passed as authored.
 
 Assigning `wallpaperPropertyListener` is not a delivery, as in Wallpaper Engine: the
 host never calls a listener from inside the statement that assigned it, and a
@@ -265,7 +286,7 @@ moves to a display with another scale relays the running page out without a relo
 raises a `resize` event for it. The preview lays its page out the same way for its own window,
 and the lock-screen and screen-saver surface zooms its page out by the scale it draws at, so
 the wallpaper keeps its layout when the Mac locks. Compared with Wallpaper Engine's frames of
-the local Workshop pages in a VM ([reference frames](../testing/wallpaper-engine-reference.md)),
+the local Workshop pages in a VM (reference frames),
 a fixed-size game board and a visualiser's circle that were twice Wallpaper Engine's size now
 match it.
 
@@ -282,10 +303,10 @@ setting ([performance](performance.md#quality)) reaches a page as a multiplier o
 (`Shared/WebWallpaperProtocol.swift`) installs an accessor for the property only
 while the scale is below 1 and puts WebKit's own descriptor back when it returns to
 1, so a full-scale page runs on the native property. The scale is
-`BridgeWebWallpaper.renderScale`: the saved scale; the battery profile's while
-Reduced quality is selected and the Mac is on battery; or the lower of the saved scale
-and the profile's while a reduced-quality request from Low Power Mode, heat or a low
-battery holds (and the stricter of the two when both do). It is held to 50-100% for a page.
+`BridgeWebWallpaper.renderScale`: the saved scale, or the lower of the saved scale and the
+reduced-quality profile's while Reduced quality is selected on battery or a reduced-quality
+request from Low Power Mode, heat or a low battery holds (it never raises a lower saved
+scale). It is held to 50-100% for a page.
 Like the frame-rate limit it is part of each document's script, so the very first
 read of a page, a reload and a content-process restart already see it. A change on
 a running page (a Performance or power-source change) is delivered without a reload
@@ -293,7 +314,8 @@ and raises one `resize` event on the window, however many changes share a turn, 
 pages that rebuild their canvas or WebGL buffers on `resize` pick it up; the
 value a document starts with raises none. Changes are logged at debug level
 (`render scale <n>`). A page that assigns `devicePixelRatio` itself keeps its own
-value. The preview and the native screen-saver surface are never scaled.
+value. The native lock-screen and screen-saver web surface receives the same published
+render scale (held to 50-100%); the live preview is never scaled.
 
 The page may call `wallpaperRegisterAudioListener`, the five
 `wallpaperRegisterMedia*Listener` functions (status, properties, thumbnail,
@@ -424,8 +446,9 @@ property name of 1 to 256.
   selector is unavailable, the page keeps WebKit's default scheduling and the
   limitation is logged. This does not change the native screen-saver web
   surface.
-- **Frame rate.** The page is told the display's effective frame rate through
-  `applyGeneralProperties({ fps })`, and many pages pace their own loop by it.
+- **Frame rate.** The page is told the display's effective frame rate and the app's
+  resolved lowercase BCP-47 interface language through
+  `applyGeneralProperties({ fps, language })`, and many pages pace their own loop by `fps`.
   WebKit draws a page near 60 fps even on a faster display, and it hands the page
   one pointer move per drawn frame, so hover is held to that rate too. When the
   effective rate reaches the refresh of a display above 60 Hz (the user chose, for
@@ -438,9 +461,9 @@ property name of 1 to 256.
   a change that stays on one side keeps the document. Those three conditions come
   and go on their own. A page drawing at the full refresh of a fast display reloads,
   and loses whatever it kept in memory, each time one of them lowers its rate below
-  that refresh and again when it ends, and a Mac that hovers at the serious thermal
-  boundary does so at every crossing. Nothing holds the page at the cadence it was
-  created with or delays the rebuild, and the cost has not been measured. At the
+  that refresh and again when it ends; for heat, `SystemConditionMonitor`'s 45-second
+  asymmetric recovery hold window prevents repeated reloads when a Mac hovers at the
+  serious thermal boundary. At the
   default rate nothing changes. If the running WebKit no longer offers the feature,
   the page keeps the default cadence and the limitation is logged once. The rebuilt
   page is a new page like any other: it takes in the render scale, the pause, the
@@ -471,18 +494,37 @@ property name of 1 to 256.
   (`mouseEventWindowUnderMousePointer`), so routing makes no window-server call per
   move: a synchronous per-move query stalled the main thread during Show Desktop
   and froze the page. Only a press or scroll without the field still asks; a move
-  without it is dropped. Events are rebuilt in wallpaper-window coordinates and
-  replayed through the responder methods. Hover has no public entry point on
+  without it is dropped. Events are rebuilt in wallpaper-window coordinates (copying
+  `CGEvent` for scroll wheel and middle/extra mouse buttons so `buttonNumber` is
+  preserved) and replayed through the responder methods. Hover has no public entry point on
   `WKWebView`, so it uses `_simulateMouseMove:`/`_simulateMouseExit:` when the
   running WebKit responds to them, and `WebWallpaperWindow` reports `isKeyWindow` as
   true because WebKit hit-tests hover only for active windows (it still cannot
   become key, so keyboard focus is never taken). The host script cancels
-  `contextmenu` defaults so WebKit's own menu never opens, and every frame of every
-  web surface cancels `dragstart` (`WebWallpaperProtocol.noDragScript`): the events
-  belong to Finder, so a drag WebKit started from an image, link or selection would
-  drop a copy onto the desktop and break Finder's selection rectangle. The page's
-  own handlers still see the event, and mouse-driven dragging inside a page is
-  unaffected.
+  `contextmenu` defaults so WebKit's own menu never opens, and prevents native
+  page drags (`WebWallpaperProtocol.noDragScript`, in every frame of every web
+  surface): the events belong to Finder, so a drag WebKit started from an image,
+  link or selection would drop a copy onto the desktop and break Finder's
+  selection rectangle. The script sets `-webkit-user-drag: none !important` on
+  light-DOM elements, both in an adopted sheet and in a `<style>` element on the
+  root, so a page that assigns `document.adoptedStyleSheets` to its own sheets
+  keeps the rule. The root sheet establishes an early cascade layer: important
+  declarations in it outrank the page's later layers and unlayered rules, even
+  more specific important selectors. If a response-header Content Security Policy
+  blocks the root sheet, a document accessor retains the constructed guard sheet
+  when the page assigns `adoptedStyleSheets`; native validation and replacement of
+  the page's own sheets still work, and CSP is not relaxed. Ordinary images, links
+  and `draggable` elements are then no longer drag sources, so WebKit never
+  prepares their drags. This matters beyond the copy: WebKit empties the system drag
+  pasteboard before it fires `dragstart`, so a press on a Finder icon over a page
+  image used to wipe the icon's file from Finder's own drag, and the icon could
+  not be dropped anywhere. Cancelling `dragstart` alone came too late for that.
+  Pages therefore receive no `dragstart` (nor the other HTML drag-and-drop events)
+  from those elements; mouse-driven dragging built on `mousedown`, `mousemove` and
+  `mouseup` or pointer events is unaffected. For drags outside the stylesheet guard
+  (see [Limits](#limits)), the script cancels `dragstart` in the capture phase
+  before the page's handlers, which still see the event, but WebKit has already
+  emptied the pasteboard by then.
   Moves are paced per window by `WebWallpaperMoveThrottle`, because a 1000 Hz mouse
   otherwise costs the main thread a rebuilt event and a WebKit hit test per report.
   The first move after a quiet stretch is delivered at once, moves inside the interval
@@ -581,24 +623,47 @@ control are in [user-files.md](user-files.md).
 
 ## Page sound
 
-Mute and Volume reach the page's output, independently of Audio response.
-`WebWallpaperAudioOutput` resolves WebKit's native interfaces at runtime:
-`WKPageSetMediaVolume` controls HTML audio/video media elements, while
-`_setPageMuted:` with only the audio bit controls whole-page output, including
-WebAudio. Nonzero Volume is **not** a WebAudio gain control. Zero volume also mutes
-the page; neither control pauses media timelines or disables system-audio analysis.
-The official general-property payload remains `fps`, not an invented `volume`
-protocol.
+Mute, Volume and ducking reach both HTML media elements and realtime Web Audio,
+independently of Audio response. `WebWallpaperAudioOutput` resolves WebKit's native
+interfaces at runtime and coordinates them with an injected WebAudio master gain stage
+(`Shared/WebWallpaperAudioGain.swift`):
+
+- `WKPageSetMediaVolume` scales HTML `<audio>` / `<video>` elements by the effective
+  volume (`muted ? 0 : volume * duckingGain`).
+- `_setPageMuted:` with only the audio bit controls whole-page mute. Zero effective volume
+  also mutes the page; neither control pauses media timelines or disables system-audio
+  analysis.
+- A document-start `WKUserScript` (`WebWallpaperAudioGain`) wraps `window.AudioContext`
+  and `window.webkitAudioContext` in every frame so nodes connecting to `ctx.destination`
+  route transparently through an internal master `GainNode` controlled by
+  `window.__mweAudioGain`. Initial gain is seeded at document start so audio created before
+  `didFinish` starts at the committed level, and `WebWallpaperAudioOutput` evaluates a live
+  update only when the effective volume (or host media-volume availability) actually
+  changes — zero polling and zero timers.
+- **`OfflineAudioContext` exclusion:** `window.OfflineAudioContext` and
+  `window.webkitOfflineAudioContext` are never wrapped, tracked or attenuated, so offline
+  waveform synthesis and audio decoding remain unmodified.
+- **Preventing $v^2$ double-attenuation on `createMediaElementSource()`:** because
+  `WKPageSetMediaVolume` already scales HTML media elements by $v$, routing a
+  `MediaElementAudioSourceNode` (or a chain fed purely by one, regardless of connection
+  order) through a master `GainNode` at gain $v$ would attenuate it to $v \times v = v^2$.
+  `WebWallpaperAudioGain` intercepts `createMediaElementSource()` (and recognizes
+  `MediaElementAudioSourceNode` instances) and routes pure media-element chains through an
+  internal `mediaBypassGain` set to `1` whenever $v > 0$ ($v \times 1 = v$, so $v = 0.5$
+  yields $0.5$, not $0.25$) and `0` when $v = 0$ (hard silence on mute or zero volume). If
+  `WKPageSetMediaVolume` is unavailable, `mediaBypassGain` falls back to $v$ directly.
+- The official general-property payload remains `fps`, not an invented `volume` protocol,
+  and pages continue loading from `file://` without `WKURLSchemeHandler`.
 
 User mute and temporary app/Focus/other-audio mute compose in the existing bridge
-configuration; ending a rule does not clear user mute. The gain other-app audio
-applies under **Reduce volume** ([Playback](performance.md#playback)) arrives as a
-lower Volume in the same descriptor, so it reaches media elements only: Web Audio
-keeps its level, and a level of 0% mutes the page as zero Volume does. Mirrored pages elect one
-presenting audible owner per actual source assignment (`MirrorAudioOwnership`, which native video
-follows too);
-independent assignments of the same project stay independent, and a hidden owner
-hands off to a visible mirror without duplicate sound.
+configuration; ending a rule does not clear user mute. The gain other-app audio or a
+covered desktop applies under **Reduce volume** ([Playback](performance.md#playback))
+arrives as a lower Volume in the same descriptor (and may also be supplied directly via
+`duckingGain`), so it reaches both media elements and realtime Web Audio; a level of 0%
+mutes the page as zero Volume does. Mirrored pages elect one presenting audible owner per
+actual source assignment (`MirrorAudioOwnership`, which native video follows too);
+independent assignments of the same project stay independent, and a hidden owner hands
+off to a visible mirror without duplicate sound.
 
 Whenever the host suspends a page (a pause, or a display no pixel can reach), its
 WebAudio stops rendering as well as going quiet: suspending media playback moves every
@@ -614,8 +679,15 @@ never substitutes Pause for an unavailable mute.
 
 - Keyboard input is not forwarded; the wallpaper window never becomes key.
 - Pointer events are mirrored, not captured: Finder still selects icons and
-  rubber-bands, and a click on an icon reaches the page too. The middle button
-  arrives without its button number.
+  rubber-bands, and a click on an icon reaches the page too.
+- The native drag guard is not a security boundary. Existing text selections,
+  shadow-tree content and inline `-webkit-user-drag: element !important` declarations
+  can still begin a drag and empty Finder's drag pasteboard before `dragstart` is
+  cancelled. A page can also defeat the styles by removing both copies; with the
+  root sheet blocked by CSP, in-place edits to the adopted-sheet array bypass the
+  assignment accessor. With only the adopted copy, a prior page cascade layer can
+  outrank it. These cases still need a different native-drag solution; ordinary
+  still-image pages do not use them.
 - A page sees at most one pointer move per frame it draws. Below a fast display's
   full refresh, WebKit's own cadence near 60 fps applies (60 on a 120 Hz display,
   whatever rate between 60 and 120 is chosen). A page that cannot keep up, such as
@@ -674,8 +746,11 @@ never substitutes Pause for an unavailable mute.
   full-resolution software pass for every frame (about 160 ms more per 3456 x 1944
   snapshot, 60 ms at 1920 x 1080) and would have to know each stream's tags to undo
   them. Measured on offscreen snapshots; see [Verification](#verification) for what was not.
-- Nonzero WebAudio gain is not controlled by the native media-volume interface;
-  whole-page Mute still applies where WebKit exposes it.
+- When a single intermediate Web Audio bus mixes both a `MediaElementAudioSourceNode` and a
+  pure Web Audio generator (`OscillatorNode`, `AudioBufferSourceNode`) before connecting to
+  `ctx.destination`, the shared bus routes through `masterGain` so pure Web Audio never
+  leaks unattenuated (pure media-element chains route through `mediaBypassGain` with exact
+  linear gain $v$). Whole-page Mute still applies where WebKit exposes it.
 
 ## Verification
 
@@ -684,14 +759,19 @@ The page host is tested against a real offscreen `WKWebView` with no desktop win
 re-assigned on every render, local request
 metadata in the page and in iframe, `srcdoc` and script-created frames, pause
 composition, suspension by presentation and by pause with its
-first-frame grace and edits shown while paused, navigation lockdown, forwarded pointer events, mouse routing
+first-frame grace and edits shown while paused, navigation lockdown, forwarded pointer events,
+computed drag-source styles in the page and subframes, page stylesheet overrides,
+adopted-sheet replacement under response-header CSP (`WebWallpaperDragGuardTests`), mouse routing
 policy and move pacing, changed-only property delivery, frame pacing against a fake display
 cadence and in a real page with the rate a slow or full-refresh page draws at, the page
 rebuilt when a frame rate crosses a fast display's refresh with its render scale, pause,
 limit and pointer rate carried over, render scale on `devicePixelRatio` including the
 resize rebuild of a canvas page, the audio pump with its silence cadence on a
 hand-moved clock, the inspection switch on running, new and preview pages,
-`WebWallpaperDeviceLayoutTests` (a page in a window is laid out in its display's device pixels
+`WebWallpaperAudioGainTests` (realtime `AudioContext` master `GainNode` routing,
+`OfflineAudioContext` exclusion and unmodified rendering, `createMediaElementSource()`
+anti-$v^2$ bypass across direct, chained and reverse-wired graphs, and zero-polling live
+volume/mute/ducking push on change only), `WebWallpaperDeviceLayoutTests` (a page in a window is laid out in its display's device pixels
 from its first line with `screen` in device pixels, a scale change relays out the running
 document without a reload and 1 restores WebKit's own `screen`, a reload starts at the
 committed scale), the silence a listener with Audio response off hears
@@ -706,15 +786,15 @@ and not Songti, Segoe UI's digits are PT Sans's at 98.7 percent and the four Lat
 real fonts' digit advance, a page's own `@font-face` of the same name wins, the style comes first in the
 document, subframes get it, an https document does not, and every surface's user scripts hold it) and the bridge contract in
 `Renderer/Bridge/src/tests/` (`apply_options.rs`,
-`quality_settings.rs`, `web_audio_media.rs`); file and directory properties are
+`quality_settings.rs`, `web_audio_media.rs`, `web_property_definitions.rs`); file and directory properties are
 covered under [user files](user-files.md#verification), and the domain inventory is in
-[coverage](../testing/coverage.md). The held picture over a replacement page is covered
+coverage. The held picture over a replacement page is covered
 there with a fake window, and the wait for its first committed frame in
 `WebWallpaperFrameConfirmationTests`; how much of a real project's picture that frame shows,
 and how long the system picture shows while a page's window is replaced, need
-an authorized desktop run, listed in [manual smoke](../testing/manual-smoke.md#wallpaper-switching).
+an authorized desktop run, listed in manual smoke.
 Stage Manager's desktop/panel click transitions need the visible-frame check in
-[manual smoke](../testing/manual-smoke.md#native-desktop-posters-and-mission-control):
+manual smoke:
 the page can continue receiving animation callbacks while its visible picture is
 frozen. Callback timing alone is not evidence of smooth presentation.
 `WebWallpaperWindowCompositionTests` reads the policy accepted by WindowServer
@@ -734,7 +814,7 @@ frame count at 30 fps, the real CPU and GPU change of a Low-preset web wallpaper
 near 60 on a ProMotion display (measured for pointer moves and a page's own loop when
 full-refresh pages were added, not for the pacer on a limit set on such a page), as
 does a pass over real Workshop pages from the
-[local corpus](../testing/wallpaper-corpus.md) for any that assumed a full property
+local corpus for any that assumed a full property
 object on every edit. How soft a page looks at 75% and 50%, the real GPU and
 WebContent savings on WebGL, Spine and three.js pages (an A/B with
 `scripts/power_benchmark.py`), pages that read `devicePixelRatio` once, and pages

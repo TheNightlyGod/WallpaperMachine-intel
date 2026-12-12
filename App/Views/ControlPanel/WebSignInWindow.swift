@@ -13,6 +13,23 @@ struct WebSignInSite: Sendable {
     var companionDomains: Set<String> = []
     /// Whether a cookie value is a real session rather than a placeholder the page sets early.
     let accepts: @Sendable (String) -> Bool
+    /// The hosts the page itself may be, after a link, a redirect or a popup alike; nil lets it
+    /// be any HTTPS site, as pixiv's sign-in with Google, Apple and other providers needs.
+    var pageHosts: Set<String>?
+
+    /// Whether the window may load `url`, as the page itself (`inPage`) or in a frame inside it.
+    /// Only HTTPS loads, or a blank page. The window shows no address and carries the site's name,
+    /// so the page stays on `pageHosts`, at the standard port and without a user name in the
+    /// address, where nothing else can stand in for the site's own sign-in form. A frame may be
+    /// any HTTPS site: the page embeds third-party challenges such as reCAPTCHA.
+    func allows(_ url: URL?, inPage: Bool) -> Bool {
+        guard let url, let scheme = url.scheme?.lowercased() else { return false }
+        if scheme == "about" { return !inPage || url.absoluteString.lowercased() == "about:blank" }
+        guard scheme == "https" else { return false }
+        guard inPage, let pageHosts else { return true }
+        guard let host = url.host?.lowercased(), pageHosts.contains(host) else { return false }
+        return url.user == nil && url.password == nil && (url.port ?? 443) == 443
+    }
 
     static var pixiv: WebSignInSite {
         WebSignInSite(
@@ -28,8 +45,11 @@ struct WebSignInSite: Sendable {
             title: String(localized: "Sign in to Steam"),
             signInURL: URL(string: "https://steamcommunity.com/login/home/?goto=")!,
             cookieName: "steamLoginSecure", cookieDomains: ["steamcommunity.com", ".steamcommunity.com"],
-            companionName: "steamRefresh_steam", companionDomains: ["login.steampowered.com"],
-            accepts: { SteamWebSession(cookie: $0) != nil })
+            companionName: "steamRefresh_steam",
+            companionDomains: ["login.steampowered.com", ".login.steampowered.com"],
+            accepts: { SteamWebSession(cookie: $0) != nil },
+            // The sign-in, its renewal host, and the help and sign-up pages its links open.
+            pageHosts: ["steamcommunity.com", "login.steampowered.com", "help.steampowered.com", "store.steampowered.com"])
     }
 }
 
@@ -69,7 +89,7 @@ final class WebSignInWindowController: NSWindowController, NSWindowDelegate, WKN
     /// and answers nil at once, so a caller must not start a second sign-in.
     static func obtainCookies(for site: WebSignInSite) async -> WebSignInCookies? {
         if let open = current[site.cookieName] {
-            open.showWindow(nil)
+            open.presentWindow()
             return nil
         }
         let controller = WebSignInWindowController(site: site)
@@ -77,7 +97,7 @@ final class WebSignInWindowController: NSWindowController, NSWindowDelegate, WKN
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 controller.continuation = continuation
-                controller.showWindow(nil)
+                controller.presentWindow()
                 controller.webView.load(URLRequest(url: site.signInURL))
             }
         } onCancel: {
@@ -86,7 +106,7 @@ final class WebSignInWindowController: NSWindowController, NSWindowDelegate, WKN
     }
 
     /// Brings the site's open sign-in window forward; does nothing when none is open.
-    static func bringToFront(_ site: WebSignInSite) { current[site.cookieName]?.showWindow(nil) }
+    static func bringToFront(_ site: WebSignInSite) { current[site.cookieName]?.presentWindow() }
 
     private init(site: WebSignInSite) {
         self.site = site
@@ -109,7 +129,6 @@ final class WebSignInWindowController: NSWindowController, NSWindowDelegate, WKN
         }
         failureView.isHidden = true
         window.contentView = content
-        ControlPanelWindow.moveToActiveSpace(window)
         window.center()
         super.init(window: window)
         window.delegate = self
@@ -117,6 +136,17 @@ final class WebSignInWindowController: NSWindowController, NSWindowDelegate, WKN
         webView.uiDelegate = self
         failureView.retry = { [weak self] in self?.retry() }
         configuration.websiteDataStore.httpCookieStore.add(self)
+    }
+
+    /// Shows the window on the active Space without carrying `.moveToActiveSpace` into normal
+    /// window management.
+    private func presentWindow() {
+        if let window {
+            ControlPanelWindow.bringForward(window)
+        } else {
+            showWindow(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     /// Starts the site's sign-in page again, from its first address.
@@ -145,12 +175,13 @@ final class WebSignInWindowController: NSWindowController, NSWindowDelegate, WKN
         let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
         guard continuation != nil,
             let session = cookies.first(where: {
-                $0.name == site.cookieName && site.cookieDomains.contains($0.domain) && site.accepts($0.value)
+                $0.name == site.cookieName && site.cookieDomains.contains($0.domain.lowercased())
+                    && site.accepts($0.value)
             })?.value
         else { return }
         // Steam sets its renewal cookie before the session, so both are in the same snapshot.
         let companion = site.companionName.flatMap { name in
-            cookies.first { $0.name == name && site.companionDomains.contains($0.domain) }?.value
+            cookies.first { $0.name == name && site.companionDomains.contains($0.domain.lowercased()) }?.value
         }
         finish(WebSignInCookies(session: session, companion: companion))
     }
@@ -163,20 +194,28 @@ final class WebSignInWindowController: NSWindowController, NSWindowDelegate, WKN
         finish(nil)
     }
 
-    // Anything but HTTPS (an app link, a mail address) goes nowhere; the window is for signing in.
+    // Anything the site does not allow (an app link, a mail address, another site) goes nowhere;
+    // the window is for signing in. A new window has no target frame and would replace the page.
     func webView(
         _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction
     ) async -> WKNavigationActionPolicy {
-        let scheme = navigationAction.request.url?.scheme?.lowercased()
-        return scheme == "https" || scheme == "about" ? .allow : .cancel
+        let inPage = navigationAction.targetFrame?.isMainFrame ?? true
+        return site.allows(navigationAction.request.url, inPage: inPage) ? .allow : .cancel
     }
 
-    // A page that opens a window of its own continues in this one instead.
+    // Checked again where a redirect ends, so a link to an allowed host cannot land elsewhere.
+    func webView(
+        _ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse
+    ) async -> WKNavigationResponsePolicy {
+        site.allows(navigationResponse.response.url, inPage: navigationResponse.isForMainFrame) ? .allow : .cancel
+    }
+
+    // A page that opens a window of its own continues in this one instead, where it may go.
     func webView(
         _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if navigationAction.request.url?.scheme?.lowercased() == "https" { webView.load(navigationAction.request) }
+        if site.allows(navigationAction.request.url, inPage: true) { webView.load(navigationAction.request) }
         return nil
     }
 

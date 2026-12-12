@@ -124,6 +124,9 @@ final class PanelAutomationActionsTests: PanelTestCase {
         { try await controller.setAutomationMode(.schedule, display: display) },
         { try await controller.setAutomationAppearance(.dark, to: self.wallpaper("a"), display: display) },
         { try await controller.removeAutomationRule("x", display: display) },
+        { try await controller.setAutomationRuleEnabled("x", isEnabled: false, display: display) },
+        { try await controller.moveAutomationRule("x", by: 1, display: display) },
+        { try await controller.reorderAutomationRules([], expected: [], display: display) },
         { try await controller.retryAutomation(display: display) },
         { try await controller.setAutomationDesktop("space", to: nil, display: display) },
       ]
@@ -144,6 +147,47 @@ final class PanelAutomationActionsTests: PanelTestCase {
     try await controller.saveAutomationRule(AutomationRuleEdit(target: wallpaper("a")))
     try await controller.removeAutomationRule("never-there")
     XCTAssertEqual(controller.automationState(for: "primary").rules.count, 1)
+  }
+
+  func testTimeRulesCanBeToggledReorderedAndEditedWhileDisabled() async throws {
+    let panel = try makePanel()
+    defer { Task { await panel.shutdown() } }
+    let controller = panel.controller
+    try await controller.setAutomationMode(.schedule, display: "primary")
+    try await controller.saveAutomationRule(
+      AutomationRuleEdit(time: try time(480), target: wallpaper("a")), display: "primary")
+    try await controller.saveAutomationRule(
+      AutomationRuleEdit(time: try time(480), target: wallpaper("b")), display: "primary")
+    try await controller.saveAutomationRule(
+      AutomationRuleEdit(time: try time(600), target: wallpaper("a")), display: "primary")
+    let ids = controller.automationState(for: "primary").rules.map(\.id)
+    XCTAssertEqual(ids.count, 3)
+
+    try await controller.setAutomationRuleEnabled(ids[1], isEnabled: false, display: "primary")
+    XCTAssertEqual(controller.automationState(for: "primary").rules.map(\.isEnabled), [true, false, true])
+
+    let disabledRule = try XCTUnwrap(controller.automationState(for: "primary").rules.first { $0.id == ids[1] })
+    try await controller.saveAutomationRule(
+      AutomationRuleEdit(
+        id: disabledRule.id, weekdays: [2, 4], event: .time, time: try time(510),
+        target: wallpaper("b"), isEnabled: disabledRule.isEnabled),
+      display: "primary")
+    let edited = try XCTUnwrap(controller.automationState(for: "primary").rules.first { $0.id == ids[1] })
+    XCTAssertFalse(edited.isEnabled, "editing a disabled rule preserves its disabled state")
+    XCTAssertEqual(edited.minute, 510)
+
+    try await controller.moveAutomationRule(ids[0], by: 1, display: "primary")
+    XCTAssertEqual(controller.automationState(for: "primary").rules.map(\.id), [ids[1], ids[0], ids[2]])
+
+    try await controller.reorderAutomationRules(
+      [ids[2], ids[1], ids[0]], expected: [ids[1], ids[0], ids[2]], display: "primary")
+    XCTAssertEqual(controller.automationState(for: "primary").rules.map(\.id), [ids[2], ids[1], ids[0]])
+    do {
+      try await controller.reorderAutomationRules(
+        [ids[0], ids[1], ids[2]], expected: [ids[1], ids[0], ids[2]], display: "primary")
+      XCTFail("stale expected order must be rejected")
+    } catch {}
+    XCTAssertEqual(controller.automationState(for: "primary").rules.map(\.id), [ids[2], ids[1], ids[0]])
   }
 
   // MARK: Appearance
@@ -246,7 +290,7 @@ final class PanelAutomationActionsTests: PanelTestCase {
     } catch { XCTAssertTrue(error is InvalidControlValue) }
   }
 
-  func testTurningOnAWallpaperForEachDesktopKeepsTheCurrentOneAndDesktop1sAndReplacesASchedule() async throws {
+  func testTurningOnAWallpaperForEachDesktopKeepsCurrentAndDesktop1AndStacksWithScheduleOrAppearance() async throws {
     let topology: [String: WallpaperDisplaySpaces]? = [
       "1": .init(
         displayUUID: "screen", spaces: [.init(id: "space-a", number: 1), .init(id: "space-b", number: 2)],
@@ -259,12 +303,13 @@ final class PanelAutomationActionsTests: PanelTestCase {
     defer { Task { await panel.shutdown() } }
     panel.store.monitorInformationSnapshot.rows = [OrganizationFixtures.monitor("primary", wallpaper: "a")]
     let controller = panel.controller
-    try await controller.setAutomationMode(.schedule)
 
+    // Standalone Spaces (from .off): seeds current desktop and Desktop 1.
     try await controller.setDesktopWallpapers(true)
-
     var configuration = panel.automations.configuration(for: "primary")
-    XCTAssertEqual(configuration.mode, .spaces, "it takes the place of the schedule")
+    XCTAssertEqual(configuration.mode, .spaces)
+    XCTAssertTrue(configuration.usesSpaces)
+    XCTAssertEqual(configuration.ruleMode, .off)
     XCTAssertEqual(
       configuration.spaces, ["space-a": wallpaper("a"), "space-b": wallpaper("a")],
       "the desktop the person is on keeps its wallpaper, and so does Desktop 1, which new desktops follow")
@@ -278,16 +323,90 @@ final class PanelAutomationActionsTests: PanelTestCase {
 
     try await controller.setAutomationDesktop("space-b", to: wallpaper("b"))
     try await controller.setDesktopWallpapers(false)
+    XCTAssertEqual(panel.automations.configuration(for: "primary").mode, .off)
+    XCTAssertFalse(panel.automations.configuration(for: "primary").usesSpaces)
     try await controller.setDesktopWallpapers(true)
     configuration = panel.automations.configuration(for: "primary")
     XCTAssertEqual(configuration.spaces["space-b"], wallpaper("b"), "a choice already made is kept")
 
+    // Stacking: switching rule mode to .schedule or .appearance keeps Spaces enabled.
+    try await controller.setAutomationRuleMode(.schedule)
+    configuration = panel.automations.configuration(for: "primary")
+    XCTAssertEqual(configuration.mode, .schedule)
+    XCTAssertEqual(configuration.ruleMode, .schedule)
+    XCTAssertTrue(configuration.usesSpaces, "rule mode stacks alongside Spaces instead of replacing it")
+
+    // Turning Spaces off preserves the stacked schedule/appearance rule.
     try await controller.setDesktopWallpapers(false)
-    XCTAssertEqual(panel.automations.configuration(for: "primary").mode, .off)
+    configuration = panel.automations.configuration(for: "primary")
+    XCTAssertEqual(configuration.mode, .schedule)
+    XCTAssertFalse(configuration.usesSpaces)
+
+    // Turning Spaces on while .appearance is active stacks without overwriting unpinned desktops.
     try await controller.setAutomationMode(.appearance)
-    try await controller.setDesktopWallpapers(false)
-    XCTAssertEqual(panel.automations.configuration(for: "primary").mode, .appearance,
-                   "turning it off leaves another automatic selection alone")
+    try await controller.setDesktopWallpapers(true)
+    configuration = panel.automations.configuration(for: "primary")
+    XCTAssertEqual(configuration.mode, .appearance)
+    XCTAssertEqual(configuration.ruleMode, .appearance)
+    XCTAssertTrue(configuration.usesSpaces)
+    XCTAssertTrue(controller.automationState(for: "primary").usesSpaces)
+
+    // Turning rule mode off while Spaces is on keeps Spaces active.
+    try await controller.setAutomationRuleMode(.off)
+    configuration = panel.automations.configuration(for: "primary")
+    XCTAssertEqual(configuration.ruleMode, .off)
+    XCTAssertTrue(configuration.usesSpaces)
+  }
+
+  // MARK: Battery & App-driven wallpaper switching actions
+
+  func testBatteryAndAppWallpaperActionsValidateTargetsAndDisplays() async throws {
+    let panel = try makePanel()
+    defer { Task { await panel.shutdown() } }
+    let controller = panel.controller
+
+    try await controller.setGlobalBatteryTarget(wallpaper("a"))
+    XCTAssertEqual(controller.globalBatteryTarget, wallpaper("a"))
+    XCTAssertEqual(controller.automationState(for: "primary").globalBatteryTarget, wallpaper("a"))
+
+    try await controller.setAutomationBatteryTarget(wallpaper("b"), display: "primary")
+    XCTAssertEqual(controller.automationState(for: "primary").batteryTarget, wallpaper("b"))
+
+    do {
+      try await controller.setGlobalBatteryTarget(wallpaper("app"))
+      XCTFail("unsupported wallpaper must be refused")
+    } catch { XCTAssertTrue(error is InvalidControlValue) }
+    do {
+      try await controller.setAutomationBatteryTarget(wallpaper("a"), display: "mirrored")
+      XCTFail("mirrored display must be refused")
+    } catch { XCTAssertTrue(error is InvalidControlValue) }
+
+    try await controller.setAutomationBatteryTarget(nil, display: "primary")
+    XCTAssertNil(controller.automationState(for: "primary").batteryTarget)
+    try await controller.setGlobalBatteryTarget(nil)
+    XCTAssertNil(controller.globalBatteryTarget)
+
+    let rule = controller.playback.addRule(bundleIdentifier: "com.example.Editor", name: "Editor")
+    try await controller.updateAppRule(rule.id, action: .switchWallpaper)
+    try await controller.updateAppRule(rule.id, wallpaperTarget: wallpaper("a"))
+    try await controller.updateAppRule(rule.id, displayID: "primary")
+    XCTAssertEqual(controller.playbackSettings.appRules.first?.action, .switchWallpaper)
+    XCTAssertEqual(controller.playbackSettings.appRules.first?.wallpaperTarget, wallpaper("a"))
+    XCTAssertEqual(controller.playbackSettings.appRules.first?.displayID, "primary")
+
+    do {
+      try await controller.updateAppRule(rule.id, wallpaperTarget: wallpaper("missing"))
+      XCTFail("missing wallpaper must be refused")
+    } catch { XCTAssertTrue(error is InvalidControlValue) }
+    do {
+      try await controller.updateAppRule(rule.id, displayID: "mirrored")
+      XCTFail("mirrored display must be refused")
+    } catch { XCTAssertTrue(error is InvalidControlValue) }
+
+    try await controller.updateAppRule(rule.id, displayID: nil)
+    try await controller.updateAppRule(rule.id, wallpaperTarget: nil)
+    XCTAssertNil(controller.playbackSettings.appRules.first?.displayID)
+    XCTAssertNil(controller.playbackSettings.appRules.first?.wallpaperTarget)
   }
 
   func testChoosingAWallpaperForEachDesktopFromTheModeMenuStartsLikeTheSwitch() async throws {

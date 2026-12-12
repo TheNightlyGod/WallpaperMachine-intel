@@ -176,9 +176,24 @@ def power_state():
     state = {"pmset_ps": command_output(["pmset", "-g", "ps"])}
     raw = command_output(["pmset", "-g", "live"])
     if raw:
-        state["lowpowermode"] = next(
-            (line.strip() for line in raw.splitlines() if "lowpowermode" in line), None)
+        lowpower = next((line.strip() for line in raw.splitlines() if "lowpowermode" in line), None)
+        powermode = next(
+            (line.strip() for line in raw.splitlines() if re.match(r"^\s*powermode\s+\d+\b", line)), None)
+        if powermode is not None:
+            state["powermode"] = powermode
+        if lowpower is None and powermode is not None:
+            mode = powermode.split()[-1]
+            lowpower = f"lowpowermode {1 if mode == '1' else 0} (from {powermode})"
+        state["lowpowermode"] = lowpower
     return state
+
+
+def run_power_source(run):
+    """Best-known power source for a benchmark run, preferring before over after."""
+    power = run.get("power") or {}
+    before = power.get("before") or {}
+    after = power.get("after") or {}
+    return before.get("source") or after.get("source")
 
 
 def thermal_state():

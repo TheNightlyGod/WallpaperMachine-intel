@@ -140,8 +140,8 @@ UserLink ReadUserLink(const nlohmann::json& setting) {
     return link;
 }
 
-// How a value reads its property: as one whole value, or as the three lanes of a vector.
-enum class FollowShape { Whole, Vec3 };
+// How a value reads its property: as one whole value, or coerced to a vector of fixed width.
+enum class FollowShape { Whole, Vec2, Vec3, Vec4 };
 
 // Makes `value` follow the property its setting names, if any. The condition goes on before the
 // first read. A property the table does not declare yet is followed once a document supplies it;
@@ -155,10 +155,11 @@ void FollowUserProperty(SceneRuntimeContext& context, const nlohmann::json& sett
     DynamicValue* target   = context.FollowProperty(link.property, value);
     if (target == nullptr) return;
     if (link.condition) value.attachCondition(*link.condition);
-    if (shape == FollowShape::Vec3) {
-        value.connectVec3(target, declared);
-    } else {
-        value.connect(target, declared);
+    switch (shape) {
+    case FollowShape::Vec2: value.connectVec2(target, declared); break;
+    case FollowShape::Vec3: value.connectVec3(target, declared); break;
+    case FollowShape::Vec4: value.connectVec4(target, declared); break;
+    case FollowShape::Whole: value.connect(target, declared); break;
     }
 }
 
@@ -485,9 +486,11 @@ std::unique_ptr<DynamicValue> ResolveFloatSetting(
     SceneRuntimeContext& context,
     const nlohmann::json& setting,
     std::string_view current_layer_name,
-    int animation_layer_index) {
-    const ScriptSite site { current_layer_name, ScriptedValueSemantic::Generic,
-                            animation_layer_index };
+    int animation_layer_index,
+    std::string effect_reference) {
+    ScriptSite site { current_layer_name, ScriptedValueSemantic::Generic,
+                      animation_layer_index };
+    site.effect_reference = std::move(effect_reference);
     return Finish(context, setting, std::make_unique<DynamicValue>(read_number(setting)), site,
                   FollowShape::Whole);
 }
@@ -497,10 +500,12 @@ std::unique_ptr<DynamicValue> ResolveVec3Setting(
     const nlohmann::json& setting,
     std::string_view current_layer_name,
     Vec3SettingSemantic semantic,
-    std::shared_ptr<ScalarAnimationPlayback> own_animation) {
+    std::shared_ptr<ScalarAnimationPlayback> own_animation,
+    std::string effect_reference) {
     ScriptSite site;
-    site.layer_name    = current_layer_name;
-    site.own_animation = std::move(own_animation);
+    site.layer_name       = current_layer_name;
+    site.own_animation    = std::move(own_animation);
+    site.effect_reference = std::move(effect_reference);
     if (semantic == Vec3SettingSemantic::AnglesDegrees) {
         site.semantic = ScriptedValueSemantic::AnglesDegrees;
     }
@@ -513,10 +518,11 @@ std::unique_ptr<DynamicValue> ResolveVectorSetting(
     const nlohmann::json& setting,
     std::size_t components,
     std::string_view current_layer_name,
-    std::shared_ptr<ScalarAnimationPlayback> own_animation) {
+    std::shared_ptr<ScalarAnimationPlayback> own_animation,
+    std::string effect_reference) {
     if (components == 3) {
         return ResolveVec3Setting(context, setting, current_layer_name, Vec3SettingSemantic::Generic,
-                                  std::move(own_animation));
+                                  std::move(own_animation), std::move(effect_reference));
     }
     auto literal = [&]() -> DynamicValueUniquePtr {
         if (components == 2) {
@@ -531,16 +537,23 @@ std::unique_ptr<DynamicValue> ResolveVectorSetting(
         return std::make_unique<DynamicValue>(read_number(setting));
     }();
     ScriptSite site { current_layer_name };
-    site.own_animation = std::move(own_animation);
-    return Finish(context, setting, std::move(literal), site, FollowShape::Whole);
+    site.own_animation    = std::move(own_animation);
+    site.effect_reference = std::move(effect_reference);
+    const FollowShape shape = components == 2   ? FollowShape::Vec2
+                              : components == 4 ? FollowShape::Vec4
+                                                : FollowShape::Whole;
+    return Finish(context, setting, std::move(literal), site, shape);
 }
 
 std::unique_ptr<DynamicValue> ResolveStringSetting(
     SceneRuntimeContext& context,
     const nlohmann::json& setting,
-    std::string_view current_layer_name) {
+    std::string_view current_layer_name,
+    std::string effect_reference) {
+    ScriptSite site { current_layer_name };
+    site.effect_reference = std::move(effect_reference);
     return Finish(context, setting, std::make_unique<DynamicValue>(read_text(setting)),
-                  ScriptSite { current_layer_name }, FollowShape::Whole);
+                  site, FollowShape::Whole);
 }
 
 namespace

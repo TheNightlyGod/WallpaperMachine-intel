@@ -376,7 +376,8 @@ fn wallpaper_engines_own_effects_are_proven_where_they_draw_the_card_as_given() 
     };
     // (effect, shader, combos, proven): the card drawn unmoved through the matrix or as given,
     // and the ones that move its corners.
-    let cases: &[(&str, &str, &[(&str, &str)], Option<bool>)] = &[
+    type EffectCase<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], Option<bool>);
+    let cases: &[EffectCase<'_>] = &[
         ("waterwaves", "effects/waterwaves", &[], Some(true)),
         ("tint", "effects/tint", &[], Some(true)),
         ("blur", "effects/blur_gaussian", &[("KERNEL", "0")], Some(false)),
@@ -405,4 +406,110 @@ fn wallpaper_engines_own_effects_are_proven_where_they_draw_the_card_as_given() 
         assert!(p.reflection.fragment_always_writes, "{effect}/{shader}: no shipped effect discards");
     }
     eprintln!("coverage facts checked on {checked} shipped effect programs");
+}
+
+#[test]
+fn framebuffer_reads_require_the_fragment_xy_texel_at_level_zero() {
+    use crate::backend::tests::support::fragment;
+
+    let variant = |read: &str| {
+        let stage = fragment(&format!("#version 450\nlayout(set=0,binding=1) uniform texture2D g_Texture2;\nlayout(location=0) out vec4 c;\nvoid main() {{ {read} }}"));
+        let module = &stage.translated.unwrap().module;
+        super::framebuffer_fetch(module, 0)
+    };
+    let fetch = "texelFetch(g_Texture2, ivec2(gl_FragCoord.xy), 0)";
+    let variant_source = variant(&format!("c = {fetch};")).expect("same-pixel fetch");
+    assert_eq!(variant_source.slot, 2);
+    let source = variant_source.source;
+    assert!(source.contains("[[color(0)]]"));
+    assert!(!source.contains(".read("));
+    for coord in ["gl_FragCoord.yx", "gl_FragCoord.xy + vec2(1.0)", "gl_FragCoord.zw"] {
+        assert!(variant(&format!("c = texelFetch(g_Texture2, ivec2({coord}), 0);")).is_none());
+    }
+    assert!(variant(&format!("c = {fetch} + texelFetch(g_Texture2, ivec2(1), 0);")).is_none());
+    assert!(variant(&format!("c = dFdx({fetch});")).is_none());
+    assert!(variant(&format!("vec4 wmTileColor = {fetch}; c = wmTileColor;")).is_none());
+    assert!(variant("c = texelFetch(g_Texture2, ivec2(gl_FragCoord.xy), 1);").is_none());
+}
+
+#[test]
+fn dialect_texel_load_at_the_fragment_position_has_a_tile_variant() {
+    let fragment = "uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){vec4 c = texLoad2D(g_Texture0, gl_FragCoord.xy, vec2(1.0,1.0)); if (v_TexCoord.y < 0.2) discard; gl_FragColor = c;}";
+    let shader = program(&vertex_with("gl_Position = vec4(a_Position, 1.0);"), fragment);
+    assert!(shader.reflection.framebuffer_fetch.is_some());
+}
+
+#[test]
+fn normalized_fetch_records_the_exact_power_of_two_raster() {
+    let compile = |uv: &str| {
+        let source = format!("uniform sampler2D g_Texture0;\nvoid main(){{ gl_FragColor = texSample2D(g_Texture0, {uv}); }}");
+        program(&vertex_with("gl_Position = vec4(a_Position, 1.0);"), &source).reflection.framebuffer_fetch
+    };
+    let fetch = compile("gl_FragCoord.xy / vec2(512.0, 256.0)").unwrap();
+    assert_eq!(fetch.extent, Some([512, 256]));
+    assert!(compile("gl_FragCoord.xy / vec2(511.0, 256.0)").is_none());
+    assert!(compile("(gl_FragCoord.xy + vec2(0.5,0.0)) / vec2(512.0,256.0)").is_none());
+}
+
+#[test]
+fn projected_fetch_links_the_varying_to_the_same_clip_position() {
+    let shader = |vertex_tail: &str, uv: &str, tail: &str| {
+        let vertex = format!("varying vec3 v_Project;\n{}", vertex_with(&format!(
+            "gl_Position = mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix); v_Project = gl_Position.xyw; {vertex_tail}")));
+        let fragment = format!("varying vec3 v_Project;\nvarying vec2 v_TexCoord;\nuniform sampler2D g_Texture0;\nuniform sampler2D g_Texture4;\nvoid main(){{ vec4 c=texSample2D(g_Texture0,v_TexCoord); vec4 d=texSample2D(g_Texture4,{uv}); gl_FragColor=d*c; {tail} }}");
+        program(&vertex, &fragment).reflection.framebuffer_fetch
+    };
+    let uv = "(v_Project.xy / v_Project.z) * 0.5 + 0.5";
+    let flip = "v_Project.y = -v_Project.y;";
+    assert_eq!(shader(flip, uv, "").unwrap().slot, 4);
+    assert!(shader("", uv, "").is_none());
+    assert!(shader("if (a_Position.x > 0.0) v_Project.y = -v_Project.y;", uv, "").is_none());
+    assert!(shader("v_Project.y = -v_Project.x;", uv, "").is_none());
+    assert!(shader(flip, "(v_Project.yx / v_Project.z) * 0.5 + 0.5", "").is_none());
+    assert!(shader(flip, "(v_Project.xy / v_Project.y) * 0.5 + 0.5", "").is_none());
+    assert!(shader(flip, "v_Project.xy / v_Project.z * 0.5 + 0.49", "").is_none());
+    assert!(shader("v_Project.y = -v_Project.y; gl_Position.x += 0.1;", uv, "").is_none());
+    assert!(shader(flip, uv, "gl_FragColor += ddx(d);").is_none());
+}
+
+#[test]
+fn framebuffer_fetch_rejects_discard_inside_helper_called_before_interpolated_sample() {
+    let vertex = vertex_with("gl_Position = vec4(a_Position, 1.0);");
+    let before_direct = "\
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+varying vec2 v_TexCoord;
+void clip_edge(float x) { if (x < 0.2) discard; }
+void main() {
+    clip_edge(v_TexCoord.x);
+    vec4 m = texSample2D(g_Texture1, v_TexCoord);
+    vec4 bg = texLoad2D(g_Texture0, gl_FragCoord.xy, vec2(1.0, 1.0));
+    gl_FragColor = m * bg;
+}";
+    let before_nested = "\
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+varying vec2 v_TexCoord;
+void inner_clip(float x) { if (x < 0.2) discard; }
+void outer_clip(float x) { inner_clip(x); }
+void main() {
+    outer_clip(v_TexCoord.x);
+    vec4 m = texSample2D(g_Texture1, v_TexCoord);
+    vec4 bg = texLoad2D(g_Texture0, gl_FragCoord.xy, vec2(1.0, 1.0));
+    gl_FragColor = m * bg;
+}";
+    let after_direct = "\
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+varying vec2 v_TexCoord;
+void clip_edge(float x) { if (x < 0.2) discard; }
+void main() {
+    vec4 m = texSample2D(g_Texture1, v_TexCoord);
+    vec4 bg = texLoad2D(g_Texture0, gl_FragCoord.xy, vec2(1.0, 1.0));
+    clip_edge(v_TexCoord.x);
+    gl_FragColor = m * bg;
+}";
+    assert!(program(&vertex, before_direct).reflection.framebuffer_fetch.is_none());
+    assert!(program(&vertex, before_nested).reflection.framebuffer_fetch.is_none());
+    assert!(program(&vertex, after_direct).reflection.framebuffer_fetch.is_some());
 }

@@ -472,6 +472,12 @@ mod tests {
         ("8:naga-29.0.3-msl2.0-untransformed", "f73f1acf150bcbe7bac00048b893a2df"),
         ("9:naga-29.0.3-msl2.0-untransformed", "9c0500459f036c42802afaa18bb546f2"),
         ("10:naga-29.0.3-msl2.0-untransformed", "a1284e92c4d9c9464dc281486f91274d"),
+        ("11:naga-29.0.3-msl2.0-untransformed", "3285ade020d81d5dc6b28d254309bf9f"),
+        ("12:naga-29.0.3-msl2.0-untransformed", "9f96105e024d4b961b472eda47c62966"),
+        ("13:naga-29.0.3-msl2.0-untransformed", "30742633eb82037a12284a57830df2bf"),
+        ("14:naga-29.0.3-msl2.0-untransformed", "ecbf6db8f62284cd6c5ac2e64b9a6d2e"),
+        ("15:naga-29.0.3-msl2.0-untransformed", "c2f7f96ce968832cc2af6b061baf27d9"),
+        ("16:naga-29.0.3-msl2.0-untransformed", "2f6970b6b183cdc62054f5e49b620f61"),
     ];
 
     fn golden_case() -> Case {

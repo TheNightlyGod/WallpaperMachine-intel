@@ -9,7 +9,6 @@
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 
-#include <algorithm>
 #include <mutex>
 #include <vector>
 
@@ -100,9 +99,9 @@ ChromaSubsampling HvcChroma(const std::vector<std::uint8_t>& config)
 ChromaSubsampling Av1Chroma(const std::vector<std::uint8_t>& config)
 {
     if (config.size() < 4) return ChromaSubsampling::Unknown;
-    if ((config[2] & 0x08U) != 0) return ChromaSubsampling::Monochrome;
-    const bool x = (config[2] & 0x04U) != 0;
-    const bool y = (config[2] & 0x02U) != 0;
+    if ((config[2] & 0x10U) != 0) return ChromaSubsampling::Monochrome;
+    const bool x = (config[2] & 0x08U) != 0;
+    const bool y = (config[2] & 0x04U) != 0;
     if (x && y) return ChromaSubsampling::Yuv420;
     if (x && ! y) return ChromaSubsampling::Yuv422;
     if (! x && ! y) return ChromaSubsampling::Yuv444;
@@ -185,40 +184,62 @@ bool Av1StatesFullRange(const VideoStreamInfo& info, const std::uint8_t* firstSa
 
 // --- Colour ---------------------------------------------------------------------
 
+/// An H.273 colour code and the Core Media name for it.
+struct ColourCodeName {
+    std::uint16_t code;
+    CFStringRef   name;
+};
+
+/// The name `names` gives `code`, or null for a code Core Media has no name for.
+template <std::size_t Count>
+CFStringRef NameOf(const ColourCodeName (&names)[Count], std::uint16_t code)
+{
+    for (const ColourCodeName& entry : names) {
+        if (entry.code == code) return entry.name;
+    }
+    return nullptr;
+}
+
 CFStringRef PrimariesString(std::uint16_t code)
 {
-    switch (code) {
-    case 1: return kCMFormatDescriptionColorPrimaries_ITU_R_709_2;
-    case 5: return kCMFormatDescriptionColorPrimaries_EBU_3213;
-    case 6: case 7: return kCMFormatDescriptionColorPrimaries_SMPTE_C;
-    case 9: return kCMFormatDescriptionColorPrimaries_ITU_R_2020;
-    case 11: return kCMFormatDescriptionColorPrimaries_DCI_P3;
-    case 12: return kCMFormatDescriptionColorPrimaries_P3_D65;
-    default: return nullptr;
-    }
+    static const ColourCodeName kPrimaries[] = {
+        { 1, kCMFormatDescriptionColorPrimaries_ITU_R_709_2 },
+        { 5, kCMFormatDescriptionColorPrimaries_EBU_3213 },
+        { 6, kCMFormatDescriptionColorPrimaries_SMPTE_C },
+        { 7, kCMFormatDescriptionColorPrimaries_SMPTE_C },
+        { 9, kCMFormatDescriptionColorPrimaries_ITU_R_2020 },
+        { 11, kCMFormatDescriptionColorPrimaries_DCI_P3 },
+        { 12, kCMFormatDescriptionColorPrimaries_P3_D65 },
+    };
+    return NameOf(kPrimaries, code);
 }
 
 CFStringRef TransferString(std::uint16_t code)
 {
-    switch (code) {
-    case 1: case 6: case 14: case 15: return kCMFormatDescriptionTransferFunction_ITU_R_709_2;
-    case 7: return kCMFormatDescriptionTransferFunction_SMPTE_240M_1995;
-    case 8: return kCMFormatDescriptionTransferFunction_Linear;
-    case 16: return kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ;
-    case 18: return kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG;
-    default: return nullptr;
-    }
+    static const ColourCodeName kTransfers[] = {
+        { 1, kCMFormatDescriptionTransferFunction_ITU_R_709_2 },
+        { 6, kCMFormatDescriptionTransferFunction_ITU_R_709_2 },
+        { 14, kCMFormatDescriptionTransferFunction_ITU_R_709_2 },
+        { 15, kCMFormatDescriptionTransferFunction_ITU_R_709_2 },
+        { 7, kCMFormatDescriptionTransferFunction_SMPTE_240M_1995 },
+        { 8, kCMFormatDescriptionTransferFunction_Linear },
+        { 16, kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ },
+        { 18, kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG },
+    };
+    return NameOf(kTransfers, code);
 }
 
 CFStringRef MatrixString(std::uint16_t code)
 {
-    switch (code) {
-    case 1: return kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2;
-    case 5: case 6: return kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4;
-    case 7: return kCMFormatDescriptionYCbCrMatrix_SMPTE_240M_1995;
-    case 9: case 10: return kCMFormatDescriptionYCbCrMatrix_ITU_R_2020;
-    default: return nullptr;
-    }
+    static const ColourCodeName kMatrices[] = {
+        { 1, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2 },
+        { 5, kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4 },
+        { 6, kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4 },
+        { 7, kCMFormatDescriptionYCbCrMatrix_SMPTE_240M_1995 },
+        { 9, kCMFormatDescriptionYCbCrMatrix_ITU_R_2020 },
+        { 10, kCMFormatDescriptionYCbCrMatrix_ITU_R_2020 },
+    };
+    return NameOf(kMatrices, code);
 }
 
 /// The colour a VP9 header's color_space code names, as H.273 codes.
@@ -261,6 +282,26 @@ void AddColourExtensions(NSMutableDictionary* extensions, const ColourDescriptio
         extensions[(__bridge NSString*)kCMFormatDescriptionExtension_YCbCrMatrix] = (__bridge NSString*)matrix;
     }
     if (colour.fullRange) extensions[(__bridge NSString*)kCMFormatDescriptionExtension_FullRangeVideo] = @YES;
+}
+
+void AddHdrMetadataExtensions(NSMutableDictionary* extensions, const VideoStreamInfo& info)
+{
+    if (info.masteringDisplayColorVolume) {
+        const auto& mdcv = *info.masteringDisplayColorVolume;
+        CFDataRef   data = CFDataCreate(kCFAllocatorDefault, mdcv.data(), static_cast<CFIndex>(mdcv.size()));
+        if (data != nullptr) {
+            extensions[(__bridge NSString*)kCMFormatDescriptionExtension_MasteringDisplayColorVolume] = (__bridge NSData*)data;
+            CFRelease(data);
+        }
+    }
+    if (info.contentLightLevelInfo) {
+        const auto& clli = *info.contentLightLevelInfo;
+        CFDataRef   data = CFDataCreate(kCFAllocatorDefault, clli.data(), static_cast<CFIndex>(clli.size()));
+        if (data != nullptr) {
+            extensions[(__bridge NSString*)kCMFormatDescriptionExtension_ContentLightLevelInfo] = (__bridge NSData*)data;
+            CFRelease(data);
+        }
+    }
 }
 
 // --- vpcC ------------------------------------------------------------------------
@@ -363,6 +404,255 @@ FormatDescription Create(CMVideoCodecType codec, const VideoStreamInfo& info, NS
     return Adopt(description);
 }
 
+/// Whether the coded size is one this layer describes: both sides from 1 to 65535.
+bool UsablePictureSize(const VideoStreamInfo& info)
+{
+    return info.codedWidth != 0 && info.codedHeight != 0 && info.codedWidth <= 65535 && info.codedHeight <= 65535;
+}
+
+// --- Codec choice ----------------------------------------------------------------
+
+struct KnownCodec {
+    std::uint32_t    fourcc;
+    CMVideoCodecType codec;
+};
+
+/// The sample entries this layer decodes, and the decoder each one names.
+constexpr KnownCodec kKnownCodecs[] = {
+    { FourCC('a', 'v', 'c', '1'), kCMVideoCodecType_H264 }, { FourCC('a', 'v', 'c', '3'), kCMVideoCodecType_H264 },
+    { FourCC('h', 'v', 'c', '1'), kCMVideoCodecType_HEVC }, { FourCC('h', 'e', 'v', '1'), kCMVideoCodecType_HEVC },
+    { FourCC('a', 'v', '0', '1'), kCMVideoCodecType_AV1 },  { FourCC('v', 'p', '0', '9'), kCMVideoCodecType_VP9 },
+};
+
+/// The decoder \`fourcc\` names, or the refusal of a codec this layer does not decode.
+CodecChoice CodecOf(std::uint32_t fourcc)
+{
+    for (const KnownCodec& known : kKnownCodecs) {
+        if (known.fourcc == fourcc) return CodecChoice { known.codec, 8, {} };
+    }
+    if (fourcc == FourCC('v', 'p', '0', '8')) return CodecChoice { 0, 8, "VP8 video" };
+    return CodecChoice { 0, 8, "video codec '" + FourCCString(fourcc) + "'" };
+}
+
+std::string ChromaRefusal(ChromaSubsampling chroma)
+{
+    if (chroma == ChromaSubsampling::Yuv422) return "4:2:2 chroma video";
+    if (chroma == ChromaSubsampling::Yuv444) return "4:4:4 chroma video";
+    return {};
+}
+
+/// The depth the stream states: the container's, else the VP9 key frame header's, else 8.
+std::uint8_t BitDepthOf(const VideoStreamInfo& info, const Vp9FrameHeader* vp9)
+{
+    if (info.bitDepth != 0) return info.bitDepth;
+    if (vp9 == nullptr || ! vp9->hasColourConfig) return 8;
+    return vp9->bitDepth != 0 ? vp9->bitDepth : std::uint8_t { 8 };
+}
+
+/// Why this Mac has no decoder for \`codec\`; empty when it has one.
+std::string DecoderRefusal(CMVideoCodecType codec)
+{
+    if (codec == kCMVideoCodecType_VP9) {
+        // VP9 comes from a supplemental decoder that has to be registered once.
+        static std::once_flag registered;
+        std::call_once(registered, [] { VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9); });
+        if (! VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9)) return "VP9 video has no decoder on this Mac";
+    }
+    // Only hardware decoding: a software AV1 decoder would be a cost the
+    // wallpaper never agreed to.
+    if (codec == kCMVideoCodecType_AV1 && ! VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) {
+        return "AV1 video needs a Mac with an AV1 hardware decoder (M3 or later)";
+    }
+    return {};
+}
+
+// --- Describing the stream --------------------------------------------------------
+
+/// What describing a stream reads: the stream, its first key frame, the colour it
+/// declares and the extensions its description carries.
+struct DescribeRequest {
+    const VideoStreamInfo&   info;
+    const Vp9FrameHeader*    vp9;
+    const std::uint8_t*      firstSample;
+    std::size_t              firstSampleSize;
+    const ColourDescription& colour;
+    NSMutableDictionary*     extensions;
+};
+
+struct ParameterSets {
+    std::vector<const std::uint8_t*> pointers;
+    std::vector<std::size_t>         sizes;
+    bool                             haveSequenceSet = false;
+};
+
+/// How a codec's first key frame carries the parameter sets its record leaves
+/// out (avc3, hev1), and what is said when they are missing or refused.
+struct InBandParameterSets {
+    /// The record byte whose low two bits are the NAL unit length size minus one.
+    std::size_t lengthSizeAt;
+    /// A NAL unit's type is (first byte >> typeShift) & typeMask.
+    unsigned typeShift;
+    unsigned typeMask;
+    unsigned firstSet;
+    unsigned lastSet;
+    unsigned sequenceSet;
+    OSStatus (*create)(const ParameterSets& sets, int lengthSize, NSDictionary* extensions,
+                       CMVideoFormatDescriptionRef* created);
+    const char* noParameterSets;
+    const char* refused;
+};
+
+/// The parameter sets in the first key frame, in their order.
+ParameterSets CollectParameterSets(const DescribeRequest& request, unsigned lengthSize, const InBandParameterSets& rules)
+{
+    ParameterSets sets;
+    for (const NalUnit& unit : NalUnitsOf(request.firstSample, request.firstSampleSize, lengthSize)) {
+        const unsigned type = (static_cast<unsigned>(unit.data[0]) >> rules.typeShift) & rules.typeMask;
+        if (type < rules.firstSet || type > rules.lastSet) continue;
+        sets.pointers.push_back(unit.data);
+        sets.sizes.push_back(unit.size);
+        sets.haveSequenceSet = sets.haveSequenceSet || type == rules.sequenceSet;
+    }
+    return sets;
+}
+
+OSStatus CreateFromH264ParameterSets(const ParameterSets& sets, int lengthSize, NSDictionary*,
+                                     CMVideoFormatDescriptionRef* created)
+{
+    return CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, sets.pointers.size(), sets.pointers.data(),
+                                                               sets.sizes.data(), lengthSize, created);
+}
+
+OSStatus CreateFromHevcParameterSets(const ParameterSets& sets, int lengthSize, NSDictionary* extensions,
+                                     CMVideoFormatDescriptionRef* created)
+{
+    return CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, sets.pointers.size(), sets.pointers.data(),
+                                                               sets.sizes.data(), lengthSize,
+                                                               (__bridge CFDictionaryRef)extensions, created);
+}
+
+/// avc3: sequence (7) and picture (8) parameter sets. Core Media builds the
+/// description from them alone; the colour and HDR extensions are not passed.
+constexpr InBandParameterSets kH264InBand {
+    4, 0, 0x1FU, 7, 8, 7, CreateFromH264ParameterSets,
+    "the H.264 stream carries no parameter sets, in its record or its first key frame",
+    "the H.264 parameter sets in the first key frame were refused",
+};
+
+/// hev1: video (32), sequence (33) and picture (34) parameter sets, with the
+/// colour and HDR extensions beside them.
+constexpr InBandParameterSets kHevcInBand {
+    21, 1, 0x3FU, 32, 34, 33, CreateFromHevcParameterSets,
+    "the HEVC stream carries no parameter sets, in its record or its first key frame",
+    "the HEVC parameter sets in the first key frame were refused",
+};
+
+bool DescribeInBand(const DescribeRequest& request, const InBandParameterSets& rules, FormatDescription* description,
+                    std::string* whyNot)
+{
+    const unsigned      lengthSize = (request.info.codecConfig[rules.lengthSizeAt] & 0x03U) + 1U;
+    const ParameterSets sets       = CollectParameterSets(request, lengthSize, rules);
+    if (! sets.haveSequenceSet) return Broken(whyNot, rules.noParameterSets);
+    CMVideoFormatDescriptionRef created = nullptr;
+    if (rules.create(sets, static_cast<int>(lengthSize), request.extensions, &created) != noErr || created == nullptr) {
+        return Broken(whyNot, rules.refused);
+    }
+    *description = Adopt(created);
+    return true;
+}
+
+/// A description of the configuration record, as the sample description atom \`atom\`.
+FormatDescription DescribeRecord(CMVideoCodecType codec, const DescribeRequest& request, NSString* atom,
+                                 const std::vector<std::uint8_t>& record)
+{
+    request.extensions[(__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] =
+        @{ atom : DataOf(record) };
+    return Create(codec, request.info, request.extensions);
+}
+
+bool DescribeH264(const DescribeRequest& request, FormatDescription* description, std::string* whyNot)
+{
+    const std::vector<std::uint8_t>& record = request.info.codecConfig;
+    if (request.info.configFourcc != kAvcC || record.size() < 7) {
+        return Broken(whyNot, "the H.264 stream has no usable avcC record");
+    }
+    // avc3: parameter sets travel in the first key frame.
+    if (AvcCWithoutParameterSets(record)) return DescribeInBand(request, kH264InBand, description, whyNot);
+    *description = DescribeRecord(kCMVideoCodecType_H264, request, @"avcC", record);
+    return true;
+}
+
+bool DescribeHevc(const DescribeRequest& request, FormatDescription* description, std::string* whyNot)
+{
+    const std::vector<std::uint8_t>& record = request.info.codecConfig;
+    if (request.info.configFourcc != kHvcC || record.size() < 23) {
+        return Broken(whyNot, "the HEVC stream has no usable hvcC record");
+    }
+    // hev1: parameter sets travel in the first key frame.
+    if (HvcCWithoutParameterSets(record)) return DescribeInBand(request, kHevcInBand, description, whyNot);
+    *description = DescribeRecord(kCMVideoCodecType_HEVC, request, @"hvcC", record);
+    return true;
+}
+
+bool DescribeAv1(const DescribeRequest& request, FormatDescription* description, std::string* whyNot)
+{
+    const std::vector<std::uint8_t>& record = request.info.codecConfig;
+    if (request.info.configFourcc != kAv1C || record.size() < 4) {
+        return Broken(whyNot, "the AV1 stream has no usable av1C record");
+    }
+    *description = DescribeRecord(kCMVideoCodecType_AV1, request, @"av1C", record);
+    return true;
+}
+
+/// VP9 in MP4 has a vpcC record; WebM has none, so one is made from the first key frame's header.
+bool DescribeVp9(const DescribeRequest& request, FormatDescription* description, std::string* whyNot)
+{
+    const VideoStreamInfo& info = request.info;
+    if (info.configFourcc == kVpcC && ! info.codecConfig.empty()) {
+        *description = DescribeRecord(kCMVideoCodecType_VP9, request, @"vpcC", info.codecConfig);
+        return true;
+    }
+    if (request.vp9 == nullptr || ! request.vp9->hasColourConfig) {
+        return Broken(whyNot, "the VP9 stream's profile and colour could not be read from its first key frame");
+    }
+    *description = DescribeRecord(kCMVideoCodecType_VP9, request, @"vpcC", SynthesizeVpcC(info, *request.vp9, request.colour));
+    return true;
+}
+
+bool Describe(CMVideoCodecType codec, const DescribeRequest& request, FormatDescription* description, std::string* whyNot)
+{
+    switch (codec) {
+    case kCMVideoCodecType_H264: return DescribeH264(request, description, whyNot);
+    case kCMVideoCodecType_HEVC: return DescribeHevc(request, description, whyNot);
+    case kCMVideoCodecType_AV1: return DescribeAv1(request, description, whyNot);
+    case kCMVideoCodecType_VP9: return DescribeVp9(request, description, whyNot);
+    default: return true;
+    }
+}
+
+/// The colour and HDR metadata extensions of the stream's description.
+NSMutableDictionary* ColourAndHdrExtensions(const VideoStreamInfo& info, const ColourDescription& colour)
+{
+    NSMutableDictionary* extensions = [NSMutableDictionary dictionary];
+    AddColourExtensions(extensions, colour);
+    AddHdrMetadataExtensions(extensions, info);
+    return extensions;
+}
+
+/// The container's colour wins; with none the stream's own parameter sets or
+/// sequence header say. Asking for video range on a full-range stream would
+/// have VideoToolbox squeeze 0-255 into 16-235 (VP9 states it in the colour
+/// already taken from the record or the key frame header).
+bool FullRangeOf(const DescribeRequest& request, CMVideoCodecType codec, const FormatDescription& description)
+{
+    if (request.colour.present()) return request.colour.fullRange;
+    if (codec == kCMVideoCodecType_H264 || codec == kCMVideoCodecType_HEVC) {
+        return ParameterSetsStateFullRange(static_cast<CMVideoFormatDescriptionRef>(description.get()), codec);
+    }
+    if (codec == kCMVideoCodecType_AV1) return Av1StatesFullRange(request.info, request.firstSample, request.firstSampleSize);
+    return false;
+}
+
 } // namespace
 
 ChromaSubsampling ChromaSubsamplingOf(const VideoStreamInfo& info, const Vp9FrameHeader* vp9)
@@ -382,169 +672,44 @@ ChromaSubsampling ChromaSubsamplingOf(const VideoStreamInfo& info, const Vp9Fram
     return ChromaSubsampling::Unknown;
 }
 
+CodecChoice ChooseCodec(const VideoStreamInfo& info, const Vp9FrameHeader* vp9)
+{
+    CodecChoice choice = CodecOf(info.codecFourcc);
+    if (! choice.refusal.empty()) return choice;
+    choice.refusal = ChromaRefusal(ChromaSubsamplingOf(info, vp9));
+    if (! choice.refusal.empty()) return choice;
+    choice.bitDepth = BitDepthOf(info, vp9);
+    if (choice.bitDepth != 8 && choice.bitDepth != 10) {
+        choice.refusal = std::to_string(choice.bitDepth) + "-bit video";
+        return choice;
+    }
+    choice.refusal = DecoderRefusal(choice.codecType);
+    return choice;
+}
+
 bool MakeStreamFormat(const VideoStreamInfo& info, const Vp9FrameHeader* vp9, const std::uint8_t* firstSample,
                       std::size_t firstSampleSize, StreamFormat* out, std::string* whyNot)
 {
     if (out == nullptr) return Broken(whyNot, "no output");
     *out = StreamFormat {};
-    if (info.codedWidth == 0 || info.codedHeight == 0 || info.codedWidth > 65535 || info.codedHeight > 65535) {
-        return Broken(whyNot, "the video has no usable picture size");
-    }
+    if (! UsablePictureSize(info)) return Broken(whyNot, "the video has no usable picture size");
 
     @autoreleasepool {
-        CMVideoCodecType codec = 0;
-        std::vector<std::uint8_t> vpcC;
-        const std::uint32_t fourcc = info.codecFourcc;
-        switch (fourcc) {
-        case FourCC('a', 'v', 'c', '1'): case FourCC('a', 'v', 'c', '3'): codec = kCMVideoCodecType_H264; break;
-        case FourCC('h', 'v', 'c', '1'): case FourCC('h', 'e', 'v', '1'): codec = kCMVideoCodecType_HEVC; break;
-        case FourCC('a', 'v', '0', '1'): codec = kCMVideoCodecType_AV1; break;
-        case FourCC('v', 'p', '0', '9'): codec = kCMVideoCodecType_VP9; break;
-        case FourCC('v', 'p', '0', '8'): return Refuse(whyNot, "VP8 video");
-        default: return Refuse(whyNot, "video codec '" + FourCCString(fourcc) + "'");
-        }
-
-        const ChromaSubsampling chroma = ChromaSubsamplingOf(info, vp9);
-        if (chroma == ChromaSubsampling::Yuv422 || chroma == ChromaSubsampling::Yuv444) {
-            return Refuse(whyNot, std::string(chroma == ChromaSubsampling::Yuv422 ? "4:2:2" : "4:4:4") +
-                                      " chroma video");
-        }
-
-        std::uint8_t bitDepth = info.bitDepth;
-        if (bitDepth == 0 && vp9 != nullptr && vp9->hasColourConfig) bitDepth = vp9->bitDepth;
-        if (bitDepth == 0) bitDepth = 8;
-        if (bitDepth != 8 && bitDepth != 10) return Refuse(whyNot, std::to_string(bitDepth) + "-bit video");
-
-        if (codec == kCMVideoCodecType_VP9) {
-            // VP9 comes from a supplemental decoder that has to be registered once.
-            static std::once_flag registered;
-            std::call_once(registered, [] { VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9); });
-            if (! VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9)) {
-                return Refuse(whyNot, "VP9 video has no decoder on this Mac");
-            }
-        } else if (codec == kCMVideoCodecType_AV1) {
-            // Only hardware decoding: a software AV1 decoder would be a cost the
-            // wallpaper never agreed to.
-            if (! VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) {
-                return Refuse(whyNot, "AV1 video needs a Mac with an AV1 hardware decoder (M3 or later)");
-            }
-        }
+        const CodecChoice choice = ChooseCodec(info, vp9);
+        if (! choice.refusal.empty()) return Refuse(whyNot, choice.refusal);
 
         const ColourDescription colour = ColourOf(info, vp9);
-        NSMutableDictionary* extensions = [NSMutableDictionary dictionary];
-        AddColourExtensions(extensions, colour);
-
+        const DescribeRequest   request { info, vp9, firstSample, firstSampleSize, colour,
+                                          ColourAndHdrExtensions(info, colour) };
         FormatDescription description;
-        const NSString* atomsKey = (__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms;
-        switch (codec) {
-        case kCMVideoCodecType_H264: {
-            if (info.configFourcc != kAvcC || info.codecConfig.size() < 7) {
-                return Broken(whyNot, "the H.264 stream has no usable avcC record");
-            }
-            if (AvcCWithoutParameterSets(info.codecConfig)) {
-                // avc3: parameter sets travel in the first key frame.
-                const unsigned lengthSize = (info.codecConfig[4] & 0x03U) + 1U;
-                std::vector<const std::uint8_t*> pointers;
-                std::vector<std::size_t>         sizes;
-                for (const NalUnit& unit : NalUnitsOf(firstSample, firstSampleSize, lengthSize)) {
-                    const unsigned type = unit.data[0] & 0x1FU;
-                    if (type == 7 || type == 8) {
-                        pointers.push_back(unit.data);
-                        sizes.push_back(unit.size);
-                    }
-                }
-                const bool haveSps = std::any_of(pointers.begin(), pointers.end(),
-                                                 [](const std::uint8_t* p) { return (p[0] & 0x1FU) == 7; });
-                if (! haveSps) return Broken(whyNot, "the H.264 stream carries no parameter sets, in its record or its first key frame");
-                CMVideoFormatDescriptionRef created = nullptr;
-                if (CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                        kCFAllocatorDefault, pointers.size(), pointers.data(), sizes.data(),
-                        static_cast<int>(lengthSize), &created) != noErr ||
-                    created == nullptr) {
-                    return Broken(whyNot, "the H.264 parameter sets in the first key frame were refused");
-                }
-                description = Adopt(created);
-                break;
-            }
-            extensions[atomsKey] = @{ @"avcC" : DataOf(info.codecConfig) };
-            description = Create(codec, info, extensions);
-            break;
-        }
-        case kCMVideoCodecType_HEVC: {
-            if (info.configFourcc != kHvcC || info.codecConfig.size() < 23) {
-                return Broken(whyNot, "the HEVC stream has no usable hvcC record");
-            }
-            if (HvcCWithoutParameterSets(info.codecConfig)) {
-                // hev1: parameter sets travel in the first key frame.
-                const unsigned lengthSize = (info.codecConfig[21] & 0x03U) + 1U;
-                std::vector<const std::uint8_t*> pointers;
-                std::vector<std::size_t>         sizes;
-                for (const NalUnit& unit : NalUnitsOf(firstSample, firstSampleSize, lengthSize)) {
-                    const unsigned type = (unit.data[0] >> 1) & 0x3FU;
-                    if (type == 32 || type == 33 || type == 34) {
-                        pointers.push_back(unit.data);
-                        sizes.push_back(unit.size);
-                    }
-                }
-                const bool haveSps = std::any_of(pointers.begin(), pointers.end(), [](const std::uint8_t* p) {
-                    return ((p[0] >> 1) & 0x3FU) == 33;
-                });
-                if (! haveSps) return Broken(whyNot, "the HEVC stream carries no parameter sets, in its record or its first key frame");
-                CMVideoFormatDescriptionRef created = nullptr;
-                if (CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                        kCFAllocatorDefault, pointers.size(), pointers.data(), sizes.data(),
-                        static_cast<int>(lengthSize), (__bridge CFDictionaryRef)extensions, &created) != noErr ||
-                    created == nullptr) {
-                    return Broken(whyNot, "the HEVC parameter sets in the first key frame were refused");
-                }
-                description = Adopt(created);
-                break;
-            }
-            extensions[atomsKey] = @{ @"hvcC" : DataOf(info.codecConfig) };
-            description = Create(codec, info, extensions);
-            break;
-        }
-        case kCMVideoCodecType_AV1: {
-            if (info.configFourcc != kAv1C || info.codecConfig.size() < 4) {
-                return Broken(whyNot, "the AV1 stream has no usable av1C record");
-            }
-            extensions[atomsKey] = @{ @"av1C" : DataOf(info.codecConfig) };
-            description = Create(codec, info, extensions);
-            break;
-        }
-        case kCMVideoCodecType_VP9: {
-            if (info.configFourcc == kVpcC && ! info.codecConfig.empty()) {
-                vpcC = info.codecConfig;
-            } else if (vp9 != nullptr && vp9->hasColourConfig) {
-                vpcC = SynthesizeVpcC(info, *vp9, colour);
-            } else {
-                return Broken(whyNot, "the VP9 stream's profile and colour could not be read from its first key frame");
-            }
-            extensions[atomsKey] = @{ @"vpcC" : DataOf(vpcC) };
-            description = Create(codec, info, extensions);
-            break;
-        }
-        default: break;
-        }
+        if (! Describe(choice.codecType, request, &description, whyNot)) return false;
         if (! description) return Broken(whyNot, "Core Media refused the stream's codec description");
 
+        out->fullRange   = FullRangeOf(request, choice.codecType, description);
         out->description = std::move(description);
-        out->codecType   = codec;
-        out->bitDepth    = bitDepth;
-        // The container's colour wins; with none the stream's own parameter sets or
-        // sequence header say. Asking for video range on a full-range stream would
-        // have VideoToolbox squeeze 0-255 into 16-235 (VP9 states it in the colour
-        // already taken from the record or the key frame header).
-        bool fullRange = colour.present() && colour.fullRange;
-        if (! colour.present()) {
-            if (codec == kCMVideoCodecType_H264 || codec == kCMVideoCodecType_HEVC) {
-                fullRange = ParameterSetsStateFullRange(static_cast<CMVideoFormatDescriptionRef>(out->description.get()), codec);
-            } else if (codec == kCMVideoCodecType_AV1) {
-                fullRange = Av1StatesFullRange(info, firstSample, firstSampleSize);
-            }
-        }
-        out->fullRange   = fullRange;
-        out->pixelFormat = PixelFormatFor(bitDepth, out->fullRange);
+        out->codecType   = choice.codecType;
+        out->bitDepth    = choice.bitDepth;
+        out->pixelFormat = PixelFormatFor(choice.bitDepth, out->fullRange);
     }
     return true;
 }

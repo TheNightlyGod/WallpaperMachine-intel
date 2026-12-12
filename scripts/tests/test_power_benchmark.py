@@ -594,6 +594,16 @@ class InvocationTests(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("--condition", completed.stderr)
 
+    def test_power_state_reads_macos_27_powermode_as_lowpowermode(self):
+        outputs = {
+            ("pmset", "-g", "ps"): "Now drawing from 'Battery Power'",
+            ("pmset", "-g", "live"): "Currently in use:\n powermode            1\n womp                 0\n",
+        }
+        with mock.patch.object(power_benchmark, "command_output", side_effect=lambda cmd: outputs.get(tuple(cmd))):
+            state = power_benchmark.power_state()
+        self.assertEqual(state["powermode"], "powermode            1")
+        self.assertIn("lowpowermode 1", state["lowpowermode"])
+
 
 if __name__ == "__main__":
     unittest.main()

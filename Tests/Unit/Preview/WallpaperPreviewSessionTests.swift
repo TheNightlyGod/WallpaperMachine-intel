@@ -118,6 +118,53 @@ final class WallpaperPreviewSessionTests: XCTestCase {
         session.close()
     }
 
+    func testReplacingAPresetReloadsItsOpenPreviewWithoutADesktopAssignment() async throws {
+        let store = BridgeStore(bridge: WallpaperBridge(noPointer: .init()))
+        var options = BridgeSnapshotFixtures.engineOptionValues()
+        var selections: [WallpaperPreviewSession.Selection] = []
+        var surfaces: [PreviewFixtureSurface] = []
+        let session = WallpaperPreviewSession(load: { selection in
+            selections.append(selection)
+            return try WallpaperPreviewRequest(.init(wallpaperId: "a", title: "Scene", kind: .projectScene,
+                projectPath: "/fixture/a", entryFile: "scene.json", assetsPath: "/fixture/assets",
+                propertiesJson: "{}", fps: 30, scalingMode: .fill, scalingFactor: 1, volume: 0.5,
+                engineOptions: options, lutPath: nil, sceneQuality: .wallpaperEngineDefault))
+        }, makeSurface: { _, _ in
+            let surface = PreviewFixtureSurface()
+            surfaces.append(surface)
+            return surface
+        })
+        defer { session.close() }
+        store.onWallpaperFilesReplaced = session.filesWereReplaced(wallpaperID:)
+        session.setVisible(true)
+        session.open(.init(wallpaperID: "a", displayID: "primary", textOverrides: ["caption": "Old"]))
+        await settle()
+        let first = try XCTUnwrap(surfaces.first)
+        XCTAssertEqual(session.request?.engineOptions, .identity)
+        session.togglePause()
+        session.toggleMute()
+        options.colorEnabled = true
+        options.brightness = 58
+        options.saturation = 12
+        options.hueShift = 0
+        options.imageFilter = "violet"
+
+        try await store.reloadWallpaperAsync(id: "b")
+        try await store.reloadWallpaperAsync(id: "a", displayId: "primary")
+        XCTAssertEqual(first.stops, 0, "another import and a single display's Retry leave the preview alone")
+        try await store.reloadWallpaperAsync(id: "a")
+        await settle()
+        XCTAssertEqual(selections.map(\.textOverrides), [["caption": "Old"], [:]])
+        XCTAssertEqual(first.stops, 1)
+        XCTAssertEqual(surfaces.count, 2)
+        XCTAssertEqual(session.request?.engineOptions, WallpaperEngineOptions(options))
+        XCTAssertEqual(session.phase, .paused)
+        let replacement = try XCTUnwrap(surfaces.last)
+        XCTAssertEqual(replacement.mutedAtStart, true)
+        XCTAssertTrue(replacement.paused)
+        XCTAssertFalse(replacement.muted)
+    }
+
     func testPreviewSizeFitsSmallAndPortraitDisplays() {
         for visible in [CGSize(width: 640, height: 480), CGSize(width: 800, height: 1280), CGSize(width: 3440, height: 1440)] {
             let size = WallpaperPreviewWindowController.contentSize(visibleSize: visible)
@@ -165,9 +212,13 @@ private final class PreviewFixtureSurface: WallpaperPreviewSurface {
     var onFailure: ((String) -> Void)?
     var paused = false
     var muted = false
+    var mutedAtStart: Bool?
     var stops = 0
     var becomesReady = true
-    func start() async throws { if becomesReady { onReady?() } }
+    func start() async throws {
+        mutedAtStart = muted
+        if becomesReady { onReady?() }
+    }
     func setPaused(_ paused: Bool) throws { self.paused = paused }
     func setMuted(_ muted: Bool) throws { self.muted = muted }
     func applyProperties(_ json: String) throws {}

@@ -490,6 +490,266 @@ final class WallpaperBackupTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: transaction.path))
     }
 
+    private func interruptedRestore(libraryRoot: URL) throws -> (WallpaperBackupService, UserDefaults) {
+        let transaction = destination.appendingPathComponent(WallpaperBackupService.transactionDirectoryName)
+        let libraryTransaction = libraryRoot.appendingPathComponent(WallpaperBackupService.transactionDirectoryName)
+        try put("old library", "old/Library/101/project.json", in: libraryTransaction)
+        try put("new library", "Library/101/project.json", in: libraryRoot)
+        try put("old scene state", "old/SceneStorage/101/state.json", in: transaction)
+        try put("ready scene state", "ready/SceneStorage/101/state.json", in: transaction)
+        try put("new asset", "UserAssets/101/photo.png", in: destination)
+        try put("ready preset", "ready/UserAssets/PresetAssets/\(presetID)/photo.png", in: transaction)
+        try put("old config", "old/config.toml", in: transaction)
+        try put("new config", "config.toml", in: destination)
+        try put("old wallpaper", "wallpapers/101.json", in: destination)
+        try put("ready wallpaper", "ready/wallpapers/101.json", in: transaction)
+        let preferences = try defaults()
+        preferences.set("mute", forKey: PlaybackPreferences.otherAudioKey)
+        preferences.set(Data("partial value".utf8), forKey: WallpaperAutomationStore.focusRestoreKey)
+        preferences.set(Data("new collections".utf8), forKey: WallpaperCollectionStore.storageKey)
+        let journal = WallpaperBackupJournal(units: [
+            .init(path: "Library/101", existed: true),
+            .init(path: "SceneStorage/101", existed: true),
+            .init(path: "UserAssets/101", existed: false),
+            .init(path: "UserAssets/PresetAssets/\(presetID)", existed: false),
+            .init(path: "config.toml", existed: true),
+            .init(path: "wallpapers/101.json", existed: true)
+        ], originalPreferences: [
+            PlaybackPreferences.otherAudioKey: try WallpaperBackupPreferences.encode("pause"),
+            WallpaperAutomationStore.focusRestoreKey: try WallpaperBackupPreferences.encode(Data("old local state".utf8))
+        ], absentPreferences: [WallpaperCollectionStore.storageKey],
+            libraryRoot: libraryRoot == destination ? nil : libraryRoot.path,
+            libraryMarker: libraryRoot == destination ? nil : "test-drive")
+        if libraryRoot != destination { try StorageLocation.writeMarker("test-drive", at: libraryRoot) }
+        try JSONEncoder().encode(journal).write(to: transaction.appendingPathComponent("journal.json"))
+        return (WallpaperBackupService(supportRoot: destination, storageRoot: libraryRoot), preferences)
+    }
+
+    private func assertOriginalRestoreState(libraryRoot: URL, preferences: UserDefaults,
+                                            file: StaticString = #filePath, line: UInt = #line) throws {
+        for (directory, path, content) in [
+            (libraryRoot, "Library/101/project.json", "old library"),
+            (destination, "SceneStorage/101/state.json", "old scene state"),
+            (destination, "config.toml", "old config"),
+            (destination, "wallpapers/101.json", "old wallpaper")
+        ] {
+            XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent(path), encoding: .utf8), content, file: file, line: line)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("UserAssets/101").path), file: file, line: line)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("UserAssets/PresetAssets/\(presetID)").path), file: file, line: line)
+        XCTAssertEqual(preferences.string(forKey: PlaybackPreferences.otherAudioKey), "pause", file: file, line: line)
+        XCTAssertEqual(preferences.data(forKey: WallpaperAutomationStore.focusRestoreKey), Data("old local state".utf8), file: file, line: line)
+        XCTAssertNil(preferences.object(forKey: WallpaperCollectionStore.storageKey), file: file, line: line)
+        for directory in [destination, libraryRoot] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(WallpaperBackupService.transactionDirectoryName).path), file: file, line: line)
+        }
+    }
+
+    func testRollbackCanRetryAfterEveryUnitPreferenceAndCleanupBoundary() throws {
+        typealias Checkpoint = WallpaperBackupService.RecoveryCheckpoint
+        let paths = ["Library/101", "SceneStorage/101", "UserAssets/101", "UserAssets/PresetAssets/\(presetID)", "config.toml", "wallpapers/101.json"]
+        let keys = [PlaybackPreferences.otherAudioKey, WallpaperAutomationStore.focusRestoreKey, WallpaperCollectionStore.storageKey]
+        let checkpoints: [Checkpoint] = paths.flatMap { [.willRestoreUnit($0), .didRestoreUnit($0)] }
+            + ["Library/101", "SceneStorage/101", "UserAssets/101", "config.toml"].map { .didRemoveLiveUnit($0) }
+            + keys.flatMap { [.willRestorePreference($0), .didRestorePreference($0)] }
+            + [.willRecordRollback, .didRecordRollback, .willSynchronizePreferences, .didSynchronizePreferences,
+               .willCompleteRollback, .didCompleteRollback, .willRemoveLibraryTransaction, .didRemoveLibraryTransaction,
+               .willRemoveTransaction, .didRemoveTransactionContents, .didRemoveJournal]
+        let parent = root!
+        defer { root = parent }
+        for moved in [false, true] {
+            for (index, boundary) in checkpoints.enumerated() {
+                root = parent.appendingPathComponent("\(moved)-\(index)")
+                let libraryRoot = moved ? root.appendingPathComponent("drive") : destination
+                let (service, preferences) = try interruptedRestore(libraryRoot: libraryRoot)
+                var interrupted = false
+                XCTAssertThrowsError(try service.applyPendingRestore(defaults: preferences, recoveryCheckpoint: { step in
+                    if step == boundary {
+                        interrupted = true
+                        throw CocoaError(.fileWriteOutOfSpace)
+                    }
+                }), "\(boundary)")
+                XCTAssertTrue(interrupted, "\(boundary)")
+                do {
+                    let report = try service.applyPendingRestore(defaults: preferences)
+                    XCTAssertEqual(report?.recoveredInterruptedRestore, true)
+                    try assertOriginalRestoreState(libraryRoot: libraryRoot, preferences: preferences)
+                    XCTAssertNil(try service.applyPendingRestore(defaults: preferences))
+                } catch {
+                    XCTFail("Retry failed at \(boundary), moved library: \(moved): \(error)")
+                }
+            }
+        }
+    }
+
+    func testPublishedRestoreRollbackCanBeInterruptedAndRetriedWithoutReapplyingPending() async throws {
+        let original = try fixture()
+        let target = try defaults()
+        try put("old config", "config.toml", in: destination)
+        target.set("pause", forKey: PlaybackPreferences.otherAudioKey)
+        try WallpaperBackupService(supportRoot: source).export(to: package, includeLibrary: true,
+            preferences: .init(defaults: original, domainName: domainName(for: original)))
+        let service = WallpaperBackupService(supportRoot: destination)
+        let preview = try service.preview(package: package, preferences: .init(defaults: target, domainName: domainName(for: target)))
+        try service.stageRestore(package: package, preview: preview, policy: .replace)
+        XCTAssertThrowsError(try service.applyPendingRestore(defaults: target, domainName: domainName(for: target),
+            beforePublish: { if $0 == "Preferences" { throw CocoaError(.fileWriteOutOfSpace) } },
+            recoveryCheckpoint: { if $0 == .didRestoreUnit("config.toml") { throw CocoaError(.fileWriteOutOfSpace) } }))
+        try put(#""prior startup failure""#, ".BackupRestoreFailure.json", in: destination)
+        _ = try service.applyPendingRestore(defaults: target)
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("config.toml"), encoding: .utf8), "old config")
+        XCTAssertEqual(target.string(forKey: PlaybackPreferences.otherAudioKey), "pause")
+        XCTAssertTrue(service.pendingRestore)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("Library/101").path))
+        try service.cancelPendingRestore()
+        XCTAssertFalse(service.pendingRestore)
+        XCTAssertNil(try service.applyPendingRestore(defaults: target))
+    }
+
+    func testCommittedMovedLibraryCleanupCanRetryAfterItsTransactionWasRemoved() throws {
+        let libraryRoot = root.appendingPathComponent("drive")
+        let (service, preferences) = try interruptedRestore(libraryRoot: libraryRoot)
+        let transaction = destination.appendingPathComponent(WallpaperBackupService.transactionDirectoryName)
+        let journalURL = transaction.appendingPathComponent("journal.json")
+        var journal = try JSONDecoder().decode(WallpaperBackupJournal.self, from: Data(contentsOf: journalURL))
+        journal.preferencesCommitted = true
+        try JSONEncoder().encode(journal).write(to: journalURL)
+        try put("stale pending", "manifest.json", in: destination.appendingPathComponent(WallpaperBackupService.pendingDirectoryName))
+        XCTAssertThrowsError(try service.applyPendingRestore(defaults: preferences, recoveryCheckpoint: {
+            if $0 == .didRemoveLibraryTransaction { throw CocoaError(.fileWriteOutOfSpace) }
+        }))
+        XCTAssertFalse(service.pendingRestore)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journalURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: libraryRoot.appendingPathComponent(WallpaperBackupService.transactionDirectoryName).path))
+        _ = try service.applyPendingRestore(defaults: preferences)
+        XCTAssertEqual(try String(contentsOf: libraryRoot.appendingPathComponent("Library/101/project.json"), encoding: .utf8), "new library")
+        XCTAssertEqual(preferences.string(forKey: PlaybackPreferences.otherAudioKey), "mute")
+        XCTAssertNil(try service.applyPendingRestore(defaults: preferences))
+    }
+
+    func testCommittedCleanupKeepsTheJournalUntilAllOtherTransactionContentsAreGone() throws {
+        let parent = root!
+        defer { root = parent }
+        let checkpoints: [WallpaperBackupService.RecoveryCheckpoint] = [
+            .willRemoveLibraryTransaction, .didRemoveLibraryTransaction, .willRemoveTransaction,
+            .didRemoveTransactionContents, .didRemoveJournal
+        ]
+        for (index, boundary) in checkpoints.enumerated() {
+            root = parent.appendingPathComponent("cleanup-\(index)")
+            let libraryRoot = root.appendingPathComponent("drive")
+            let (service, preferences) = try interruptedRestore(libraryRoot: libraryRoot)
+            let transaction = destination.appendingPathComponent(WallpaperBackupService.transactionDirectoryName)
+            let journalURL = transaction.appendingPathComponent("journal.json")
+            var journal = try JSONDecoder().decode(WallpaperBackupJournal.self, from: Data(contentsOf: journalURL))
+            journal.preferencesCommitted = true
+            try JSONEncoder().encode(journal).write(to: journalURL)
+            XCTAssertThrowsError(try service.applyPendingRestore(defaults: preferences, recoveryCheckpoint: {
+                if $0 == boundary { throw CocoaError(.fileWriteOutOfSpace) }
+            }))
+            if boundary == .didRemoveJournal {
+                XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: transaction.path).isEmpty)
+            }
+            _ = try service.applyPendingRestore(defaults: preferences)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: transaction.path))
+            XCTAssertEqual(try String(contentsOf: libraryRoot.appendingPathComponent("Library/101/project.json"), encoding: .utf8), "new library")
+            XCTAssertEqual(preferences.string(forKey: PlaybackPreferences.otherAudioKey), "mute")
+        }
+    }
+
+    func testCompletedRecoveryStillWaitsForTheRecordedLibraryDrive() throws {
+        let parent = root!
+        defer { root = parent }
+        for committed in [false, true] {
+            root = parent.appendingPathComponent("offline-\(committed)")
+            let libraryRoot = root.appendingPathComponent("drive")
+            let (service, preferences) = try interruptedRestore(libraryRoot: libraryRoot)
+            let transaction = destination.appendingPathComponent(WallpaperBackupService.transactionDirectoryName)
+            let journalURL = transaction.appendingPathComponent("journal.json")
+            if committed {
+                var journal = try JSONDecoder().decode(WallpaperBackupJournal.self, from: Data(contentsOf: journalURL))
+                journal.preferencesCommitted = true
+                try JSONEncoder().encode(journal).write(to: journalURL)
+            }
+            XCTAssertThrowsError(try service.applyPendingRestore(defaults: preferences, recoveryCheckpoint: {
+                if $0 == .didRemoveLibraryTransaction { throw CocoaError(.fileWriteOutOfSpace) }
+            }))
+            let unplugged = root.appendingPathComponent("unplugged")
+            try FileManager.default.moveItem(at: libraryRoot, to: unplugged)
+            try FileManager.default.createDirectory(at: libraryRoot, withIntermediateDirectories: false)
+            XCTAssertThrowsError(try service.applyPendingRestore(defaults: preferences))
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: libraryRoot.path).isEmpty)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: journalURL.path))
+            try FileManager.default.removeItem(at: libraryRoot)
+            try FileManager.default.moveItem(at: unplugged, to: libraryRoot)
+            _ = try service.applyPendingRestore(defaults: preferences)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: transaction.path))
+            if !committed { try assertOriginalRestoreState(libraryRoot: libraryRoot, preferences: preferences) }
+        }
+    }
+
+    func testRecoveryDoesNotAcceptNewLiveDataWhenTheOldCopyIsMissing() throws {
+        let (service, preferences) = try interruptedRestore(libraryRoot: destination)
+        let transaction = destination.appendingPathComponent(WallpaperBackupService.transactionDirectoryName)
+        try FileManager.default.removeItem(at: transaction.appendingPathComponent("old/config.toml"))
+        XCTAssertThrowsError(try service.applyPendingRestore(defaults: preferences))
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("config.toml"), encoding: .utf8), "new config")
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("Library/101/project.json"), encoding: .utf8), "new library")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: transaction.appendingPathComponent("old/Library/101").path))
+        XCTAssertEqual(preferences.string(forKey: PlaybackPreferences.otherAudioKey), "mute")
+    }
+
+    func testRecoveryDoesNotConfuseAnUnpublishedReplacementWithTheMissingOriginal() throws {
+        let (service, preferences) = try interruptedRestore(libraryRoot: destination)
+        try FileManager.default.removeItem(at: destination.appendingPathComponent("wallpapers/101.json"))
+        XCTAssertThrowsError(try service.applyPendingRestore(defaults: preferences))
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("config.toml"), encoding: .utf8), "new config")
+        XCTAssertEqual(preferences.string(forKey: PlaybackPreferences.otherAudioKey), "mute")
+    }
+
+    func testRecoveryRejectsAReplacedLiveFileAfterReturningTheOriginal() throws {
+        let (service, preferences) = try interruptedRestore(libraryRoot: destination)
+        XCTAssertThrowsError(try service.applyPendingRestore(defaults: preferences, recoveryCheckpoint: {
+            if $0 == .didRestoreUnit("config.toml") { throw CocoaError(.fileWriteOutOfSpace) }
+        }))
+        let original = destination.appendingPathComponent("config.toml")
+        try FileManager.default.moveItem(at: original, to: root.appendingPathComponent("removed-original"))
+        try put("unrelated live file", "config.toml", in: destination)
+        XCTAssertThrowsError(try service.applyPendingRestore(defaults: preferences))
+        XCTAssertEqual(try String(contentsOf: original, encoding: .utf8), "unrelated live file")
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("Library/101/project.json"), encoding: .utf8), "new library")
+        XCTAssertEqual(preferences.string(forKey: PlaybackPreferences.otherAudioKey), "mute")
+    }
+
+    func testRecoveryRejectsLinkedCopiesBeforeChangingAnyUnits() throws {
+        let parent = root!
+        defer { root = parent }
+        for (index, path) in ["old/config.toml", "ready/wallpapers/101.json", "old/Library"].enumerated() {
+            root = parent.appendingPathComponent("links-\(index)")
+            let (service, preferences) = try interruptedRestore(libraryRoot: destination)
+            let transaction = destination.appendingPathComponent(WallpaperBackupService.transactionDirectoryName)
+            let copy = transaction.appendingPathComponent(path)
+            let outside = root.appendingPathComponent("outside")
+            try FileManager.default.moveItem(at: copy, to: outside)
+            try FileManager.default.createSymbolicLink(at: copy, withDestinationURL: outside)
+            XCTAssertThrowsError(try service.applyPendingRestore(defaults: preferences))
+            XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("config.toml"), encoding: .utf8), "new config")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+            XCTAssertEqual(preferences.string(forKey: PlaybackPreferences.otherAudioKey), "mute")
+        }
+    }
+
+    private final class UnsynchronizedDefaults: UserDefaults, @unchecked Sendable {
+        override func synchronize() -> Bool { false }
+    }
+
+    func testRecoveryRetriesAfterPreferencesSynchronizationFails() throws {
+        let (service, preferences) = try interruptedRestore(libraryRoot: destination)
+        let failing = try XCTUnwrap(UnsynchronizedDefaults(suiteName: domainName(for: preferences)))
+        XCTAssertThrowsError(try service.applyPendingRestore(defaults: failing))
+        _ = try service.applyPendingRestore(defaults: preferences)
+        try assertOriginalRestoreState(libraryRoot: destination, preferences: preferences)
+    }
+
     func testChangedPackageCannotStageOverAnExistingPendingRestore() async throws {
         let original = try fixture()
         let targetDefaults = try defaults()
@@ -578,6 +838,11 @@ final class WallpaperBackupTests: XCTestCase {
         original.set(try JSONEncoder().encode(Archive(items: [preset])), forKey: WallpaperPresetStore.preferenceKey)
         let collections = WallpaperCollectionStore(defaults: original)
         let collection = try collections.create(name: "Night collection", wallpaperIDs: ["101"])
+        let metadata = WallpaperMetadataStore(defaults: original)
+        metadata.setRating(5, for: "101")
+        try metadata.addTag("Cozy", to: "101")
+        try metadata.setNote("Evening favorite", for: "101")
+        metadata.setExcludedFromRotation(true, for: "202")
         let playlists = PlaylistStore(defaults: original)
         playlists.update("display-one") {
             $0.mode = .rotate
@@ -586,6 +851,11 @@ final class WallpaperBackupTests: XCTestCase {
             $0.interval = 45
             $0.trigger = .unlock
             $0.waitsForClipEnd = true
+            $0.skipRecentDays = 7
+            $0.preferHigherRated = true
+            $0.smartQuery = SmartPlaylistQuery(
+                requiredTags: ["Cozy"], excludedTags: ["Loud"], types: [.scene, .still],
+                minimumRating: 4, maximumEnergy: .medium, favoritesOnly: true, excludeMature: true)
         }
         let plan = try playlists.savePlan(from: "display-one", name: "Night plan")
         let placement = try StillImagePlacement(x: 0.2, y: 0.7, zoom: 1.5)
@@ -604,12 +874,18 @@ final class WallpaperBackupTests: XCTestCase {
         XCTAssertEqual(restoredProperty.value, .string(destinationAsset))
         XCTAssertEqual(try String(contentsOf: URL(fileURLWithPath: destinationAsset), encoding: .utf8), "retained by the preset")
         XCTAssertEqual(WallpaperCollectionStore(defaults: targetDefaults).collection(id: collection.id), collection)
+        let restoredMetadata = WallpaperMetadataStore(defaults: targetDefaults)
+        XCTAssertEqual(restoredMetadata.metadata(for: "101"), WallpaperMetadata(customTags: ["Cozy"], rating: 5, note: "Evening favorite"))
+        XCTAssertTrue(restoredMetadata.isExcluded("202"))
         let restoredPlaylists = PlaylistStore(defaults: targetDefaults)
         XCTAssertEqual(restoredPlaylists.plan(id: plan.id), plan)
         XCTAssertEqual(restoredPlaylists.playlist(for: "display-one").collectionID, collection.id)
         XCTAssertEqual(restoredPlaylists.playlist(for: "display-one").trigger, .unlock, "a playlist that changes on unlock restores as one")
         XCTAssertEqual(restoredPlaylists.plan(id: plan.id)?.playlist.trigger, .unlock)
         XCTAssertTrue(restoredPlaylists.playlist(for: "display-one").waitsForClipEnd, "it still waits for videos to finish")
+        XCTAssertEqual(restoredPlaylists.playlist(for: "display-one").skipRecentDays, 7)
+        XCTAssertTrue(restoredPlaylists.playlist(for: "display-one").preferHigherRated)
+        XCTAssertEqual(restoredPlaylists.playlist(for: "display-one").smartQuery, playlists.playlist(for: "display-one").smartQuery)
         XCTAssertEqual(StillImagePlacementStore(defaults: targetDefaults, library: destination.appendingPathComponent("Library"))
             .placement(wallpaperID: "image-test", displayID: "display-one"), placement)
     }
@@ -809,6 +1085,23 @@ final class WallpaperBackupTests: XCTestCase {
         }
     }
 
+    func testShowingTheMenuBarIconIsBackedUpAndOnlyABooleanRestores() throws {
+        let preferences = try defaults()
+        MenuBarIconVisibility.save(false, in: preferences, center: NotificationCenter())
+        let export = try WallpaperBackupPreferences(defaults: preferences, domainName: domainName(for: preferences))
+        let key = MenuBarIconVisibility.defaultsKey
+
+        let stored = try WallpaperBackupPreferences.decode(XCTUnwrap(export.values[key], key))
+        try WallpaperBackupPreferences.validate(stored, forKey: key)
+        XCTAssertEqual(stored as? Bool, false)
+        for value: Any in [true, false] {
+            XCTAssertNoThrow(try WallpaperBackupPreferences.validate(value, forKey: key), "\(value)")
+        }
+        for value: Any in ["false", 0, 1, NSNull(), [false]] {
+            XCTAssertThrowsError(try WallpaperBackupPreferences.validate(value, forKey: key), "\(value)")
+        }
+    }
+
     func testTileZoomIsBackedUpAndOnlyAZoomStepRestores() throws {
         let preferences = try defaults()
         PanelPreferences.setTileZoom(2, in: preferences)
@@ -860,6 +1153,83 @@ final class WallpaperBackupTests: XCTestCase {
         }
     }
 
+    /// "When windows cover the desktop" is backed up with every choice the row offers, Mute and
+    /// Reduce volume included, and only those restore.
+    func testTheCoveredDesktopChoiceIsBackedUpAndOnlyAnOfferedOneRestores() throws {
+        let preferences = try defaults()
+        PlaybackPreferences(defaults: preferences).desktopCoveredAction = .reduceVolume
+        let export = try WallpaperBackupPreferences(defaults: preferences, domainName: domainName(for: preferences))
+        let key = "WallpaperMachine.desktopCoveredAction"
+
+        let stored = try WallpaperBackupPreferences.decode(XCTUnwrap(export.values[key], key))
+        try WallpaperBackupPreferences.validate(stored, forKey: key)
+        XCTAssertEqual(stored as? String, "reduceVolume")
+        for action in DesktopCoveredAction.allCases {
+            XCTAssertNoThrow(try WallpaperBackupPreferences.validate(action.rawValue, forKey: key), action.rawValue)
+        }
+        for value: Any in ["stop", "", "louder", 1, true] {
+            XCTAssertThrowsError(try WallpaperBackupPreferences.validate(value, forKey: key), "\(value)")
+        }
+    }
+
+    func testSwitchTransitionPreferencesAreBackedUpAndValidated() throws {
+        let preferences = try defaults()
+        let playback = PlaybackPreferences(defaults: preferences)
+        playback.switchTransitionStyle = .zoomFade
+        playback.switchTransitionDuration = 0.85
+        let export = try WallpaperBackupPreferences(defaults: preferences, domainName: domainName(for: preferences))
+
+        let styleKey = PlaybackPreferences.switchTransitionStyleKey
+        let durationKey = PlaybackPreferences.switchTransitionDurationKey
+        let storedStyle = try WallpaperBackupPreferences.decode(XCTUnwrap(export.values[styleKey], styleKey))
+        try WallpaperBackupPreferences.validate(storedStyle, forKey: styleKey)
+        XCTAssertEqual(storedStyle as? String, "zoomFade")
+
+        let storedDuration = try WallpaperBackupPreferences.decode(XCTUnwrap(export.values[durationKey], durationKey))
+        try WallpaperBackupPreferences.validate(storedDuration, forKey: durationKey)
+        XCTAssertEqual((storedDuration as? NSNumber)?.doubleValue ?? 0, 0.85, accuracy: 1e-9)
+
+        for style in SwitchTransitionStyle.allCases {
+            XCTAssertNoThrow(try WallpaperBackupPreferences.validate(style.rawValue, forKey: styleKey), style.rawValue)
+        }
+        for bad: Any in ["ripple", "", "Fade", 1, true, NSNull()] {
+            XCTAssertThrowsError(try WallpaperBackupPreferences.validate(bad, forKey: styleKey), "\(bad)")
+        }
+        for duration in [0.15, 0.2, 1.0, 2.0] {
+            XCTAssertNoThrow(
+                try WallpaperBackupPreferences.validate(NSNumber(value: duration), forKey: durationKey), "\(duration)")
+        }
+        for bad: Any in [0.0, 0.14, 2.01, -0.5, "0.5", true, false, Double.nan, Double.infinity] {
+            XCTAssertThrowsError(try WallpaperBackupPreferences.validate(bad, forKey: durationKey), "\(bad)")
+        }
+    }
+
+    func testThemeBackupValidatesChristmasAndLiquidGlassPreferences() throws {
+        let key = AppThemeStore.defaultsKey
+        let valid: [String: String] = [
+            "mode": "dark", "accent": "#d9363e", "tone": "cool", "icon": "night",
+            "halloween": "off", "christmas": "always", "windowStyle": "liquidGlass",
+            "glassTransparency": "65",
+        ]
+        XCTAssertNoThrow(try WallpaperBackupPreferences.validate(valid, forKey: key))
+        XCTAssertNoThrow(try WallpaperBackupPreferences.validate(["glassTransparency": "0"], forKey: key))
+        XCTAssertNoThrow(try WallpaperBackupPreferences.validate(["glassTransparency": "100"], forKey: key))
+
+        let invalidRecords: [[String: String]] = [
+            ["christmas": "festive"],
+            ["windowStyle": "acrylic"],
+            ["glassTransparency": "-1"],
+            ["glassTransparency": "101"],
+            ["glassTransparency": "050"],
+            ["glassTransparency": "50.5"],
+            ["glassTransparency": "fifty"],
+            ["unknownKey": "value"],
+        ]
+        for bad in invalidRecords {
+            XCTAssertThrowsError(try WallpaperBackupPreferences.validate(bad, forKey: key), "\(bad)")
+        }
+    }
+
     /// Muting every wallpaper is local to this Mac: a backup never carries it, and a package that
     /// claims to cannot silence a Mac whose owner did not ask.
     func testMutingEveryWallpaperIsNeitherBackedUpNorRestored() async throws {
@@ -900,6 +1270,18 @@ final class WallpaperBackupTests: XCTestCase {
             ("WallpaperMachine.playlists", Data(#"{"screen":{"mode":"rotate","trigger":"weekly"}}"#.utf8)),
             ("WallpaperMachine.playlists", Data(#"{"screen":{"mode":"rotate","trigger":5}}"#.utf8)),
             ("WallpaperMachine.playlists", Data(#"{"screen":{"mode":"rotate","waitsForClipEnd":1}}"#.utf8)),
+            ("WallpaperMachine.playlists", Data(#"{"screen":{"mode":"rotate","skipRecentDays":-1}}"#.utf8)),
+            ("WallpaperMachine.playlists", Data(#"{"screen":{"mode":"rotate","skipRecentDays":400}}"#.utf8)),
+            ("WallpaperMachine.playlists", Data(#"{"screen":{"mode":"rotate","preferHigherRated":1}}"#.utf8)),
+            ("WallpaperMachine.playlists", Data(#"{"screen":{"mode":"rotate","source":"smart","smartQuery":{"minimumRating":6}}}"#.utf8)),
+            ("WallpaperMachine.playlists", Data(#"{"screen":{"mode":"rotate","source":"smart","smartQuery":{"maximumEnergy":"extreme"}}}"#.utf8)),
+            ("WallpaperMachine.playlists", Data(#"{"screen":{"mode":"rotate","source":"smart","smartQuery":{"types":["audio"]}}}"#.utf8)),
+            ("WallpaperMachine.playlists", Data(#"{"screen":{"mode":"rotate","source":"smart","smartQuery":{"favoritesOnly":1}}}"#.utf8)),
+            ("WallpaperMachine.wallpaperMetadata", Data(#"{"w1":{"rating":6}}"#.utf8)),
+            ("WallpaperMachine.wallpaperMetadata", Data(#"{"w1":{"rating":true}}"#.utf8)),
+            ("WallpaperMachine.wallpaperMetadata", Data(#"{"w1":{"customTags":["a","A"]}}"#.utf8)),
+            ("WallpaperMachine.wallpaperMetadata", Data(#"{"w1":{"excludedFromRotation":1}}"#.utf8)),
+            ("WallpaperMachine.wallpaperMetadata", Data(#"{"w1":{"unknownField":true}}"#.utf8)),
             ("WallpaperMachine.playlistPlans", Data(#"[{"id":"p","name":"Bad","playlist":{"mode":"rotate","trigger":"weekly"}}]"#.utf8)),
             ("WallpaperMachine.imagePlacements", Data(#"{"version":1,"placements":{"w":{"screen":{"x":2,"y":0.5,"zoom":1}}}}"#.utf8)),
             ("WallpaperMachine.imagePlacements", Data(#"{"version":2,"placements":{}}"#.utf8)),
@@ -1136,6 +1518,14 @@ final class WallpaperBackupTests: XCTestCase {
         incoming.schedule("new", at: deadline)
         live.set(try JSONEncoder().encode(["300"]), forKey: "WallpaperMachine.favoriteWallpaperIDs")
         original.set(try JSONEncoder().encode(["100"]), forKey: "WallpaperMachine.favoriteWallpaperIDs")
+        let liveMetadata = WallpaperMetadataStore(defaults: live)
+        liveMetadata.setRating(5, for: "shared-wp")
+        try liveMetadata.addTag("Local", to: "shared-wp")
+        let incomingMetadata = WallpaperMetadataStore(defaults: original)
+        incomingMetadata.setRating(2, for: "shared-wp")
+        incomingMetadata.setExcludedFromRotation(true, for: "shared-wp")
+        incomingMetadata.setRating(4, for: "backup-only-wp")
+        try incomingMetadata.addTag("Imported", to: "backup-only-wp")
         // Check the exported records as well as the restored stores so a lost
         // newly added display is traced to its snapshot, archive, or publication.
         let snapshot = try WallpaperBackupPreferences(defaults: original, domainName: domainName(for: original))
@@ -1165,6 +1555,11 @@ final class WallpaperBackupTests: XCTestCase {
         XCTAssertEqual(after.playlist(for: "new").wallpaperIDs, ["z", "x", "y"])
         XCTAssertEqual(after.nextChange["new"], deadline)
         XCTAssertEqual(Set(try JSONDecoder().decode([String].self, from: XCTUnwrap(live.data(forKey: "WallpaperMachine.favoriteWallpaperIDs")))), ["300", "100"])
+        let afterMetadata = WallpaperMetadataStore(defaults: live)
+        XCTAssertEqual(afterMetadata.metadata(for: "shared-wp"), WallpaperMetadata(customTags: ["Local"], rating: 5),
+                       "conflicting local metadata record is preserved whole under keepExisting")
+        XCTAssertEqual(afterMetadata.metadata(for: "backup-only-wp"), WallpaperMetadata(customTags: ["Imported"], rating: 4),
+                       "independent metadata records from backup are imported")
     }
 
     func testPlainTextAndNamesKeepSourceRootWhileOnlyResourcePathsMove() async throws {

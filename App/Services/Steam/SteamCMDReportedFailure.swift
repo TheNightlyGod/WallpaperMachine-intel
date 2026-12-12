@@ -31,7 +31,7 @@ enum SteamCMDReportedFailure: String, Sendable {
     var message: String {
         switch self {
         case .cachedCredentials:
-            String(localized: "Your saved Steam sign-in has expired or was revoked. Try again and sign in to Steam.")
+            String(localized: "Steam refused your saved sign-in. Sign in again.")
         case .steamGuard:
             String(localized: "Steam Guard was rejected, cancelled or expired. Try again, enter your password, then approve the new request or use a new code.")
         case .connection:

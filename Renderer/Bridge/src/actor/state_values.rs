@@ -173,7 +173,7 @@ pub(crate) fn prepare_apply(
     let preserve_primary_mirror = !user_initiated
         && primary_identity.is_some_and(|identity| {
             config.monitors.iter().any(|row| {
-                &row.selector == identity && row.mode.eq_ignore_ascii_case("mirror")
+                &row.selector == identity && row.is_mirror()
             })
         });
     let mut effective_enabled = draft.effective_enabled_displays(&active);
@@ -324,6 +324,8 @@ mod tests {
     fn pending() -> WallpaperOptionsDraft {
         let mut config = WallpaperConfig::new_for("aurora", "scene");
         config.monitors = vec![MonitorRender {
+            volume: None,
+            muted: None,
             selector: SerializedSelector::Primary,
             scaling_mode: "fit".to_owned(),
             scaling_factor: 1.7,
@@ -585,6 +587,8 @@ mod tests {
                     wallpaper.monitors.clear();
                     if render_primary {
                         wallpaper.monitors.push(MonitorRender {
+                            volume: None,
+                            muted: None,
                             selector: SerializedSelector::Primary,
                             scaling_mode: "fit".to_owned(),
                             scaling_factor: 2.3,

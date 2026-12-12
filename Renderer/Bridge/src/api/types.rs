@@ -1,3 +1,9 @@
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct BridgeSystemMediaScene {
+    pub handle: u64,
+    pub load_id: u64,
+}
+
 /// Player data read by the native host. Artwork is bounded RGBA8, never a path or URL.
 #[derive(Clone, Debug, Default, uniffi::Record)]
 pub struct BridgeMediaSnapshot {
@@ -72,6 +78,9 @@ pub enum BridgeScalingMode {
     /// `Match`'s picture, with the room around it filled by a blurred,
     /// darkened copy of the same picture.
     MatchBlurred,
+    /// `Fill`'s picture, with any room left when scaled down filled by a
+    /// blurred, darkened copy of the same picture.
+    FillBlurred,
 }
 
 /// Where a wallpaper sits on one display when that display leaves room around
@@ -129,6 +138,14 @@ pub struct BridgeLockScreenScene {
     /// A plain video's border colour in Fit-style modes: the project's `schemecolor`
     /// property (WE `sub_1400FFCB0`); `None` when the project has none, which is black.
     pub border_color: Option<BridgeRgb>,
+    /// Whether this wallpaper allows system media integration on the lock screen
+    /// or screen saver. Plain videos are always false.
+    #[uniffi(default = false)]
+    pub media_integration_enabled: bool,
+    /// Whether this wallpaper allows system audio response on the lock screen
+    /// or screen saver. Plain videos are always false.
+    #[uniffi(default = false)]
+    pub audio_response_enabled: bool,
 }
 
 /// The window of one open scene wallpaper: the live scene of a display, or
@@ -184,10 +201,13 @@ pub struct BridgeWebWallpaper {
     /// look.
     pub media_integration_enabled: bool,
     /// Wallpaper Engine `applyUserProperties` payload for every user-editable
-    /// property, overrides applied over defaults. Each entry is
-    /// `{ "value": …, "type": "<authored kind>" }`, plus `"fileFilter"` on
-    /// file and directory properties that declared one and `"mode"` on
-    /// directory properties.
+    /// property, overrides applied over defaults. Each entry is the property as
+    /// authored, with its current value: `{ "value": ..., "type": ... }` plus
+    /// `text`, `order` and `condition`, a slider's `min`, `max`, `step`,
+    /// `precision` and `fraction`, a combo's `options`, and a file or directory's
+    /// `fileType`, `fileFilter` and (directories) `mode`. Projects that declare
+    /// `supportsaudioprocessing` also get the built-in `"audioprocessing"` bool,
+    /// which follows the wallpaper's audio-response setting.
     pub properties_json: String,
 }
 
@@ -266,6 +286,16 @@ pub struct BridgeAudioSpectrum {
     pub generation: u64,
     pub stereo: bool,
     pub bins: Vec<f32>,
+}
+
+/// Full-resolution process-wide system audio spectrum (224 unclamped floats:
+/// `left64, right64, left32, right32, left16, right16`), for forwarding
+/// desktop analysis directly into the lock-screen / screen-saver extension.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct BridgeAudioSpectrumFull {
+    pub generation: u64,
+    pub stereo: bool,
+    pub bands: Vec<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -375,8 +405,17 @@ pub struct BridgeDisplayConfigRow {
     pub max_fps: u32,
     pub muted: bool,
     pub volume: f32,
+    /// The display's playback differs from the defaults, or its Enabled switch
+    /// waits for Apply. It is not a pending marker for the other settings:
+    /// that is `staged`.
     pub dirty: bool,
     pub can_restore_defaults: bool,
+    /// One of this display's settings that wait for Apply (its scale factor or
+    /// its Enabled switch) differs from what is saved: Apply saves it and
+    /// Revert undoes it. Scaling mode, frame rate and position are saved at
+    /// once and never make it true.
+    #[uniffi(default = false)]
+    pub staged: bool,
 }
 
 /// Range and granularity of a slider property.
@@ -413,7 +452,7 @@ pub struct BridgePropertyDescriptor {
     pub label_html: String,
     /// The current value of the property.
     /// It includes edits that have not been applied yet,
-    /// which is why `dirty` exists next to it.
+    /// which is why `staged` exists next to it.
     pub value: BridgePropertyValue,
     /// The value the wallpaper's author shipped, as authored.
     /// Edits never change it; it is what the property is compared
@@ -428,7 +467,9 @@ pub struct BridgePropertyDescriptor {
     pub file_filter: Option<BridgeFileFilter>,
     /// Present on directory properties only.
     pub directory_mode: Option<BridgeDirectoryMode>,
-    /// Edited but not applied yet.
+    /// The value differs from the author's default, pending edits included.
+    /// It stays true after Apply saves a changed value; whether the value
+    /// waits for Apply is `staged`.
     pub dirty: bool,
     /// Reported for the restore-defaults control of the host's editor.
     /// The bridge decides it so that every host offers the action
@@ -447,6 +488,11 @@ pub struct BridgePropertyDescriptor {
     pub asset_missing: bool,
     /// The user's own path, for display; `None` when the property is not set.
     pub asset_source_path: Option<String>,
+    /// The value differs from the saved one: an edit waits for Apply, which
+    /// saves it, or Revert, which undoes it. A file or directory is saved the
+    /// moment it is picked and is never staged.
+    #[uniffi(default = false)]
+    pub staged: bool,
 }
 
 /// The options page of one wallpaper: its properties, where it runs, and its
@@ -480,6 +526,12 @@ pub struct BridgeWallpaperOptionsSnapshot {
     /// Wallpaper Engine's per-wallpaper options for a scene or a video; `None`
     /// for a web page and a wallpaper of unknown kind, which have none.
     pub engine_options: Option<BridgeEngineOptions>,
+    /// Optional per-wallpaper internal render scale override (`0.25..=1.0`),
+    /// or `None` when using the global setting.
+    pub render_scale_override: Option<f32>,
+    /// Optional per-wallpaper scene quality override, or `None` when using the
+    /// global `[quality.scene]` setting.
+    pub scene_quality_override: Option<BridgeSceneQuality>,
 }
 
 /// One of Wallpaper Engine's per-wallpaper options (the properties
@@ -509,12 +561,17 @@ pub struct BridgeEngineOptionRow {
     pub default_value: BridgePropertyValue,
     /// Present for the sliders only.
     pub slider: Option<BridgeSliderMetadata>,
-    /// The value differs from the default, like a property's `dirty`.
+    /// The value differs from the default, pending edits included, like a
+    /// property's `dirty`; whether it waits for Apply is `staged`.
     pub modified: bool,
     /// False for the colour sliders while the colour switch is off and for the
     /// filter strength while no image filter is chosen. Such a row is listed;
     /// the host decides whether to show it.
     pub enabled: bool,
+    /// The value differs from the saved one: an edit waits for Apply, which
+    /// saves it, or Revert, which undoes it.
+    #[uniffi(default = false)]
+    pub staged: bool,
 }
 
 /// The per-wallpaper options of one scene or video, and the image filters the
@@ -971,6 +1028,18 @@ pub struct BridgeSettingsSnapshot {
     /// settings. The host's mute of every wallpaper is layered on top and
     /// never written into them, so the panel names these beside it.
     pub muted_wallpaper_count: u32,
+    /// Sensitivity multiplier applied to 30 Hz audio-response spectrum bands
+    /// before web clamping (`0.25..=4.0`, default `1.0`).
+    pub audio_response_sensitivity: f32,
+    /// Noise floor in decibels for 30 Hz audio-response spectrum analysis
+    /// (`-72.0..=-24.0`, default `-48.0`).
+    pub audio_response_noise_floor_db: f32,
+    /// Exponential temporal smoothing factor for 30 Hz audio-response spectrum
+    /// bands (`0.0..=0.90`, default `0.0`).
+    pub audio_response_smoothing: f32,
+    /// Optional target application bundle identifier for per-app system audio
+    /// capture (`None` = all system audio excluding this app).
+    pub audio_response_target_app: Option<String>,
 }
 
 /// Everything the panel shows, in one answer.
@@ -1088,6 +1157,16 @@ pub struct BridgeRendererSurfaceCounters {
     /// neither figure is a residency or process-footprint measurement.
     pub video_conversion_live_bytes: u64,
     pub video_conversion_peak_live_bytes: u64,
+    /// Bytes allocated for this surface's Metal render targets (colour, depth,
+    /// multisample, blurred backdrop and MetalFX targets, deduplicated).
+    /// Always-live atomic gauge updated on compile/resize/release, never per frame.
+    pub render_target_bytes: u64,
+    /// Bytes allocated for this surface's static and dynamic scene geometry
+    /// buffers (deduplicated). Always-live atomic gauge, never per frame.
+    pub geometry_buffer_bytes: u64,
+    /// Whether Extended Dynamic Range (EDR) output is currently active on this
+    /// surface.
+    pub edr_active: bool,
 }
 
 /// One pull of the renderer counters, plus the process-wide values that belong
@@ -1243,6 +1322,8 @@ impl From<wallpaper_core::SceneCapabilityProbe> for BridgeSceneCapability {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct BridgeUserShortcut {
     pub scene_handle: u64,
+    /// Exact wallpaper ID that owns `scene_handle`, resolved atomically by the bridge.
+    pub wallpaper_id: String,
     pub property: String,
     pub value: String,
 }

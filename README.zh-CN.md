@@ -65,7 +65,10 @@
 brew install --cask wallpapermachine
 ```
 
-接下来由首次使用引导带你完成设置，此后应用会自行更新。[安装指南](https://www.wallpapermachine.app/zh/guides/install/)配有图片，逐步介绍每一个步骤。
+使用 Nix？[Nix 指南](docs/nix.md)介绍了 flake 软件包，以及通过 Home Manager 或
+nix-darwin 声明式配置应用的方法。
+
+接下来由首次使用引导带你完成设置。应用会自动检查更新，下载前会先询问你。[安装指南](https://www.wallpapermachine.app/zh/guides/install/)配有图片，逐步介绍每一个步骤。
 
 - **开箱即用：** 内置视频壁纸 Aurora Drift、pixiv 插画、你自己的视频和图片，以及无需登录即可浏览整个创意工坊。
 - **使用拥有 Wallpaper Engine 的 Steam 账户：** 从创意工坊下载，以及播放场景壁纸；场景壁纸需要用到你所拥有的 Wallpaper Engine 中的共享资源。
@@ -90,10 +93,11 @@ brew install --cask wallpapermachine
 | [**能耗**](docs/features/performance.md#energy-use) | “设置 → 性能”会显示应用消耗的功率；在笔记本电脑上，还会显示它每小时消耗的电量占满电的比例。在那里更改设置，它会对比前后的差异。每张已安装的壁纸在测量后都会有自己的能耗评级。 |
 | [**原生体验**](docs/features/appearance.md) | 和 macOS 的其他部分一样，支持浅色、深色和你的强调色，界面提供 [English、简体中文、繁體中文、日本語、한국어和 Português](docs/features/control-panel.md#language)。 |
 | [**导入**](docs/features/control-panel.md#downloads-and-import) | 带入你已有的 Wallpaper Engine 文件夹，或你自己的视频和图片。把它们拖到壁纸库或程序坞图标上，或使用“导入”；应用会复制它们，原文件保持不动。 |
+| [**关联文件夹**](docs/features/linked-folders.md) | 只需关联一次你自己的壁纸文件夹：放进去的壁纸会出现在壁纸库中；打开**同步删除**后，从中删除的文件也会离开壁纸库。 |
 | [**备份你的设置**](docs/features/backup-restore.md#local-backup-and-restore) | 导出设置和保留的文件，还可以包含整个壁纸库；在下次启动时执行可撤回的恢复之前，先预览冲突。登录信息和密码只留在这台 Mac 上。 |
 | [**外置硬盘**](docs/features/library-location.md) | 把壁纸库和下载放在外置硬盘或其他文件夹中，随时都能移回这台 Mac。设置和 Steam 登录信息仍留在这台 Mac 上。 |
 | [**图片摆放**](docs/features/wallpaper-properties.md#image-placement) | 在每台显示器上分别拖动、定位和缩放导入的图片和保存的 pixiv 页面，不改动原图。 |
-| [**桌面小组件**](docs/features/desktop-widgets.md) | 在任何壁纸上方显示时钟（数字、指针或其他城市的时间）、日期（也可用农历等其他历法）、月历、便签、倒数日、问候语、电池电量和下一次日出或日落，更换壁纸后依然保留。在每台显示器上拖到想要的位置，并选择大小、字体、字重、颜色和格式。 |
+| [**桌面小组件**](docs/features/desktop-widgets.md) | 在任何壁纸上方显示时钟（数字、指针或其他城市的时间）、日期（也可用农历等其他历法）、月历、便签、倒数日、问候语、电池电量和下一次日出或日落，更换壁纸后依然保留。可以从现成的小组件（大时钟、时钟配日期、世界时钟、农历日期等）或空白小组件开始；在每台显示器的大画布上拖到想要的位置，拖动手柄调整大小或旋转，所选小组件的设置就在画布旁边；样式可选：任意已安装的字体、斜体、字间距和大小写，纯色或渐变，描边、发光、任意颜色和方向的阴影、背景底板和倾斜角度，或者直接套用霓虹、玻璃等现成样式；数字时钟可以把数字竖排或去掉上午/下午，表盘可以显示数字或分钟刻度。 |
 | [**看不见就暂停**](docs/architecture.md#desktop-wallpaper-windows-and-private-api-handling) | 被遮住的显示器会停止播放自己的壁纸，睡眠或锁屏时所有壁纸都会暂停。[播放规则](docs/features/performance.md#playback)还能在其他应用播放声音时、其他应用或你选择的应用位于前台时、你选择的应用正在运行时、电池电量低时、低电量模式下、Mac 过热时、专注模式期间或一段时间没有键盘、鼠标或触控板输入后暂停或静音壁纸。有多台显示器时，还可以只让你正在使用的那台继续播放。你自己按下的暂停，始终由你决定。 |
 | [**自动化**](docs/features/automation.md) | 按星期和时间的计划、根据本地日出日落计算、按浅色或深色外观选择、[每个桌面使用不同壁纸](docs/features/spaces.md)，以及临时的专注模式壁纸或播放列表。键盘快捷键、“快捷指令”、Siri、“聚焦”和链接都能控制播放、让所有壁纸静音、随机选一张壁纸，并应用壁纸、已存播放列表或属性预设。 |
 | [**锁定屏幕**](docs/features/lock-screen.md) | 场景、视频、网页和静态壁纸也能让锁屏动起来。实验性功能，默认关闭。 |
@@ -106,8 +110,8 @@ brew install --cask wallpapermachine
   ```sh
   gh attestation verify WallpaperMachine-*-x86_64.dmg --repo TheNightlyGod/WallpaperMachine-intel
   ```
-- **没有追踪。** 应用只在你需要时联网：Steam 用于创意工坊，pixiv 在你打开它时使用，GitHub 用于检查更新；只有在你打开[发送性能数据](docs/features/telemetry.md)后，才会每天发送一份小报告，内容是加载耗时、帧率和你的 Mac 型号。报告不包含名称、文件或账户信息，关闭后会删除已发送的数据。除此之外，应用每天会发送一次[使用计数](docs/features/telemetry.md#daily-active-count)，只说明它当天运行过，带有版本号，不带安装 ID，用来统计有多少台 Mac 在用。登录信息和密码保存在你的 Mac 上。
-- **可校验的更新。** 内置更新程序只安装 SHA-256 与发布版本一致的磁盘映像；无法验证的会被[拒绝，绝不会未经校验就安装](docs/features/updates.md#downloading)。连不上 GitHub 时（例如在中国大陆不开 VPN），会通过[公共 GitHub 下载加速代理](docs/features/updates.md#what-a-check-reads)获取同样的文件，代理无法改变安装的内容。
+- **没有追踪。** 应用只在你需要时联网：Steam 用于创意工坊，pixiv 在你打开它时使用，官网（或 GitHub）用于检查更新；只有在你打开[发送性能数据](docs/features/telemetry.md)后，才会每天发送一份小报告，内容是加载耗时、帧率和你的 Mac 型号。报告不包含名称、文件或账户信息，关闭后会删除已发送的数据。除此之外，应用每天会发送一次[使用计数](docs/features/telemetry.md#daily-active-count)，只说明它当天运行过，带有版本号，不带安装 ID，用来统计有多少台 Mac 在用。登录信息和密码保存在你的 Mac 上。
+- **签名更新。** Sparkle 会验证 WallpaperMachine 的更新列表，并在解压前验证安装包的签名。更新优先从官网下载，GitHub 是备用源；[何时下载、何时重启由你决定](docs/features/updates.md)。
 - **持续维护。** 新版本发布频繁，每一版都以英文和简体中文写进[更新日志](CHANGELOG.md)。
 - **问题有处可报。** 任意壁纸详情中的**无法正常使用？在 GitHub 上反馈**会打开一个预先填好的 [issue](https://github.com/TheNightlyGod/WallpaperMachine-intel/issues)；[诊断报告](docs/features/diagnostics.md)会在你分享之前移除你的个人文件夹路径、Mac 用户名和 Steam 账户名。
 
@@ -165,7 +169,7 @@ WallpaperMachine 支持场景、视频和网页渲染。兼容性因壁纸而异
 <details>
 <summary><b>如何获取？</b></summary>
 
-签名版可以从 [GitHub 最新发布](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest)免费下载，你也可以[用源代码自行构建](#开源与自行构建)。该版本包含 Intel (x86_64) 支持。[安装指南](https://www.wallpapermachine.app/zh/guides/install/)会带你从下载一直走到首次使用引导。此后应用会自行检查新版本；在能替换自身副本的情况下，它会提供**重启并更新**。
+签名版可以从 [GitHub 最新发布](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest)免费下载，你也可以[用源代码自行构建](#开源与自行构建)。该版本包含 Intel (x86_64) 支持。[安装指南](https://www.wallpapermachine.app/zh/guides/install/)会带你从下载一直走到首次使用引导。此后应用会自动检查新版本，你可以从菜单栏查看更新说明，再决定是否安装。
 
 </details>
 
@@ -228,6 +232,35 @@ python3 scripts/build.py --configuration Release   # 渲染器、绑定、Xcode 
 | [LICENSING.md](LICENSING.md) | 许可证、代码来源、优先支持与组件许可证 |
 | [SPONSORS.md](SPONSORS.md) | 在 Open Collective 上赞助、优先支持及其他支持方式 |
 | [AGENTS.md](AGENTS.md) | 在本仓库中工作的 AI 代理须遵守的规则 |
+
+## MMFoundation 的另一款应用
+
+<!-- MMFoundation's other Mac app. The icon is the one on MMFoundation's GitHub profile
+     (MMFoundation/.github, profile/assets) and the sentence follows OhMyShot's README and
+     repository description: change them together. README.md, README.zh-CN.md, README.ko.md and
+     README.pt-BR.md carry the same block; the website link goes to its Chinese pages from Chinese. -->
+<p align="center">
+  <a href="https://www.ohmyshot.org/zh/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/MMFoundation/.github/main/profile/assets/ohmyshot-dark.png">
+      <img src="https://raw.githubusercontent.com/MMFoundation/.github/main/profile/assets/ohmyshot-light.png" width="72" height="72" alt="OhMyShot 应用图标">
+    </picture>
+  </a>
+</p>
+
+<h3 align="center"><a href="https://www.ohmyshot.org/zh/">OhMyShot</a></h3>
+
+<p align="center">
+  WallpaperMachine 团队做的原生 macOS 截图工具：截图、录屏、标注、贴图和端侧 OCR，常驻菜单栏时几乎不耗电。和 WallpaperMachine 一样免费、开源。
+</p>
+
+<p align="center">
+  <a href="https://github.com/MMFoundation/OhMyShot/releases/latest"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_OhMyShot-%E5%85%8D%E8%B4%B9-3D7FEA?style=for-the-badge&logo=apple&logoColor=white" height="28" alt="免费下载 OhMyShot"></a>
+</p>
+
+<p align="center">
+  <sub>macOS 26 Tahoe 或更高版本&ensp;·&ensp;Apple 芯片&ensp;·&ensp;<a href="https://www.ohmyshot.org/zh/">官网</a>&ensp;·&ensp;<a href="https://github.com/MMFoundation/OhMyShot">GitHub 源代码</a></sub>
+</p>
 
 ## Open Collective 赞助者
 

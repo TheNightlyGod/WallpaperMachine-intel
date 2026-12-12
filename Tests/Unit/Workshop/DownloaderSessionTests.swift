@@ -87,16 +87,24 @@ final class DownloaderSessionTests: DownloaderTestCase {
   }
 
   func testTerminalCachedCredentialRejectionRequiresExplicitFreshLogin() async throws {
+    try await assertRequiresFreshLogin(mode: "terminal")
+  }
+
+  func testAccessDeniedDuringCachedLoginRequiresExplicitFreshLogin() async throws {
+    try await assertRequiresFreshLogin(mode: "denied")
+  }
+
+  private func assertRequiresFreshLogin(mode: String) async throws {
     let root = try makeSessionRuntime()
     defer { try? FileManager.default.removeItem(at: root) }
     let initial = startDownload(in: root)
     try await authenticate(initial)
     try await assertImported(initial, in: root, itemID: "123456")
-    try setSessionMode("terminal", in: root)
+    try setSessionMode(mode, in: root)
 
     let rejected = startDownload(in: root, itemID: "234567")
     try await waitForStop(rejected)
-    XCTAssertNotNil(rejected.errorMessage)
+    XCTAssertEqual(rejected.errorMessage, SteamCMDReportedFailure.cachedCredentials.message)
     XCTAssertTrue(rejected.canRetryAuthentication)
     XCTAssertNil(rejected.savedAccount)
     XCTAssertNil(rejected.downloadedID)
@@ -166,15 +174,18 @@ final class DownloaderSessionTests: DownloaderTestCase {
   func testDownloadAccessFailurePreservesSuccessfullyAuthenticatedSession() async throws {
     let root = try makeSessionRuntime()
     defer { try? FileManager.default.removeItem(at: root) }
+    let first = startDownload(in: root)
+    try await authenticate(first)
+    try await assertImported(first, in: root, itemID: "123456")
+
     try setSessionMode("access", in: root)
-    let denied = startDownload(in: root)
-    try await authenticate(denied)
+    let denied = startDownload(in: root, itemID: "234567")
     try await waitForStop(denied)
-    XCTAssertNotNil(denied.errorMessage)
+    XCTAssertEqual(denied.errorMessage, String(localized: "Steam denied this download. Sign in with an account that owns Wallpaper Engine and has access to this Workshop item."))
     XCTAssertFalse(denied.canRetryAuthentication)
     XCTAssertEqual(denied.savedAccount, "localtest")
     XCTAssertFalse(
-      FileManager.default.fileExists(atPath: root.appendingPathComponent("Library/123456").path))
+      FileManager.default.fileExists(atPath: root.appendingPathComponent("Library/234567").path))
     try assertNoStaging(in: root)
 
     try setSessionMode("normal", in: root)
@@ -283,5 +294,30 @@ final class DownloaderSessionTests: DownloaderTestCase {
       await downloader.shutdown()
       throw error
     }
+  }
+
+  // MARK: Account names
+
+  /// What counts as a Steam login name: an email address, which Steam once accepted and which
+  /// cannot be renamed, and a name that starts with an underscore; never `anonymous`, a profile
+  /// name with spaces, another script, or something SteamCMD would read as an option or a command.
+  func testAccountNamesAreSteamLoginNames() {
+    XCTAssertEqual(WorkshopDownloader.normalizedAccount(" Old.User-1@Example.com "), "old.user-1@example.com")
+    XCTAssertEqual(WorkshopDownloader.normalizedAccount(" _Underscore_User "), "_underscore_user")
+    XCTAssertEqual(WorkshopDownloader.normalizedAccount(" LocalTest "), "localtest")
+    for bad in ["", "  ", "anonymous", "Anonymous", "my name", "名前", "-login", "+quit", "@example.com", "a+b", "a;b"] {
+      XCTAssertNil(WorkshopDownloader.normalizedAccount(bad), bad)
+    }
+  }
+
+  /// A saved sign-in for a name that starts with an underscore survives relaunches and updates.
+  func testASavedSignInWhoseNameStartsWithAnUnderscoreIsReadBack() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "mwe-underscore-account-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(
+      at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try Data("_underscore_user".utf8).write(to: root.appendingPathComponent("account"))
+    XCTAssertEqual(WorkshopDownloader.readSavedAccount(at: root), "_underscore_user")
   }
 }

@@ -255,9 +255,80 @@ final class InstalledBrowserModelTests: PanelTestCase {
     let empty = try panel.collections.create(name: "Quiet", wallpaperIDs: [])
     model.show(.collection(empty.id))
     XCTAssertEqual(model.emptyState, .emptyCollection(name: "Quiet"))
+    model.setText("zzz")
+    model.setRequired("Customizable", true)
+    XCTAssertEqual(
+      model.emptyState, .emptyCollection(name: "Quiet"),
+      "a search and a filter set on an empty collection are not why it shows nothing")
+    model.setText("")
+    model.setRequired("Customizable", false)
+    XCTAssertEqual(model.emptyState, .emptyCollection(name: "Quiet"))
     model.showAllWallpapers()
     XCTAssertNil(model.emptyState)
     XCTAssertEqual(titles(model).count, 3)
+  }
+
+  func testEmptyFavoritesShowsItsOwnStateIgnoresStaleFavoriteIDsAndReturnsToAll() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    let model = panel.controller.library
+    try await installNames(panel, count: 3)
+    // A stale favorite id whose wallpaper is no longer installed does not count.
+    panel.controller.favoriteIDs = ["ghost"]
+
+    model.show(.favorites)
+    XCTAssertEqual(model.scope, .favorites)
+    XCTAssertEqual(model.emptyState, .emptyFavorites)
+    XCTAssertEqual(model.filterCount, 1, "sidebar Clear still sees Favorites")
+    XCTAssertEqual(model.narrowingFilterCount, 0, "Filter button badge excludes the Favorites view scope")
+    XCTAssertEqual(model.filterButtonValue, L("Collapsed"))
+
+    model.setRequired("Customizable", true)
+    XCTAssertEqual(model.emptyState, .emptyFavorites, "extra filters still report empty Favorites while none exist")
+    XCTAssertEqual(model.narrowingFilterCount, 1)
+    XCTAssertEqual(model.filterButtonValue, "\(L("1 active")), \(L("Collapsed"))")
+
+    model.setRequired("Customizable", false)
+    model.showAllWallpapers()
+    XCTAssertEqual(model.scope, .all)
+    XCTAssertNil(model.emptyState)
+    XCTAssertEqual(titles(model).count, 3)
+
+    // With an installed favorite, an extra filter that hides it reports filters instead of emptyFavorites.
+    panel.controller.favoriteIDs = ["w00"]
+    model.show(.favorites)
+    XCTAssertNil(model.emptyState)
+    model.setRequired("Customizable", true)
+    XCTAssertEqual(model.emptyState, .filters(count: 2))
+  }
+
+  func testACollectionScopePersistsAcrossReopenAndFallsBackWhenDeleted() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    let model = panel.controller.library
+    try await installNames(panel, count: 4)
+    let night = try panel.collections.create(name: "Night", wallpaperIDs: ["w01", "w03"])
+
+    model.show(.collection(night.id))
+    XCTAssertEqual(panel.navigation.viewState?.installed.collectionID, night.id)
+    XCTAssertEqual(model.narrowingFilterCount, 0, "Filter button badge excludes the collection view scope")
+    XCTAssertEqual(model.filterButtonValue, L("Collapsed"))
+
+    // The model holds its controller unowned, so each reopened controller is kept alive while asked.
+    let reopenedController = panel.buildController()
+    let reopened = reopenedController.library
+    XCTAssertEqual(reopened.scope, .collection(night.id))
+    XCTAssertEqual(reopened.shownCollection?.id, night.id)
+    XCTAssertEqual(titles(reopened), ["w01", "w03"])
+
+    // If the collection is deleted before the next window opens, fall back gracefully to All wallpapers.
+    try panel.collections.delete(night.id)
+    let afterDeleteController = panel.buildController()
+    let afterDelete = afterDeleteController.library
+    XCTAssertEqual(afterDelete.scope, .all)
+    XCTAssertNil(afterDelete.filter.collectionID)
+    XCTAssertEqual(titles(afterDelete).count, 4)
+    withExtendedLifetime((reopenedController, afterDeleteController)) {}
   }
 
   // MARK: Header and summary
@@ -435,12 +506,103 @@ final class InstalledBrowserModelTests: PanelTestCase {
     XCTAssertEqual(titles(model), ["Mango", "Apple"], "a collection's name finds its wallpapers")
   }
 
+  func testEnergyUseSortFollowsBackgroundRatingsAndRestoresAcrossReopen() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    panel.controller.start()
+    let ratings = WallpaperEnergyRatings(file: panel.root.appendingPathComponent("EnergyRatings.json"))
+    panel.store.wallpaperEnergyRatings = ratings
+    let conditions = WallpaperEnergyConditions(displays: 1, frameRateCap: 60, renderScale: 1)
+    ratings.record(.init(wallpaperID: "a", conditions: conditions), milliwatts: 800, seconds: 180)
+    // Below minimumSeconds: not yet shown in the inspector, so it must sort as unrated.
+    ratings.record(.init(wallpaperID: "b", conditions: conditions), milliwatts: 5_000, seconds: 60)
+    ratings.record(.init(wallpaperID: "c", conditions: conditions), milliwatts: 2_500, seconds: 180)
+
+    let model = panel.controller.library
+    try panel.installLibrary([
+      LibrarySpec("a", "Alpha", kind: .projectScene, preview: .none),
+      LibrarySpec("b", "Beta", kind: .projectScene, preview: .none),
+      LibrarySpec("c", "Gamma", kind: .projectScene, preview: .none),
+    ])
+    try await panel.loadLibrary()
+    try await panel.settleLibrary()
+
+    model.setSort(.energy)
+    XCTAssertEqual(titles(model), ["Gamma", "Alpha", "Beta"], "heaviest first, under-threshold unrated last")
+    model.toggleSortDirection()
+    XCTAssertEqual(titles(model), ["Alpha", "Gamma", "Beta"], "lightest first, unrated still last")
+    model.toggleSortDirection()
+    XCTAssertEqual(titles(model), ["Gamma", "Alpha", "Beta"])
+
+    // Returning to the window after Beta finishes its minimum measurement re-sorts immediately.
+    ratings.record(.init(wallpaperID: "b", conditions: conditions), milliwatts: 5_000, seconds: 120)
+    panel.controller.windowDidBecomeKey()
+    XCTAssertEqual(titles(model), ["Beta", "Gamma", "Alpha"], "newly rated Beta moves to the front")
+
+    let saved = try XCTUnwrap(panel.navigation.viewState)
+    XCTAssertEqual(saved.installed.sort, "energy")
+    XCTAssertTrue(saved.installed.descending)
+    let reopened = try makeController()
+    defer { Task { await reopened.shutdown() } }
+    reopened.navigation.viewState = saved
+    XCTAssertEqual(reopened.controller.library.sort, .energy)
+    XCTAssertTrue(reopened.controller.library.descending)
+  }
+
+  func testMostUsedSortFollowsUsageUpdatesRefreshesOnReturnAndRestoresAcrossReopen() async throws {
+    var clock: TimeInterval = 100
+    let usage = WallpaperUsageStore(now: { clock })
+    let panel = try makeController(usage: usage)
+    defer { Task { await panel.shutdown() } }
+    panel.controller.start()
+
+    try panel.installLibrary([
+      LibrarySpec("a", "Alpha", kind: .projectScene, preview: .none),
+      LibrarySpec("b", "Beta", kind: .projectScene, preview: .none),
+      LibrarySpec("c", "Gamma", kind: .projectScene, preview: .none),
+    ])
+    try await panel.loadLibrary()
+    try await panel.settleLibrary()
+
+    let model = panel.controller.library
+    model.setSort(.mostUsed)
+    XCTAssertEqual(titles(model), ["Alpha", "Beta", "Gamma"], "nothing used yet, so by name")
+
+    usage.recordActivations(["c"])
+    usage.syncActive(["c"], tracking: true)
+    clock += 600
+    usage.syncActive(["a"], tracking: true)
+    usage.recordActivations(["a"])
+    clock += 120
+    XCTAssertEqual(titles(model), ["Gamma", "Alpha", "Beta"], "most used first, unused last")
+
+    model.toggleSortDirection()
+    XCTAssertEqual(titles(model), ["Alpha", "Gamma", "Beta"], "least used first, unused still last")
+    model.toggleSortDirection()
+
+    // Time passes while the window is away: Alpha overtakes Gamma when returning to key.
+    clock += 1_200
+    panel.controller.windowDidBecomeKey()
+    XCTAssertEqual(titles(model), ["Alpha", "Gamma", "Beta"], "returning to key commits elapsed time and re-sorts")
+
+    let saved = try XCTUnwrap(panel.navigation.viewState)
+    XCTAssertEqual(saved.installed.sort, "mostUsed")
+    XCTAssertTrue(saved.installed.descending)
+    let reopened = try makeController()
+    defer { Task { await reopened.shutdown() } }
+    reopened.navigation.viewState = saved
+    XCTAssertEqual(reopened.controller.library.sort, .mostUsed)
+    XCTAssertTrue(reopened.controller.library.descending)
+  }
+
   func testAClearedSearchAndEachEmptyStateRecovers() async throws {
     let panel = try makeController()
     defer { Task { await panel.shutdown() } }
     let model = panel.controller.library
     XCTAssertEqual(model.emptyState, .loading, "nothing is known until the library has been read")
+    XCTAssertNil(model.summary, "the grid says the library is being read; the bar under it does not say it again")
     try await installNames(panel, count: 3)
+    XCTAssertNotNil(model.summary, "once read, the bar counts what the grid shows")
     model.setText("zzz")
     XCTAssertEqual(model.emptyState, .search(text: "zzz"))
     model.setText("https://steamcommunity.com/sharedfiles/filedetails/?id=3632513108")
@@ -664,6 +826,36 @@ final class InstalledBrowserModelTests: PanelTestCase {
     XCTAssertFalse(model.isSelecting, "Escape leaves selection mode too")
     model.beginNewCollection()
     XCTAssertNil(model.newCollectionName, "there is no selection to make a collection of")
+  }
+
+  func testToggleSelectingLeavesAndClearsMultiSelectStartedBySelectAllOrCommandClickInOneClick() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    let model = panel.controller.library
+    try await installNames(panel, count: 4)
+
+    XCTAssertFalse(model.hasActiveSelectionMode)
+    model.selectAllVisible()
+    XCTAssertFalse(model.isSelecting)
+    XCTAssertEqual(model.selectedIDs.count, 4)
+    XCTAssertTrue(model.hasActiveSelectionMode, "Select button shows Done after ⌘A")
+
+    model.toggleSelecting()
+    XCTAssertFalse(model.isSelecting)
+    XCTAssertTrue(model.selection.isEmpty, "one click on Done clears the ⌘A selection")
+    XCTAssertFalse(model.hasActiveSelectionMode)
+
+    model.tileClicked("w02", clickCount: 1, modifiers: .command)
+    XCTAssertEqual(model.selectedIDs, ["w02"])
+    XCTAssertTrue(model.hasActiveSelectionMode, "Select button shows Done after ⌘-click")
+    model.beginNewCollection()
+    XCTAssertNotNil(model.newCollectionName)
+
+    model.toggleSelecting()
+    XCTAssertFalse(model.isSelecting)
+    XCTAssertTrue(model.selection.isEmpty)
+    XCTAssertNil(model.newCollectionName)
+    XCTAssertFalse(model.hasActiveSelectionMode)
   }
 
   func testWallpapersThatLeaveTheLibraryLeaveTheSelection() async throws {
@@ -1544,5 +1736,128 @@ final class InstalledBrowserModelTests: PanelTestCase {
     XCTAssertFalse(ImportActivityPill.isActive(in: controller), "the report is already being read")
     XCTAssertEqual(model.importPill.state.report?.needsAttention, true)
     XCTAssertEqual(model.importPill.state.report?.failures.count, 1)
+  }
+
+  /// Clicking an inspector tag toggles it as a required filter; Option-clicking toggles it as
+  /// excluded, canonicalizing catalog tags and keeping custom manifest tags verbatim.
+  func testToggleTagFromInspectorTogglesRequiredAndExcludedAndCanonicalizesCatalogTags() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    let model = panel.controller.library
+
+    model.toggleTagFromInspector("anime", exclude: false)
+    XCTAssertEqual(model.filter.requiredTags, ["Anime"])
+    XCTAssertEqual(model.chipSelection("Anime"), .required)
+
+    model.toggleTagFromInspector("Anime", exclude: false)
+    XCTAssertTrue(model.filter.requiredTags.isEmpty, "a second click clears the required tag")
+
+    model.toggleTagFromInspector("Anime", exclude: true)
+    XCTAssertEqual(model.filter.excludedTags, ["Anime"])
+    XCTAssertEqual(model.chipSelection("anime"), .excluded)
+
+    model.toggleTagFromInspector("Anime", exclude: false)
+    XCTAssertEqual(model.filter.requiredTags, ["Anime"], "requiring removes the exclusion")
+    XCTAssertTrue(model.filter.excludedTags.isEmpty)
+
+    model.toggleTagFromInspector("Neon City", exclude: false)
+    XCTAssertEqual(model.filter.requiredTags, ["Anime", "Neon City"], "custom tags stay verbatim")
+    model.toggleTagFromInspector("   ", exclude: false)
+    XCTAssertEqual(model.filter.requiredTags, ["Anime", "Neon City"], "blank tags are ignored")
+  }
+
+  /// Active filter chips stay aligned with narrowingFilterCount: view scopes (Favorites and a
+  /// collection) stay in the scope bar, removing a chip removes its filter, and clearing narrowing
+  /// filters keeps the active scope and search text intact.
+  func testActiveFilterChipsAlignWithNarrowingFilterCountAndPreserveScopeOnClear() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    let controller = panel.controller
+    let model = controller.library
+    try await installNames(panel, count: 3)
+
+    let collection = try await controller.createCollection(name: "Night", wallpaperIDs: ["w00"])
+    model.setText("w0")
+
+    // Favorites as the active view scope is not a narrowing chip.
+    model.setRequired(LibraryFilterCatalog.favoriteTag, true)
+    XCTAssertEqual(model.narrowingFilterCount, 0)
+    XCTAssertTrue(model.activeFilterChips.isEmpty)
+
+    // Narrowing tags appear as removable chips while Favorites stays as the scope.
+    model.setRequired("Anime", true)
+    model.setIncluded("Web", false)
+    XCTAssertEqual(model.narrowingFilterCount, 2)
+    XCTAssertEqual(model.activeFilterChips.map(\.id), ["req-Anime", "exc-Web"])
+    XCTAssertEqual(model.activeFilterChips.map(\.tone), [.included, .excluded])
+
+    model.activeFilterChips[0].onRemove()
+    XCTAssertEqual(model.filter.requiredTags, [LibraryFilterCatalog.favoriteTag])
+    XCTAssertEqual(model.activeFilterChips.map(\.id), ["exc-Web"])
+
+    model.setRequired("Approved", true)
+    model.clearNarrowingFilters()
+    XCTAssertEqual(model.narrowingFilterCount, 0)
+    XCTAssertTrue(model.activeFilterChips.isEmpty)
+    XCTAssertEqual(model.filter.requiredTags, [LibraryFilterCatalog.favoriteTag], "Favorites scope stays")
+    XCTAssertEqual(model.filter.text, "w0", "search text stays")
+
+    // Inside a collection scope, Favorites narrows that collection so it becomes a chip, while the
+    // collection scope itself does not; clearing narrowing filters keeps the collection.
+    model.show(.collection(collection.id))
+    model.setRequired(LibraryFilterCatalog.favoriteTag, true)
+    model.setIncluded("Scene", false)
+    XCTAssertEqual(model.narrowingFilterCount, 2)
+    XCTAssertEqual(model.activeFilterChips.map(\.id), ["req-\(LibraryFilterCatalog.favoriteTag)", "exc-Scene"])
+
+    model.clearNarrowingFilters()
+    XCTAssertEqual(model.filter.collectionID, collection.id, "collection scope stays")
+    XCTAssertTrue(model.filter.requiredTags.isEmpty)
+    XCTAssertTrue(model.filter.excludedTags.isEmpty)
+    XCTAssertEqual(model.filter.text, "w0")
+  }
+
+  /// Creating a collection from the scope bar or a context menu opens the Filters sidebar with the
+  /// Collections section expanded and starts the inline name editor.
+  func testBeginCreatingCollectionInSidebarOpensSidebarCollectionsAndEditor() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    let controller = panel.controller
+    let model = controller.library
+    controller.shell.setFiltersShown(false)
+    model.openFilterGroups.remove("collections")
+
+    model.beginCreatingCollectionInSidebar()
+    XCTAssertTrue(controller.shell.areFiltersShown)
+    XCTAssertTrue(model.openFilterGroups.contains("collections"))
+    XCTAssertEqual(controller.shell.collectionEditor.mode, .create)
+  }
+
+  /// Keyboard Shift+Arrow range selection extends, shrinks and reverses around a stable anchor and
+  /// preserves unrelated earlier ticks until a non-range action resets the gesture.
+  func testExtendSelectionByKeyboardExtendsContractsReversesAndPreservesBaseTicks() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    let model = panel.controller.library
+    try await installNames(panel, count: 6)
+
+    // Pre-existing tick outside the new keyboard range stays when Shift+Arrow starts from w02.
+    model.toggleChecked("w05")
+
+    model.extendSelectionByKeyboard(from: "w02", to: "w03")
+    XCTAssertEqual(model.selectedIDs, ["w05", "w02", "w03"])
+    XCTAssertEqual(model.selection.anchor, "w02")
+
+    model.extendSelectionByKeyboard(from: "w03", to: "w04")
+    XCTAssertEqual(model.selectedIDs, ["w05", "w02", "w03", "w04"])
+
+    model.extendSelectionByKeyboard(from: "w04", to: "w03")
+    XCTAssertEqual(model.selectedIDs, ["w05", "w02", "w03"], "stepping back shrinks the range")
+
+    model.extendSelectionByKeyboard(from: "w03", to: "w01")
+    XCTAssertEqual(model.selectedIDs, ["w05", "w01", "w02"], "reversing past the anchor keeps it fixed")
+
+    model.endKeyboardRange()
+    XCTAssertEqual(model.selectedIDs, ["w05", "w01", "w02"], "ending the gesture leaves ticks intact")
   }
 }

@@ -92,6 +92,12 @@ struct MetalShaderReflection
     /// The fragment stage writes colour 0 for every fragment it runs for: nothing discards and
     /// no sample mask is written (`"fragment_always_writes"`). False when not proven.
     bool                                fragment_always_writes { false };
+    /// Alternative Metal stage using colour attachment 0. A normalized read also
+    /// carries the raster size its pixel centres were divided by.
+    int                                 framebuffer_slot { -1 };
+    std::string                         framebuffer_fragment;
+    bool                                framebuffer_projected { false };
+    std::optional<std::array<uint32_t, 2>> framebuffer_extent;
     /// The uniform block members anything the program produces can depend on
     /// (`"read_uniforms"`): a member it declares, and may even name, only in values nothing it
     /// produces uses is not among them. Absent when the compiler could not say, which is read as

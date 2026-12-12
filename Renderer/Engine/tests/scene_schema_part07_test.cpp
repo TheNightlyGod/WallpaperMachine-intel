@@ -412,6 +412,53 @@ TEST_P(StretchedLayer, SpawnOffsetsStretchAndSpeedStretchesOnlyInLayerSpace)
 INSTANTIATE_TEST_SUITE_P(Space, StretchedLayer, testing::Values(0, 1),
                          [](const testing::TestParamInfo<int>& info) { return info.param == 0 ? "LayerSpace" : "WorldSpace"; });
 
+TEST(ScriptParticlePlacement, WorldParticlesPrewarmAtTheSameTransformAsAnAuthoredLayer)
+{
+    auto child = StillParticle(1, "0 0 0", { { "starttime", 1 } });
+    child["controlpoint"] = Json::array({ Json::object(), { { "flags", 2 }, { "offset", "35 45 0" } } });
+    child["emitter"][0]["controlpoint"] = 1;
+    Json particle = child;
+    particle["children"] = Json::array({ { { "name", "child.json" }, { "type", "static" }, { "origin", "0 50 0" } } });
+    ParseRig rig(WithParticleFiles({ { "/system.json", particle }, { "/child.json", child } }));
+    auto authored = ParticleLayer("authored", "system.json", V3(2, 2, 1));
+    authored["origin"] = V3(10, 20, 0);
+    authored["angles"] = V3(0, 0, 0.4);
+    authored["parent"] = 2;
+    const Json group = { { "id", 2 }, { "name", "group" }, { "image", "image.json" },
+                         { "origin", V3(70, 80, 0) }, { "scale", V3(3, 2, 1) } };
+    auto scene = rig.Parse(Canvas(Json::array({ group, authored })), { .live = true });
+    ASSERT_TRUE(scene && scene->runtime && scene->paritileSys);
+    scene->runtime->RegisterSceneScript(R"JS(function init() {
+        thisScene.createLayer({ image: 'system.json', parent: 'group', origin: new Vec3(10, 20, 0),
+                                angles: new Vec3(0, 0, 0.4), scale: new Vec3(2, 2, 1) });
+    })JS", "");
+    const auto& systems = scene->paritileSys->subsystems;
+    ASSERT_EQ(systems.size(), 2u);
+    const auto* group_node = FindRootChild(*scene, "group");
+    ASSERT_NE(group_node, nullptr);
+    const auto& layers = group_node->GetChildren();
+    ASSERT_EQ(layers.size(), 2u);
+    ASSERT_EQ(layers.front()->GetChildren().size(), 1u);
+    ASSERT_EQ(layers.back()->GetChildren().size(), 1u);
+    const auto& authored_child = layers.front()->GetChildren().front();
+    const auto& scripted_child = layers.back()->GetChildren().front();
+    EXPECT_TRUE(authored_child->Translate().isApprox(scripted_child->Translate()));
+    ASSERT_EQ(systems.front()->Children().size(), 1u);
+    ASSERT_EQ(systems.back()->Children().size(), 1u);
+    const auto compare = [](const ParticleSubSystem& authored, const ParticleSubSystem& scripted) {
+        ASSERT_EQ(authored.Instances().size(), 1u);
+        ASSERT_EQ(scripted.Instances().size(), 1u);
+        const auto expected = authored.Instances().front()->Particles();
+        const auto actual = scripted.Instances().front()->Particles();
+        ASSERT_EQ(expected.size(), 1u);
+        ASSERT_EQ(actual.size(), 1u);
+        EXPECT_GT(actual.front().lifetime, 0);
+        EXPECT_TRUE(expected.front().position.isApprox(actual.front().position, 1e-5f));
+    };
+    compare(*systems.front(), *systems.back());
+    compare(*systems.front()->Children().front(), *systems.back()->Children().front());
+}
+
 struct ChildRow {
     const char* type;
     int         parent_flags;

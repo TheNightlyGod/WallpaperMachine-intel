@@ -12,7 +12,7 @@ use crate::{
         BridgeEngineOptionEdit, BridgeEngineOptionId, BridgeEngineOptionRow, BridgeEngineOptions,
         BridgeError, BridgePropertyValue, BridgeSliderMetadata, BridgeWallpaperKind,
     },
-    config::{EngineOptionId, EngineOptionsCfg},
+    config::{EngineOptionId, EngineOptionsCfg, WallpaperConfig},
     engine::scene_traits::SceneTraits,
     project::PropertyValue,
 };
@@ -35,11 +35,13 @@ pub(crate) fn offered(kind: BridgeWallpaperKind, traits: SceneTraits) -> Vec<Eng
 }
 
 /// The rows of `kind` with `current` as their values, or `None` when the kind
-/// has no per-wallpaper options.
+/// has no per-wallpaper options. A row with a changed value or override is staged.
 #[must_use]
 pub(crate) fn project(
     kind: BridgeWallpaperKind,
-    current: &EngineOptionsCfg,
+    current: &WallpaperConfig,
+    committed: &WallpaperConfig,
+    authored: Option<&EngineOptionsCfg>,
     traits: SceneTraits,
     image_filters: &[String],
 ) -> Option<BridgeEngineOptions> {
@@ -47,15 +49,21 @@ pub(crate) fn project(
     if options.is_empty() {
         return None;
     }
-    let defaults = EngineOptionsCfg::default();
+    let neutral = EngineOptionsCfg::default();
+    let defaults = authored.unwrap_or(&neutral);
+    let current_values = current.effective_engine_options(authored);
+    let saved_values = committed.effective_engine_options(authored);
     let rows = options
         .into_iter()
         .map(|option| {
-            let value = current.get(option);
+            let value = current_values.get(option);
             let default_value = defaults.get(option);
+            let overridden = current.has_engine_option_override(option, &neutral);
             BridgeEngineOptionRow {
                 id: option.into(),
-                modified: value != default_value,
+                modified: overridden || value != default_value,
+                staged: overridden != committed.has_engine_option_override(option, &neutral)
+                    || value != saved_values.get(option),
                 value: value.into(),
                 default_value: default_value.into(),
                 slider: option.range().map(|(min, max)| BridgeSliderMetadata { min, max, step: 1.0, precision: 0 }),
@@ -63,8 +71,8 @@ pub(crate) fn project(
                     EngineOptionId::Brightness
                     | EngineOptionId::Contrast
                     | EngineOptionId::Saturation
-                    | EngineOptionId::HueShift => current.color_enabled,
-                    EngineOptionId::FilterStrength => !current.image_filter.is_empty(),
+                    | EngineOptionId::HueShift => current_values.color_enabled,
+                    EngineOptionId::FilterStrength => !current_values.image_filter.is_empty(),
                     _ => true,
                 },
             }
@@ -163,16 +171,17 @@ mod tests {
 
     #[test]
     fn rows_follow_the_colour_switch_and_the_chosen_filter() {
-        let mut options = EngineOptionsCfg::default();
-        let rows = project(BridgeWallpaperKind::Video, &options, SceneTraits::default(), &[]).unwrap().rows;
+        let saved = WallpaperConfig::default();
+        let mut options = saved.clone();
+        let rows = project(BridgeWallpaperKind::Video, &options, &saved, None, SceneTraits::default(), &[]).unwrap().rows;
         let enabled = |rows: &[BridgeEngineOptionRow], id| rows.iter().find(|row| row.id == id).unwrap().enabled;
         assert!(!enabled(&rows, BridgeEngineOptionId::Brightness));
         assert!(!enabled(&rows, BridgeEngineOptionId::FilterStrength));
-        assert!(rows.iter().all(|row| !row.modified));
+        assert!(rows.iter().all(|row| !row.modified && !row.staged));
 
-        options.color_enabled = true;
-        options.image_filter = "amber".into();
-        let rows = project(BridgeWallpaperKind::Video, &options, SceneTraits::default(), &["amber".into()])
+        options.engine_options.color_enabled = true;
+        options.engine_options.image_filter = "amber".into();
+        let rows = project(BridgeWallpaperKind::Video, &options, &saved, None, SceneTraits::default(), &["amber".into()])
             .unwrap()
             .rows;
         assert!(enabled(&rows, BridgeEngineOptionId::HueShift));
@@ -180,6 +189,19 @@ mod tests {
         let rate = rows.iter().find(|row| row.id == BridgeEngineOptionId::PlaybackRate).unwrap();
         assert_eq!(rate.slider, Some(BridgeSliderMetadata { min: 10.0, max: 200.0, step: 1.0, precision: 0 }));
         assert!(rows.iter().find(|row| row.id == BridgeEngineOptionId::ColorEnabled).unwrap().modified);
+        let staged: Vec<_> = rows.iter().filter(|row| row.staged).map(|row| row.id).collect();
+        assert_eq!(
+            staged,
+            [BridgeEngineOptionId::ColorEnabled, BridgeEngineOptionId::ImageFilter],
+            "only the two edits wait for Apply"
+        );
+
+        // Saved, they still differ from the defaults but wait for nothing.
+        let rows = project(BridgeWallpaperKind::Video, &options, &options, None, SceneTraits::default(), &["amber".into()])
+            .unwrap()
+            .rows;
+        assert!(rows.iter().find(|row| row.id == BridgeEngineOptionId::ColorEnabled).unwrap().modified);
+        assert!(rows.iter().all(|row| !row.staged));
     }
 
     #[test]

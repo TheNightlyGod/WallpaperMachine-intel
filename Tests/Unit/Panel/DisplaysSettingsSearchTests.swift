@@ -94,6 +94,45 @@ final class DisplaysSettingsSearchTests: SettingsBTestCase {
     XCTAssertFalse(card(query, rows: dayNight).showsCard)
   }
 
+  func testSmartPlaylistWeightedShuffleAndSkipRecentRowsMatchOnlyWhereDrawn() {
+    let smart = card("Must have tags", rows: DisplaysCardSearch.Rows(playlistMode: .rotate, isSmart: true))
+    XCTAssertTrue(smart.showsCard)
+    XCTAssertTrue(smart.opens(S.playlist))
+
+    let blurred = card("Fill with blurred backdrop", rows: mirror)
+    XCTAssertTrue(blurred.showsCard)
+    XCTAssertTrue(blurred.showsDisclosure(S.playback))
+    XCTAssertTrue(blurred.opens(S.playback))
+    XCTAssertTrue(search("blurred").matchesItself(S.scaling))
+    XCTAssertFalse(card("Must have tags", rows: DisplaysCardSearch.Rows(playlistMode: .rotate)).showsCard)
+
+    let weighted = card("Prefer higher-rated", rows: DisplaysCardSearch.Rows(playlistMode: .rotate, isShuffle: true))
+    XCTAssertTrue(weighted.showsCard)
+    XCTAssertTrue(weighted.opens(S.playlist))
+    XCTAssertFalse(card("Prefer higher-rated", rows: DisplaysCardSearch.Rows(playlistMode: .rotate)).showsCard)
+    XCTAssertFalse(card("Prefer higher-rated", rows: dayNight).showsCard)
+
+    let skipRecent = card("Skip recently used", rows: DisplaysCardSearch.Rows(playlistMode: .rotate))
+    XCTAssertTrue(skipRecent.showsCard)
+    XCTAssertFalse(card("Skip recently used", rows: dayNight).showsCard)
+    XCTAssertFalse(card("Skip recently used", rows: mirror).showsCard)
+  }
+
+  func testBatteryOverrideAndAppSwitchSettingsAreDiscoverableBySearch() {
+    let batteryCard = card("On battery", rows: DisplaysCardSearch.Rows(automationMode: .off))
+    XCTAssertTrue(batteryCard.showsCard)
+    XCTAssertTrue(batteryCard.showsDisclosure(S.automation))
+    XCTAssertTrue(batteryCard.opens(S.automation))
+
+    let globalBattery = search("Wallpaper on battery")
+    XCTAssertTrue(globalBattery.shows(.playback))
+    XCTAssertTrue(globalBattery.shows(PlaybackSettingsSection.batteryWallpaper))
+
+    let appSwitch = search("Switch wallpaper")
+    XCTAssertTrue(appSwitch.shows(.playback))
+    XCTAssertTrue(appSwitch.opens(PlaybackSettingsSection.appRules))
+  }
+
   /// A disclosure whose own words match stays, folded, on a display where nothing inside matches.
   func testADisclosureFoundByItsOwnWordsStaysFoldedWhereNothingInsideMatches() {
     let paused = card("Playlist paused", rows: dayNight)
@@ -169,6 +208,78 @@ final class DisplaysSettingsSearchTests: SettingsBTestCase {
       try await controller.renameDisplayLayout(layout.id, to: "Evening")
       XCTAssertTrue(settings.search.shows(.displays))
       settings.query = ""
+    }
+  }
+
+  func testLiveSearchIndexesSavedPlaylistsAppRulesAndDesktopWidgetsAndSectionScopeControls() async throws {
+    try await withPanel { panel in
+      try SettingsBFixtures.populate(panel)
+      let controller = panel.controller
+      let settings = controller.settings
+
+      // Saved playlist name from SettingsBFixtures ("Weekday rotation").
+      settings.query = "Weekday rotation"
+      XCTAssertTrue(settings.search.shows(.displays))
+      XCTAssertTrue(settings.search.shows(S.plans, in: .displays))
+
+      // Live App rule indexed under Playback & Power and opens the App rules disclosure.
+      _ = controller.playback.addRule(bundleIdentifier: "com.example.Xcode", name: "Xcode")
+      settings.query = "Xcode"
+      XCTAssertTrue(settings.search.shows(.playback))
+      XCTAssertTrue(settings.search.opens(PlaybackSettingsSection.appRules))
+      XCTAssertEqual(settings.search.count(in: .playback), 1)
+      settings.query = "com.example.Xcode"
+      XCTAssertTrue(settings.search.shows(.playback))
+      XCTAssertTrue(settings.search.opens(PlaybackSettingsSection.appRules))
+
+      // Live Desktop Widget indexed by custom text, time zone city, and pinned display name.
+      let widget = try controller.desktopWidgets.add(
+        .time, placement: .display(uuid: "disp-1", name: "Reference Monitor"))
+      try controller.desktopWidgets.update(widget.id) {
+        $0.text = "Focus timer"
+        $0.timeZone = "Asia/Tokyo"
+      }
+      settings.query = "Focus timer"
+      XCTAssertTrue(settings.search.shows(.widgets))
+      XCTAssertGreaterThan(settings.search.count(in: .widgets), 0)
+      settings.query = "Tokyo"
+      XCTAssertTrue(settings.search.shows(.widgets))
+      settings.query = "Reference Monitor"
+      XCTAssertTrue(settings.search.shows(.widgets))
+
+      // Clicking a matching section scopes results without discarding the query.
+      settings.query = "wallpaper"
+      XCTAssertTrue(settings.search.shows(.displays))
+      XCTAssertTrue(settings.search.shows(.playback))
+      settings.chooseFromList(.displays)
+      XCTAssertEqual(settings.query, "wallpaper")
+      XCTAssertEqual(settings.searchSection, .displays)
+
+      settings.clearSearchScope()
+      XCTAssertEqual(settings.query, "wallpaper")
+      XCTAssertNil(settings.searchSection)
+
+      // Refining the query so the scoped section no longer matches automatically clears the scope.
+      settings.chooseFromList(.displays)
+      XCTAssertEqual(settings.searchSection, .displays)
+      settings.query = "Xcode"
+      XCTAssertNil(settings.searchSection)
+      XCTAssertTrue(settings.search.shows(.playback))
+
+      // Clicking a non-matching section clears search and opens that section directly.
+      XCTAssertFalse(settings.search.shows(.about))
+      settings.chooseFromList(.about)
+      XCTAssertEqual(settings.query, "")
+      XCTAssertNil(settings.searchSection)
+      XCTAssertEqual(settings.selectedSection, .about)
+
+      // Exit search returns to the scoped section and clears the query.
+      settings.query = "Scale"
+      settings.chooseFromList(.displays)
+      settings.exitSearch()
+      XCTAssertEqual(settings.query, "")
+      XCTAssertNil(settings.searchSection)
+      XCTAssertEqual(settings.selectedSection, .displays)
     }
   }
 }

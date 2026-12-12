@@ -10,7 +10,11 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <locale.h>
 #include <nlohmann/json.hpp>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 #include "Utils/Logging.h"
 
@@ -31,6 +35,33 @@ bool StringIsTrue(std::string_view value)
 
 namespace
 {
+
+std::string_view SkipUnicodeWhitespace(std::string_view text)
+{
+    static constexpr std::string_view spaces[] = {
+        " ", "\t", "\n", "\v", "\f", "\r", "\u0085", "\u00a0", "\u1680",
+        "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006",
+        "\u2007", "\u2008", "\u2009", "\u200a", "\u2028", "\u2029", "\u202f", "\u205f", "\u3000",
+    };
+    for (;;) {
+        const auto it = std::find_if(std::begin(spaces), std::end(spaces),
+                                     [&](auto space) { return text.starts_with(space); });
+        if (it == std::end(spaces)) return text;
+        text.remove_prefix(it->size());
+    }
+}
+
+bool ReadColorChannel(std::string_view& text, float& value)
+{
+    const auto token = text.substr(0, text.find_first_not_of("0123456789+-.eE"));
+    if (token.empty()) return false;
+    static const locale_t decimal = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+    if (!decimal) return false;
+    char* end = nullptr;
+    value = strtof_l(text.data(), &end, decimal);
+    text = SkipUnicodeWhitespace(text.substr(token.size()));
+    return end == token.data() + token.size() && value >= 0.0f && value <= 1.0f;
+}
 
 // The C library's `%f` form of a number, every digit kept.
 std::string FixedText(float value)
@@ -107,7 +138,13 @@ RuntimeScalarValue RuntimeScalarValue::Float(float value)
 RuntimeScalarValue RuntimeScalarValue::String(std::string value)
 {
     const bool flag = StringIsTrue(value);
-    return RuntimeScalarValue { Kind::String, flag, 0.0f, std::move(value) };
+    return RuntimeScalarValue { Kind::String, flag, 0.0f, std::move(value), false };
+}
+
+RuntimeScalarValue RuntimeScalarValue::UserShortcut(std::string value)
+{
+    const bool flag = StringIsTrue(value);
+    return RuntimeScalarValue { Kind::String, flag, 0.0f, std::move(value), true };
 }
 
 bool RuntimeScalarValue::asBool() const
@@ -133,6 +170,18 @@ float RuntimeScalarValue::asFloat() const
 const std::string& RuntimeScalarValue::asString() const
 {
     return string_value;
+}
+
+std::optional<std::array<float, 3>> RuntimeScalarValue::asColor() const
+{
+    if (!is_color || kind != Kind::String) return std::nullopt;
+    auto text = SkipUnicodeWhitespace(string_value);
+    std::array<float, 3> rgb;
+    for (auto& channel : rgb) {
+        if (!ReadColorChannel(text, channel)) return std::nullopt;
+    }
+    if (!text.empty()) return std::nullopt;
+    return rgb;
 }
 
 bool ParseProjectProperties(
@@ -161,7 +210,19 @@ bool ParseProjectProperties(
                 if (! member.is_object()) continue;
                 const auto value = member.find("value");
                 if (value == member.end()) continue;
-                table.insert_or_assign(name, ValueFromJson(*value));
+                RuntimeScalarValue parsed = ValueFromJson(*value);
+                const auto         type   = member.find("type");
+                if (type != member.end() && type->is_string()) {
+                    const std::string& kind = type->get_ref<const std::string&>();
+                    const auto is = [&](std::string_view name) {
+                        return kind.size() == name.size() &&
+                               std::equal(kind.begin(), kind.end(), name.begin(),
+                                          [](unsigned char ch, char expected) { return std::tolower(ch) == expected; });
+                    };
+                    parsed.is_user_shortcut = is("usershortcut");
+                    parsed.is_color = is("color");
+                }
+                table.insert_or_assign(name, std::move(parsed));
             }
             *properties = std::move(table);
             return true;
@@ -194,7 +255,15 @@ ProjectProperties MergeProjectProperties(
     const ProjectProperties& overrides)
 {
     ProjectProperties merged = defaults;
-    for (const auto& [name, value] : overrides) merged.insert_or_assign(name, value);
+    for (const auto& [name, value] : overrides) {
+        RuntimeScalarValue next = value;
+        if (const auto authored = defaults.find(name); authored != defaults.end()) {
+            next.is_user_shortcut = authored->second.is_user_shortcut;
+            next.is_color = authored->second.is_color;
+            if (next.is_color && !next.asColor()) continue;
+        }
+        merged.insert_or_assign(name, std::move(next));
+    }
     return merged;
 }
 

@@ -63,6 +63,7 @@ public:
     struct Desc {
         SceneNode* sort_owner { nullptr };
         bool reflection_pass { false };
+        bool draw_snapshot { false };
         std::string src;
         std::string dst;
     };

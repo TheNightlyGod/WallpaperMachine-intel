@@ -38,7 +38,9 @@ import subprocess
 from build import cargo_environment
 from lib.glyphs import markers
 from lib.homebrew import keg_of
+from lib.macho import is_system, parse_otool
 from lib.paths import ARTIFACTS, ENGINE, RENDERER, ROOT, THIRD_PARTY, app_bundle
+from lib.spdx import ExpressionError, evaluate, parse_expression
 
 MARK = markers()
 LICENSE_ARTIFACTS = ARTIFACTS / "licenses"
@@ -72,9 +74,6 @@ REJECTED_CLASSES = (
     ("incompatible", re.compile(r"^(gpl-1|apache-1|cddl-|epl-|eupl-1\.[01]|sspl-|busl-|openssl|ssleay|"
                                 r"cc-by-nc)")),
 )
-# Deprecated SPDX spellings and the `+` suffix.
-SPDX_ALIASES = {"gpl-2.0": "GPL-2.0-only", "gpl-3.0": "GPL-3.0-only", "lgpl-2.1": "LGPL-2.1-only",
-                "lgpl-3.0": "LGPL-3.0-only", "agpl-3.0": "AGPL-3.0-only"}
 # Metadata that names no license at all.
 NO_LICENSE = re.compile(r"^(|noassertion|none|file:.*)$", re.IGNORECASE)
 
@@ -88,102 +87,8 @@ class ToolError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# SPDX expressions
+# The policy's verdict on an SPDX expression; the grammar is scripts/lib/spdx.py
 # ---------------------------------------------------------------------------
-class ExpressionError(ValueError):
-    pass
-
-
-def normalise_id(token):
-    token = token.strip()
-    if token.endswith("+"):
-        base = token[:-1]
-        return base if base.lower().endswith("-or-later") else f"{base}-or-later"
-    return SPDX_ALIASES.get(token.lower(), token)
-
-
-def tokens_of(expression):
-    """SPDX tokens; the legacy `A/B` spelling Cargo manifests still use means `A OR B`."""
-    result = []
-    for token in re.findall(r"\(|\)|[^\s()]+", expression):
-        parts = token.split("/") if token not in ("(", ")") else [token]
-        for index, part in enumerate(parts):
-            if index:
-                result.append("OR")
-            if part:
-                result.append(part)
-    return result
-
-
-def parse_expression(expression):
-    """Parse an SPDX expression into ("or"|"and", [nodes]) / ("atom", id, exception) tuples."""
-    tokens = tokens_of(expression)
-    position = 0
-
-    def peek():
-        return tokens[position].upper() if position < len(tokens) else None
-
-    def advance():
-        nonlocal position
-        position += 1
-        return tokens[position - 1]
-
-    def primary():
-        token = peek()
-        if token is None:
-            raise ExpressionError("expression ends early")
-        if token == "(":
-            advance()
-            node = either()
-            if peek() != ")":
-                raise ExpressionError("missing )")
-            advance()
-            return node
-        if token in (")", "AND", "OR", "WITH"):
-            raise ExpressionError(f"unexpected {token}")
-        identifier = normalise_id(advance())
-        exception = None
-        if peek() == "WITH":
-            advance()
-            if peek() in (None, "(", ")", "AND", "OR", "WITH"):
-                raise ExpressionError("WITH needs an exception id")
-            exception = advance()
-        return ("atom", identifier, exception)
-
-    def both():
-        nodes = [primary()]
-        while peek() == "AND":
-            advance()
-            nodes.append(primary())
-        return nodes[0] if len(nodes) == 1 else ("and", nodes)
-
-    def either():
-        nodes = [both()]
-        while peek() == "OR":
-            advance()
-            nodes.append(both())
-        return nodes[0] if len(nodes) == 1 else ("or", nodes)
-
-    node = either()
-    if position != len(tokens):
-        raise ExpressionError(f"unexpected {tokens[position]}")
-    return node
-
-
-def evaluate(node):
-    """(allowed, rejected atoms). An exception never turns a rejected license into an allowed one."""
-    if node[0] == "atom":
-        _, identifier, exception = node
-        if identifier.lower() in ALLOWED:
-            return True, frozenset()
-        return False, frozenset({identifier + (f" WITH {exception}" if exception else "")})
-    results = [evaluate(child) for child in node[1]]
-    rejected = frozenset().union(*(atoms for _, atoms in results))
-    if node[0] == "or":
-        return any(allowed for allowed, _ in results), (frozenset() if any(a for a, _ in results) else rejected)
-    return all(allowed for allowed, _ in results), rejected
-
-
 def rejected_class(atom):
     identifier = atom.lower().split(" with ")[0]
     for name, pattern in REJECTED_CLASSES:
@@ -205,7 +110,7 @@ def classify(expression):
     if expression is None or NO_LICENSE.match(expression.strip()):
         return Verdict("unknown", ("unknown",), (), "no license metadata")
     try:
-        allowed, rejected = evaluate(parse_expression(expression))
+        allowed, rejected = evaluate(parse_expression(expression), ALLOWED)
     except ExpressionError as error:
         return Verdict("unknown", ("unknown",), (), f"unparseable license expression: {error}")
     if allowed:
@@ -246,6 +151,7 @@ COMPONENTS = {
     "libpng": Entry("libpng-2.0", "Homebrew dylib, a FreeType dependency"),
     "brotli": Entry("MIT", "Homebrew dylibs (libbrotlidec, libbrotlicommon), a FreeType dependency"),
     "mediaremote-adapter": Entry("BSD-3-Clause", "ThirdParty/mediaremote-adapter, embedded framework"),
+    "Sparkle": Entry("MIT AND BSD-2-Clause AND Zlib", "SwiftPM binary framework and its embedded components"),
     "(apple system)": Entry(None, "Apple system library or framework", "system"),
     "(build tool)": Entry(None, "build-time tool, not part of the product", "tool"),
 }
@@ -314,22 +220,9 @@ def run_command(command, cwd=None, env=None):
         return subprocess.CompletedProcess(command, 127, "", str(error))
 
 
-def parse_otool(text):
-    """The load commands `otool -L` lists, without the header line and the version suffixes."""
-    return [line.strip().split(" (compatibility")[0] for line in text.splitlines()[1:] if line.strip()]
-
-
 # ---------------------------------------------------------------------------
 # 1. The built app's Mach-O closure
 # ---------------------------------------------------------------------------
-SYSTEM_PREFIXES = ("/usr/lib/", "/System/", "/Library/Apple/")
-
-
-def is_system(dependency):
-    # Swift's runtime libraries are loaded from the OS through @rpath, as package.py also assumes.
-    return dependency.startswith(SYSTEM_PREFIXES) or dependency.startswith("@rpath/libswift")
-
-
 def app_roots(app):
     """(file, directory `@executable_path` means for it) for everything the app loads by itself."""
     contents = app / "Contents"

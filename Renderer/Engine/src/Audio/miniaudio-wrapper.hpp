@@ -56,16 +56,17 @@ public:
 
 public:
     // Output IO runs only while it can be heard: at least one channel is
-    // mounted, playback is running and output is not muted. The device is
-    // initialized lazily by the first MountChannel and kept initialized so a
-    // resume is only ma_device_start. Start/stop happen on control threads,
-    // never inside data_callback. A stopped device on the default output
-    // stays in miniaudio's Core Audio default-device tracking list and is
-    // re-initialized on a default-device change even while stopped, so a
-    // later start plays on the new default.
+    // mounted, playback is running, output is not muted, and volume is above 0.
+    // The device is initialized lazily by the first MountChannel and kept
+    // initialized so a resume is only ma_device_start. Start/stop happen on
+    // control threads, never inside data_callback. A stopped device on the
+    // default output stays in miniaudio's Core Audio default-device tracking
+    // list and is re-initialized on a default-device change even while stopped,
+    // so a later start plays on the new default.
     //
     // The callback already produced silence without draining channels while
-    // paused or muted, so stopping the device instead is output-identical.
+    // paused, muted, or at zero volume, so stopping the device instead is
+    // output-identical and avoids keeping Core Audio output active for silence.
     bool IsInited() const { return m_device.state.value != ma_device_state_uninitialized; }
     bool IsStarted() const { return ma_device_is_started(&m_device); }
     // How many times output has started; a start that failed is not counted.
@@ -89,7 +90,14 @@ public:
     }
 
     void SetVolume(float v) {
-        m_volume.store(wallpaper::audio::ClampVolume(v), std::memory_order_relaxed);
+        const float clamped = wallpaper::audio::ClampVolume(v);
+        const float previous = m_volume.exchange(clamped, std::memory_order_acq_rel);
+        // Only take the control lock when crossing between silence and audible
+        // output so volume-slider drags stay lock-free while volume 0 stops IO.
+        if ((previous > 0.0f) != (clamped > 0.0f)) {
+            std::lock_guard<std::mutex> control { m_control_mutex };
+            UpdateOutputLocked();
+        }
     }
     void MountChannel(std::shared_ptr<Channel> chn) {
         std::lock_guard<std::mutex> control { m_control_mutex };
@@ -149,7 +157,8 @@ private:
             has_channels = ! m_channels.empty();
         }
         const bool want = has_channels && m_running.load(std::memory_order_relaxed) &&
-                          ! m_muted.load(std::memory_order_relaxed);
+                          ! m_muted.load(std::memory_order_relaxed) &&
+                          m_volume.load(std::memory_order_acquire) > 0.0f;
         const bool started = IsStarted();
         if (want && ! started) {
             if (ma_device_start(&m_device) != MA_SUCCESS) {
@@ -181,7 +190,8 @@ private:
         if (width == 0) return;
         auto* dst = static_cast<float*>(pOutput);
         wallpaper::audio::ClearInterleavedF32(dst, static_cast<std::size_t>(frameCount) * width);
-        if (! m_running.load(std::memory_order_relaxed) || m_muted.load(std::memory_order_relaxed))
+        if (! m_running.load(std::memory_order_relaxed) || m_muted.load(std::memory_order_relaxed) ||
+            m_volume.load(std::memory_order_relaxed) <= 0.0f)
             return;
         MixStreams(dst, frameCount, width);
     }

@@ -18,6 +18,10 @@ enum PanelPreferences {
   /// Whether Library tiles play their animated preview only while the pointer rests on one (or
   /// keyboard focus is on it), instead of every tile on screen playing.
   static let libraryPreviewsOnHoverKey = "WallpaperMachine.libraryPreviewsOnHover"
+  static let carouselBrowsingKey = "WallpaperMachine.carouselBrowsing"
+  /// Whether the wallpaper carousel's focused card plays its wallpaper's animated preview, instead
+  /// of keeping the sharpest still there is of it.
+  static let carouselAnimatedPreviewsKey = "WallpaperMachine.carouselAnimatedPreviews"
   /// How far the tile grids are zoomed: a step of `TileZoom.steps`, 0 the standard size.
   static let tileZoomKey = "WallpaperMachine.tileZoom"
   /// Earlier builds stored a dragged inspector width here; the width now follows the window
@@ -51,6 +55,24 @@ enum PanelPreferences {
     in defaults: UserDefaults = ClientPreferences.defaults
   ) -> Bool {
     defaults.object(forKey: libraryPreviewsOnHoverKey) as? Bool ?? false
+  }
+
+  static let previewModeDidChangeNotification = Notification.Name("WallpaperMachine.previewModeDidChange")
+
+  /// Passing nil restores the default without keeping an explicit choice in backups.
+  static func setLibraryPreviewsOnHover(_ onHover: Bool?, in defaults: UserDefaults) {
+    defaults.set(onHover, forKey: libraryPreviewsOnHoverKey)
+    NotificationCenter.default.post(name: previewModeDidChangeNotification, object: nil)
+  }
+
+  /// On unless turned off, so the wallpaper carousel's focused card plays its animated preview.
+  static func playsCarouselAnimatedPreviews(in defaults: UserDefaults = ClientPreferences.defaults) -> Bool {
+    defaults.object(forKey: carouselAnimatedPreviewsKey) as? Bool ?? true
+  }
+
+  /// Passing nil restores the default without keeping an explicit choice in backups.
+  static func setCarouselAnimatedPreviews(_ plays: Bool?, in defaults: UserDefaults) {
+    defaults.set(plays, forKey: carouselAnimatedPreviewsKey)
   }
 
   /// The tile zoom step, held to the steps there are; anything unreadable is the standard size.

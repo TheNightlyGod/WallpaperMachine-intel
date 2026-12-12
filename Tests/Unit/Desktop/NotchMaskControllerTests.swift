@@ -155,6 +155,24 @@ final class NotchMaskControllerTests: XCTestCase {
         XCTAssertEqual(fixture.made.count, 1, "a stopped controller follows neither the switch nor the screens")
     }
 
+    func testPresentationHiddenRemovesMasksAndRestoresThemOnUnhide() throws {
+        let fixture = try makeFixture(screens: [laptop])
+        fixture.setEnabled(true)
+        fixture.controller.start()
+        XCTAssertEqual(Array(fixture.controller.placedFrames.keys), [1])
+
+        fixture.controller.setPresentationHidden(true)
+        XCTAssertTrue(fixture.controller.placedFrames.isEmpty)
+
+        let madeBefore = fixture.made.count
+        fixture.screensChanged()
+        XCTAssertEqual(fixture.made.count, madeBefore, "screen changes while hidden create no mask window")
+        XCTAssertTrue(fixture.controller.placedFrames.isEmpty)
+
+        fixture.controller.setPresentationHidden(false)
+        XCTAssertEqual(Array(fixture.controller.placedFrames.keys), [1])
+    }
+
     // MARK: The window
 
     func testTheStripSitsBetweenTheWallpaperAndTheDesktopIconsAndIsNoWallpaperWindow() {

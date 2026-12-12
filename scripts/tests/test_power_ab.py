@@ -550,6 +550,19 @@ class SummaryTests(unittest.TestCase):
         self.assertNotIn("system_load_mw", metrics)
         self.assertEqual(metrics["surfaces"], {"scene/1/handle1/gen1": {"draws_per_second": 60.0}})
 
+    def test_preconditions_refuses_macos_27_powermode_1(self):
+        outputs = {
+            ("pmset", "-g", "ps"): "Now drawing from 'AC Power'",
+            ("pmset", "-g"): "Currently in use:\n powermode            1\n",
+            ("pmset", "-g", "therm"): "Note: No thermal warning level has been recorded",
+            ("pgrep", "-x", "Google Chrome"): None,
+        }
+        with mock.patch.object(power_ab, "output", side_effect=lambda cmd: outputs.get(tuple(cmd))), \
+                mock.patch.object(power_ab.shutil, "which", return_value=None), \
+                mock.patch("builtins.print"):
+            problems = power_ab.preconditions(suspend_vm=False)
+        self.assertIn("Low Power Mode is on", problems)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,7 +28,8 @@ struct DisplaysPlaylistDisclosure: View {
       DisplaysPlaylistModeRow(display: display, state: state, off: off, forced: forced)
       if state.showsResume {
         DisplaysRow(
-          item: DisplaysSettingsSection.playlistHeld, forced: forced, identity: display.id,
+          item: DisplaysSettingsSection.playlistHeld, note: state.hold == .userPaused ? "" : nil,
+          forced: forced, identity: display.id,
           labelsControl: false
         ) {
           Button("Resume playlist") {
@@ -36,6 +37,7 @@ struct DisplaysPlaylistDisclosure: View {
               try await controller.resumePlaylist(display: display.id)
             }
           }
+          .buttonStyle(.panelSecondary(size: .small))
           .disabled(off)
         }
       }
@@ -128,6 +130,7 @@ private struct DisplaysRotateRows: View {
         Text("All wallpapers").tag(PlaylistSourceChoice.all)
         Text("Favorites").tag(PlaylistSourceChoice.favorites)
         Text("This display’s list (\(state.listedCount))").tag(PlaylistSourceChoice.list)
+        Text("Smart playlist").tag(PlaylistSourceChoice.smart)
         if !collections.isEmpty {
           Section("Collections") {
             ForEach(collections) {
@@ -140,6 +143,10 @@ private struct DisplaysRotateRows: View {
         }
       }
       .disabled(off)
+    }
+
+    if playlist.source == .smart {
+      DisplaysSmartPlaylistRows(display: display, state: state, off: off, forced: forced)
     }
 
     DisplaysRow(
@@ -155,6 +162,44 @@ private struct DisplaysRotateRows: View {
       ) {
         Text("In order").tag(PlaylistOrder.sequential)
         Text("Shuffle").tag(PlaylistOrder.shuffle)
+      }
+      .disabled(off)
+    }
+
+    if playlist.order == .shuffle {
+      DisplaysRow(
+        item: DisplaysSettingsSection.playlistPreferHigherRated, forced: forced, identity: display.id,
+        controlLabel: name(DisplaysSettingsSection.playlistPreferHigherRated.title)
+      ) {
+        Toggle(
+          noLabel,
+          isOn: model.binding(
+            PanelActionCoordinator.key("playlistSetting", id: display.id, detail: "preferHigherRated"),
+            current: playlist.preferHigherRated
+          ) { prefer in try await controller.editPlaylist(.preferHigherRated(prefer), display: display.id) }
+        )
+        .toggleStyle(.switch)
+        .labelsHidden()
+        .disabled(off)
+      }
+    }
+
+    DisplaysRow(
+      item: DisplaysSettingsSection.playlistSkipRecent, forced: forced, identity: display.id,
+      controlLabel: name(DisplaysSettingsSection.playlistSkipRecent.title)
+    ) {
+      let skipRecent = model.binding(
+        PanelActionCoordinator.key("playlistSetting", id: display.id, detail: "skipRecentDays"),
+        current: playlist.skipRecentDays
+      ) { days in try await controller.editPlaylist(.skipRecentDays(days), display: display.id) }
+      DisplaysTitleMenu(
+        selection: skipRecent,
+        title: SkipRecentChoice.title(days: skipRecent.wrappedValue),
+        width: 140
+      ) {
+        ForEach(SkipRecentChoice.presets, id: \.self) { days in
+          Text(verbatim: SkipRecentChoice.title(days: days)).tag(days)
+        }
       }
       .disabled(off)
     }
@@ -237,12 +282,21 @@ private struct DisplaysRotateRows: View {
           try await controller.skipPlaylist(display: display.id)
         }
       }
+      .buttonStyle(.panelSecondary(size: .small))
       .disabled(off)
     }
   }
 
-  /// Why a source may read as it does: its collection is gone, or there are none to choose from.
+  /// Why a source may read as it does: its collection is gone, its Smart Query match count, or
+  /// there are no collections to choose from.
   private func sourceNote(_ collections: [CollectionRow]) -> String {
+    if state.source == .smart {
+      switch state.smartCandidateCount {
+      case 0: return L("No installed wallpapers match these rules.")
+      case 1: return L("Matches 1 wallpaper.")
+      case let count: return L("Matches \(count) wallpapers.")
+      }
+    }
     if state.source == .missingCollection {
       return L(
         "The collection this rotation used was deleted, so it plays nothing until you choose another source."
@@ -337,6 +391,7 @@ private struct DisplaysSkippedDisclosure: View {
             try await controller.clearPlaylistFailures(display: display.id)
           }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(off)
         Spacer(minLength: 0)
       }
@@ -371,7 +426,8 @@ private struct DisplaysDayNightRows: View {
       controlLabel: name(DisplaysSettingsSection.playlistDay.title)
     ) {
       wallpaperPicker(
-        key: "dayWallpaper", current: playlist.dayWallpaperID ?? "", choices: choices
+        key: "dayWallpaper", popoverTitle: L("Day wallpaper"), current: playlist.dayWallpaperID ?? "",
+        choices: choices
       ) { try await controller.editPlaylist(.dayWallpaper($0), display: display.id) }
     }
     DisplaysRow(
@@ -394,7 +450,8 @@ private struct DisplaysDayNightRows: View {
       controlLabel: name(DisplaysSettingsSection.playlistNight.title)
     ) {
       wallpaperPicker(
-        key: "nightWallpaper", current: playlist.nightWallpaperID ?? "", choices: choices
+        key: "nightWallpaper", popoverTitle: L("Night wallpaper"), current: playlist.nightWallpaperID ?? "",
+        choices: choices
       ) { try await controller.editPlaylist(.nightWallpaper($0), display: display.id) }
     }
     DisplaysRow(
@@ -424,21 +481,38 @@ private struct DisplaysDayNightRows: View {
     }
   }
 
-  /// A menu of the wallpapers that can play, with "Leave as it is" first.
+  /// A searchable thumbnail chooser of the wallpapers that can play, with "Leave as it is" in the
+  /// footer. A saved wallpaper ID that no longer resolves displays as "Unavailable" without being
+  /// overwritten until another choice is made.
   private func wallpaperPicker(
-    key: String, current: String, choices: [AutomationTargets.Choice],
+    key: String, popoverTitle: String, current: String, choices: [AutomationTargets.Choice],
     commit: @escaping @MainActor (String?) async throws -> Void
   ) -> some View {
-    DisplaysTitleMenu(
-      selection: controller.displaysSettings.binding(
-        PanelActionCoordinator.key("playlistSetting", id: display.id, detail: key), current: current
-      ) { id in try await commit(id.isEmpty ? nil : id) },
-      title: choices.first { $0.target.id == current }?.title ?? L("Leave as it is")
-    ) {
-      Text("Leave as it is").tag("")
-      ForEach(choices) { Text(verbatim: $0.title).tag($0.target.id) }
-    }
+    let actionKey = PanelActionCoordinator.key("playlistSetting", id: display.id, detail: key)
+    let activeID = controller.displaysSettings.drafts[actionKey] as? String ?? current
+    let matched = activeID.isEmpty ? nil : choices.first { $0.target.id == activeID }
+    let isUnavailable = !activeID.isEmpty && matched == nil
+    let title = activeID.isEmpty ? L("Leave as it is") : (matched?.title ?? L("Unavailable"))
+    let selected = activeID.isEmpty ? nil : WallpaperAutomationTarget(kind: .wallpaper, id: activeID)
+    return WallpaperChooserTrigger(
+      title: title, popoverTitle: popoverTitle, wallpapers: choices, selected: selected,
+      unavailableNote: isUnavailable ? L("The saved choice is no longer available.") : nil,
+      clearOption: .init(
+        title: L("Leave as it is"), isSelected: activeID.isEmpty, isDisabled: activeID.isEmpty,
+        action: { sendWallpaper(nil, key: actionKey, commit: commit) }),
+      onSelect: { target in sendWallpaper(target.id, key: actionKey, commit: commit) }
+    )
     .disabled(off)
+  }
+
+  private func sendWallpaper(
+    _ id: String?, key: String, commit: @escaping @MainActor (String?) async throws -> Void
+  ) {
+    controller.displaysSettings.setDraft(key, to: id ?? "")
+    controller.launch(key) {
+      defer { controller.displaysSettings.setDraft(key, to: nil) }
+      try await commit(id)
+    }
   }
 }
 
@@ -526,6 +600,7 @@ private struct DisplaysPlanRow: View {
           .accessibilityLabel(Text(verbatim: L("Saved playlist for \(display.title)")))
           Spacer(minLength: 0)
           Button("Save as…") { model.beginSavingPlan(of: display.id) }
+            .buttonStyle(.panelSecondary(size: .small))
             .disabled(off || state.playlist.mode == .off)
         }
       }

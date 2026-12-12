@@ -29,6 +29,7 @@ struct StorageMoveService: Sendable {
         /// Whether everything was copied to the target (another volume) or is renamed at launch.
         var copied: Bool
         var bytes: Int64
+        var copiedWallpapers: [String: LinkedFolderStore.CopiedDirectory]?
     }
 
     /// What `plan` checked and `prepare` carries out.
@@ -177,20 +178,48 @@ struct StorageMoveService: Sendable {
                 try FileManager.default.createDirectory(at: plan.targetRoot, withIntermediateDirectories: true)
                 try StorageLocation.writeMarker(target.id, at: plan.targetRoot)
             }
+            var record = Pending(source: plan.source.path, target: plan.target, copied: plan.copies, bytes: plan.bytes)
             if plan.copies {
                 // A live library can change while it is read: what goes missing meanwhile is left
                 // to the launch, which copies the library once more as it is then.
-                let copier = StorageCopier(tolerant: true, onProgress: progress)
-                for item in StorageLocation.movedItems {
-                    try copier.mirror(plan.source.appendingPathComponent(item), to: staging.appendingPathComponent(item))
-                }
+                record.copiedWallpapers = try copyItems(from: plan.source, to: staging, prepared: nil, progress: progress)
             }
-            let record = Pending(source: plan.source.path, target: plan.target, copied: plan.copies, bytes: plan.bytes)
             try JSONEncoder().encode(record).write(to: support.appendingPathComponent(Self.pendingFileName), options: .atomic)
         } catch {
             Self.discardTarget(root: plan.targetRoot, target: plan.target, removeRoot: true)
             throw error
         }
+    }
+
+    private func copyItems(from source: URL, to staging: URL, prepared: [String: LinkedFolderStore.CopiedDirectory]?,
+                           progress: @escaping (Int64) -> Void = { _ in }) throws -> [String: LinkedFolderStore.CopiedDirectory] {
+        let sourceLibrary = source.appendingPathComponent("Library", isDirectory: true)
+        let stagedLibrary = staging.appendingPathComponent("Library", isDirectory: true)
+        var copies: [String: LinkedFolderStore.CopiedDirectory] = [:]
+        if let prepared, LinkedFolderDestinationIdentity.read(staging) != nil, LinkedFolderDestinationIdentity.read(stagedLibrary) != nil {
+            for (id, copy) in prepared {
+                guard !id.isEmpty, id != ".", id != "..", !id.contains("/"), !id.utf8.contains(0) else { continue }
+                let old = sourceLibrary.appendingPathComponent(id)
+                let staged = stagedLibrary.appendingPathComponent(id)
+                guard let current = LinkedFolderDestinationIdentity.read(old),
+                      LinkedFolderDestinationIdentity.read(staged) == copy.destination else { continue }
+                if current == copy.source {
+                    copies[id] = copy
+                } else {
+                    try FileManager.default.removeItem(at: staged)
+                }
+            }
+        }
+        let copier = StorageCopier(tolerant: prepared == nil, didCreateDirectory: { old, new in
+            guard old.deletingLastPathComponent().path == sourceLibrary.path,
+                  let original = LinkedFolderDestinationIdentity.read(old),
+                  let created = LinkedFolderDestinationIdentity.read(new) else { return }
+            copies[old.lastPathComponent] = .init(source: original, destination: created)
+        }, onProgress: progress)
+        for item in StorageLocation.movedItems {
+            try copier.mirror(source.appendingPathComponent(item), to: staging.appendingPathComponent(item))
+        }
+        return copies
     }
 
     /// Removes a prepared move and what it copied.
@@ -216,7 +245,7 @@ struct StorageMoveService: Sendable {
     /// Finishes a prepared move. Called once, before anything reads the library. Nil when no move
     /// was waiting; a failure is recorded for Settings › Storage and leaves the library where it was.
     @discardableResult
-    static func applyPending(support: URL = ClientPaths.supportURL) -> Result<Report, Error>? {
+    static func applyPending(support: URL = ClientPaths.supportURL, beforeCommit: (() throws -> Void)? = nil) -> Result<Report, Error>? {
         let service = StorageMoveService(support: support)
         guard let pending = service.pending else {
             // An unreadable record cannot be finished; it must not wait forever either.
@@ -229,7 +258,7 @@ struct StorageMoveService: Sendable {
             ClientPaths.reloadStorageLocation()
         }
         do {
-            try service.finish(pending)
+            try service.finish(pending, beforeCommit: beforeCommit)
             return .success(Report(target: pending.target))
         } catch {
             AppLog.error("storage move: \(error.localizedDescription)")
@@ -240,7 +269,7 @@ struct StorageMoveService: Sendable {
         }
     }
 
-    private func finish(_ pending: Pending) throws {
+    private func finish(_ pending: Pending, beforeCommit: (() throws -> Void)?) throws {
         let source = URL(fileURLWithPath: pending.source, isDirectory: true)
         let root = pending.target?.url ?? support
         let current: URL? = switch StorageLocation.resolve(support: support) {
@@ -250,6 +279,9 @@ struct StorageMoveService: Sendable {
         }
         // The last launch committed and stopped before it could clear the record.
         if let current, Self.canonical(current) == Self.canonical(root), Self.canonical(root) != Self.canonical(source) {
+            guard try StorageLocation.choice(support: support) == pending.target else {
+                throw StorageMoveError(String(localized: "The wallpaper library was not moved: it is no longer where the move started from."))
+            }
             if pending.copied { retire(StorageLocation.movedItems, in: source) }
             return
         }
@@ -270,12 +302,10 @@ struct StorageMoveService: Sendable {
         var moves: [(from: URL, to: URL)] = []
         do {
             let from = pending.copied ? staging : source
+            var copiedWallpapers: [String: LinkedFolderStore.CopiedDirectory] = [:]
             if pending.copied {
                 // The library as it is now: what changed since the copy was prepared.
-                let copier = StorageCopier(tolerant: false)
-                for item in StorageLocation.movedItems {
-                    try copier.mirror(source.appendingPathComponent(item), to: staging.appendingPathComponent(item))
-                }
+                copiedWallpapers = try copyItems(from: source, to: staging, prepared: pending.copiedWallpapers ?? [:])
             }
             for item in StorageLocation.movedItems where FileManager.default.fileExists(atPath: from.appendingPathComponent(item).path) {
                 let destination = root.appendingPathComponent(item)
@@ -284,7 +314,11 @@ struct StorageMoveService: Sendable {
                 try Self.rename(from.appendingPathComponent(item), to: destination)
                 moves.append((from.appendingPathComponent(item), destination))
             }
+            try LinkedFolderStore(file: support.appendingPathComponent(LinkedFolderStore.fileName))
+                .prepareRelocation(copiedWallpapers, from: source.appendingPathComponent("Library"),
+                                   to: root.appendingPathComponent("Library"), target: pending.target)
             // The commit: from here on the library is the new one.
+            try beforeCommit?()
             try StorageLocation.write(pending.target, support: support)
         } catch {
             for move in moves.reversed() { try? Self.rename(move.to, to: move.from) }

@@ -119,14 +119,35 @@ final class WorkshopSourceTests: XCTestCase {
     XCTAssertThrowsError(try WorkshopService.decodeProfileListing(html, requiresSignIn: true)) {
       XCTAssertTrue($0 is SteamSignInRequired)
     }
+
+    let ssrAnonymous = """
+      <html><head><title>Steam Community :: Me :: Workshop Items</title></head><body>
+      <div class="inventory_msg_content">No matching files were found for Me.</div>
+      <script type="application/json" id="valve-ssr-data">{"route":"/profiles/1/myworkshopfiles","UserConfig":{"logged_in":false,"steamid":"0"}}</script>
+      </body></html>
+      """
+    XCTAssertEqual(try WorkshopService.decodeProfileListing(ssrAnonymous).ids, [])
+    XCTAssertThrowsError(try WorkshopService.decodeProfileListing(ssrAnonymous, requiresSignIn: true)) {
+      XCTAssertTrue($0 is SteamSignInRequired)
+    }
   }
 
-  /// Every Steam page links to the sign-in page from its header, so only a page titled so means
-  /// the session is gone; an author with nothing published is simply empty.
+  /// Every Steam page links to the sign-in page from its header, so only a page titled or routed
+  /// so means the session is gone; an author with nothing published is simply empty.
   func testOnlySteamsSignInPageMeansSigningInAgain() throws {
-    XCTAssertThrowsError(try WorkshopService.decodeProfileListing(
-      "<html><head><title>Sign In</title></head><a href=\"https://steamcommunity.com/login/home/\">Sign in</a></html>"
-    )) { XCTAssertTrue($0 is SteamSignInRequired) }
+    for loginHTML in [
+      "<html><head><title>Sign In</title></head><a href=\"https://steamcommunity.com/login/home/\">Sign in</a></html>",
+      "<html><head><title>Steam Community :: Sign In</title></head><body></body></html>",
+      """
+      <html><head><title>Steam 社区 :: 登录</title></head><body>
+      <script type="application/json" id="valve-ssr-data">{"route":"/login/home","UserConfig":{"logged_in":false,"steamid":"0"}}</script>
+      </body></html>
+      """,
+    ] {
+      XCTAssertThrowsError(try WorkshopService.decodeProfileListing(loginHTML)) {
+        XCTAssertTrue($0 is SteamSignInRequired)
+      }
+    }
     let empty = try WorkshopService.decodeProfileListing(
       "<html><head><title>Steam Community :: Rabscuttle</title></head>"
         + "<a href=\"https://steamcommunity.com/login/home/?goto=\">Sign in</a>"
@@ -134,6 +155,76 @@ final class WorkshopSourceTests: XCTestCase {
     XCTAssertEqual(empty.ids, [])
     XCTAssertEqual(empty.total, 0)
     XCTAssertEqual(empty.name, "Rabscuttle")
+
+    let authorNamedSignIn = try WorkshopService.decodeProfileListing(
+      "<html><head><title>Steam Community :: Sign In :: Workshop Items</title></head>"
+        + "<div class=\"inventory_msg_content\">No matching files were found for Sign In.</div></html>")
+    XCTAssertEqual(authorNamedSignIn.ids, [])
+    XCTAssertEqual(authorNamedSignIn.name, "Sign In")
+  }
+
+  func testAccountAndPersonaNameDecodersReadSteamHTMLAndRejectAnonymousPages() throws {
+    let headerHTML = """
+      <html><head><title>Steam Community :: Workshop</title></head><body>
+      <span id="account_pulldown">Night &amp; Day</span>
+      </body></html>
+      """
+    XCTAssertEqual(WorkshopService.decodeAccountName(headerHTML), "Night & Day")
+
+    let ssrHTML = """
+      <html><body>
+      <script type="application/json" id="valve-ssr-data">{"UserConfig":{"logged_in":true,"account_name":"skywalker"}}</script>
+      </body></html>
+      """
+    XCTAssertEqual(WorkshopService.decodeAccountName(ssrHTML), "skywalker")
+
+    let profileHomeHTML = """
+      <html><head><title>Steam Community :: Dr. Pixel</title></head><body>
+      <span class="actual_persona_name">Dr. Pixel &amp; Co</span>
+      </body></html>
+      """
+    XCTAssertEqual(WorkshopService.decodePersonaName(profileHomeHTML), "Dr. Pixel & Co")
+
+    let anonymous = """
+      <html><head><title>Steam Community :: Sign In</title></head><body>
+      <script type="application/json" id="valve-ssr-data">{"route":"/login/home","UserConfig":{"logged_in":false,"steamid":"0"}}</script>
+      </body></html>
+      """
+    XCTAssertNil(WorkshopService.decodeAccountName(anonymous))
+    XCTAssertNil(WorkshopService.decodePersonaName(anonymous))
+  }
+
+  func testFavoritesAndCollectionMissingItemQueriesSkipInstalledAndCachePersonaName() async throws {
+    let session = try XCTUnwrap(SteamWebSession(cookie: "\(Self.author)||0123456789abcdef0123"))
+    fixture.favoritePages = [
+      "subscriptiondate": Data("""
+        <html><head><title>Steam Community :: Starlight :: Favorites</title></head><body>
+        <span id="account_pulldown">Starlight</span>
+        <div class="workshopItemSubscription" id="Subscription101"></div>
+        <div class="workshopItemSubscription" id="Subscription102"></div>
+        Showing 1-2 of 2 entries</body></html>
+        """.utf8)
+    ]
+    fixture.collection = collectionJSON(children: [("202", 1), ("201", 0)])
+    fixture.details = [
+      "101": detailsRow("101", tags: ["Video", "Everyone"]),
+      "102": detailsRow("102", tags: ["Scene", "Everyone"]),
+      "201": detailsRow("201", tags: ["Video", "Everyone"]),
+      "202": detailsRow("202", tags: ["Scene", "Everyone"]),
+    ]
+
+    let favIDs = try await fixture.service.favoriteIDs(account: session, order: .dateFavorited)
+    XCTAssertEqual(favIDs, ["101", "102"])
+
+    let store = fixture.store
+    try await store.signInToSteamWeb { WebSignInCookies(session: session.cookie) }
+    let missingFavs = try await store.missingFavorites(installed: ["101"])
+    XCTAssertEqual(missingFavs.map(\.id), ["102"])
+    XCTAssertEqual(store.steamWebSession?.personaName, "Starlight")
+    XCTAssertEqual(fixture.webSessions.session?.personaName, "Starlight")
+
+    let missingCol = try await store.missingCollectionItems(id: "77", installed: ["201"])
+    XCTAssertEqual(missingCol.map(\.id), ["202"])
   }
 
   func testCollectionIsListedInItsOwnOrderAndAGoneOneSaysSo() throws {
@@ -227,12 +318,13 @@ final class WorkshopSourceTests: XCTestCase {
     let children = (1...35).map { (String(1000 + $0), $0) }
     fixture.collection = collectionJSON(children: children)
     fixture.details = Dictionary(uniqueKeysWithValues: children.map { ($0.0, detailsRow($0.0, tags: ["Scene", "Everyone"])) })
-    let first = try await fixture.service.collectionPage(id: "77", page: 1, tags: [], excludedTags: [])
+    let members = try await fixture.service.collectionItemIDs(id: "77")
+    let first = try await fixture.service.collectionPage(children: members, page: 1, tags: [], excludedTags: [])
     XCTAssertEqual(first.items.count, 30)
     XCTAssertEqual(first.items.first?.id, "1001")
     XCTAssertEqual(first.totalPages, 2)
     XCTAssertEqual(first.totalCount, 35)
-    let second = try await fixture.service.collectionPage(id: "77", page: 2, tags: [], excludedTags: [])
+    let second = try await fixture.service.collectionPage(children: members, page: 2, tags: [], excludedTags: [])
     XCTAssertEqual(second.items.map(\.id), ["1031", "1032", "1033", "1034", "1035"])
   }
 
@@ -241,7 +333,8 @@ final class WorkshopSourceTests: XCTestCase {
     fixture.details = ["1": detailsRow("1", tags: ["Scene", "Everyone"]), "2": detailsRow("2", tags: ["Scene", "Mature"])]
     var query = WorkshopQuery(text: "", kind: .all, sort: .topRated, excludedTags: ["Mature"])
     query.source = .creator(id: Self.author, name: "Old name")
-    let page = try await fixture.service.page(for: query, page: 1, account: nil)
+    let service = fixture.service
+    let page = try await service.page(for: query, page: 1, account: nil) { try await service.collectionItemIDs(id: $0) }
     XCTAssertEqual(page.items.map(\.id), ["1"])
     XCTAssertEqual(page.items.first?.creator, "Fixture Author")
     XCTAssertEqual(page.title, "Fixture Author")
@@ -319,6 +412,68 @@ final class WorkshopSourceTests: XCTestCase {
 
   // MARK: Store
 
+  func testCollectionPagingAndPrefetchShareMembershipUntilRefresh() async throws {
+    let store = fixture.store
+    let original = (1...65).map(String.init)
+    let updated = (35...102).reversed().map(String.init)
+    let hidden = "50"
+    store.excludedTags = ["Mature"]
+    fixture.details = Dictionary(uniqueKeysWithValues: Set(original + updated).map { id in
+      (id, detailsRow(id, tags: id == hidden ? ["Mature"] : ["Scene"]))
+    })
+    store.prefetchesNextPage = true
+    for (visit, ids) in [original, updated].enumerated() {
+      fixture.collection = collectionJSON(children: ids.enumerated().reversed().map { ($0.element, $0.offset) })
+      let firstTwoPages = expectation(description: "Opening the collection also prefetches page two")
+      firstTwoPages.expectedFulfillmentCount = 2
+      store.onPreviewsAvailable = { _ in firstTwoPages.fulfill() }
+      if visit == 0 {
+        store.open(.collection(id: "77", title: "Landscapes"))
+      } else {
+        store.search() // Refresh submits the current query again.
+      }
+      await fulfillment(of: [firstTwoPages], timeout: 5)
+      store.onPreviewsAvailable = nil
+      for page in 1...3 {
+        if page > 1 { store.loadPage(page) }
+        try await finished(store)
+        let slice = ids.dropFirst((page - 1) * 30).prefix(30)
+        XCTAssertEqual(store.items.map(\.id), slice.filter { $0 != hidden })
+        XCTAssertEqual(store.totalCount, ids.count)
+      }
+      XCTAssertEqual(fixture.collectionRequests, visit + 1)
+      XCTAssertEqual(Array(fixture.detailBatches.suffix(3)), [
+        Array(ids.prefix(30)), Array(ids[30..<60]), Array(ids.dropFirst(60)),
+      ])
+      XCTAssertEqual(fixture.detailBatches.count, 3 * (visit + 1))
+    }
+  }
+
+  func testBackRestoresCollectionMembershipAndClosingDropsIt() async throws {
+    let store = fixture.store
+    let ids = (1...31).map(String.init)
+    fixture.details = Dictionary(uniqueKeysWithValues: ids.map { ($0, detailsRow($0, tags: ["Scene"])) })
+    fixture.collection = collectionJSON(children: ids.enumerated().map { ($0.element, $0.offset) })
+    store.open(.collection(id: "77", title: "Landscapes"))
+    try await finished(store)
+
+    fixture.collection = collectionJSON(children: [("7", 0)])
+    store.open(.collection(id: "88", title: "Night skies"))
+    try await finished(store)
+    XCTAssertEqual(store.items.map(\.id), ["7"])
+    store.back()
+    store.loadPage(2)
+    try await finished(store)
+    XCTAssertEqual(store.items.map(\.id), ["31"])
+    XCTAssertEqual(fixture.collectionRequests, 2)
+
+    store.unload()
+    store.loadIfNeeded()
+    try await finished(store)
+    XCTAssertEqual(store.items.map(\.id), ["7"])
+    XCTAssertEqual(fixture.collectionRequests, 3)
+  }
+
   func testOpeningAnAuthorFromACollectionComesBackTheWayItWent() async throws {
     let store = fixture.store
     fixture.browse = browseHTML(rows: [wallpaperRow("12", tags: ["Scene", "Everyone"])])
@@ -349,6 +504,237 @@ final class WorkshopSourceTests: XCTestCase {
     store.open(.browse)
     XCTAssertEqual(store.sourceHistory, [])
     try await finished(store)
+  }
+
+  /// Issue #226: Back from an author shows the list it was opened from as it was left (its page,
+  /// search, sort and filters, the selection and the grid's place) without asking Steam, and
+  /// pages it from what it read before. Refresh still reads it afresh.
+  func testBackShowsTheListAsItWasLeftWithoutAskingSteam() async throws {
+    let store = fixture.store
+    for page in 1...3 {
+      let rows = (0..<3).map { wallpaperRow(String(page * 100 + $0), tags: ["Scene", "Everyone"]) }
+      fixture.browsePages[page] = browseHTML(rows: rows, page: page, pages: 3, count: 9)
+    }
+    fixture.profiles[Self.author] = profileHTML(ids: ["900"], name: "Fixture Author", total: "1")
+    fixture.details = ["900": detailsRow("900", tags: ["Scene", "Everyone"])]
+
+    store.searchText = "night"
+    store.sort = .newest
+    store.search()
+    try await finished(store)
+    store.loadPage(2)
+    try await finished(store)
+    let left = store.items
+    XCTAssertEqual(left.map(\.id), ["200", "201", "202"])
+    store.selectedItem = left[1]
+    let shown = store.committedQuery
+
+    store.open(.creator(id: Self.author, name: "Fixture Author"), leavingAt: 640)
+    try await finished(store)
+    XCTAssertEqual(store.items.map(\.id), ["900"])
+    XCTAssertNil(store.selectedItem)
+    // A filter changed on the author's list is that list's own.
+    store.excludedTags.append("Video")
+    store.search()
+    try await finished(store)
+    let browseReads = fixture.browsePagesRequested
+    let detailsReads = fixture.detailsRequests
+    let steamReads = fixture.cookies.count
+
+    XCTAssertEqual(store.back(), 640, "the grid goes back to where it was")
+    XCTAssertFalse(store.isLoading, "the list is shown at once, never as loading")
+    XCTAssertEqual(store.source, .browse)
+    XCTAssertEqual(store.committedQuery, shown)
+    XCTAssertEqual(store.items, left)
+    XCTAssertEqual(store.page, 2)
+    XCTAssertEqual(store.totalPages, 3)
+    XCTAssertEqual(store.searchText, "night")
+    XCTAssertEqual(store.sort, .newest)
+    XCTAssertFalse(store.excludedTags.contains("Video"))
+    XCTAssertEqual(store.selectedItem, left[1])
+    XCTAssertEqual(store.sourceHistory, [])
+
+    store.loadPage(1)
+    XCTAssertFalse(store.isLoading, "a page read before is served from what was kept")
+    XCTAssertEqual(store.items.map(\.id), ["100", "101", "102"])
+    try await finished(store)
+    XCTAssertEqual(fixture.browsePagesRequested, browseReads, "Steam was not asked again")
+    XCTAssertEqual(fixture.detailsRequests, detailsReads)
+    XCTAssertEqual(fixture.cookies.count, steamReads)
+
+    store.search()
+    try await finished(store)
+    XCTAssertEqual(fixture.browsePagesRequested, browseReads + [1], "Refresh reads the list afresh")
+  }
+
+  /// A closed panel keeps where Discover was, not the pages it read: the next visit reads the page
+  /// on show again, and Back still returns to the list it left, at its page and selection.
+  func testUnloadKeepsThePlaceAndTheNextVisitReadsItAgain() async throws {
+    let store = fixture.store
+    for page in 1...3 {
+      let rows = (0..<3).map { wallpaperRow(String(page * 100 + $0), tags: ["Scene", "Everyone"]) }
+      fixture.browsePages[page] = browseHTML(rows: rows, page: page, pages: 3, count: 9)
+    }
+    fixture.profiles[Self.author] = profileHTML(ids: ["900"], name: "Fixture Author", total: "1")
+    fixture.details = ["900": detailsRow("900", tags: ["Scene", "Everyone"])]
+
+    store.searchText = "night"
+    store.search()
+    try await finished(store)
+    store.loadPage(2)
+    try await finished(store)
+    let left = store.items
+    store.selectedItem = left[1]
+    let shown = store.committedQuery
+    store.open(.creator(id: Self.author, name: "Fixture Author"), leavingAt: 640)
+    try await finished(store)
+    let author = store.committedQuery
+
+    store.prefetchesNextPage = true
+    store.onPreviewsAvailable = { _ in }
+    store.unload()
+    XCTAssertTrue(store.items.isEmpty)
+    XCTAssertFalse(store.hasLoaded)
+    XCTAssertFalse(store.prefetchesNextPage, "prefetching stops with the panel")
+    XCTAssertNil(store.onPreviewsAvailable)
+    XCTAssertEqual(store.sourceHistory, [.browse])
+    let reads = fixture.browsePagesRequested
+
+    store.loadIfNeeded()
+    try await finished(store)
+    XCTAssertEqual(store.committedQuery, author, "the list on show comes back")
+    XCTAssertEqual(store.items.map(\.id), ["900"])
+
+    XCTAssertEqual(store.back(), 640)
+    try await finished(store)
+    XCTAssertEqual(store.committedQuery, shown)
+    XCTAssertEqual(store.page, 2)
+    XCTAssertEqual(store.items, left)
+    XCTAssertEqual(store.selectedItem, left[1])
+    XCTAssertEqual(fixture.browsePagesRequested, reads + [2], "Back reads its page again, and only it")
+  }
+
+  /// Steam lists nearly every source differently for each account, so signing in or out lets go of
+  /// the pages Back keeps: Back still returns to the list, and reads it again as the account now
+  /// signed in (or anyone) sees it, from its first page.
+  func testSigningInOrOutReadsTheListBackReturnsToAgain() async throws {
+    let store = fixture.store
+    let signedIn = "steamLoginSecure=\(Self.author)||0123456789abcdef0123"
+    fixture.browse = browseHTML(rows: [wallpaperRow("12", tags: ["Scene", "Everyone"])])
+    fixture.profiles[Self.author] = profileHTML(ids: ["12"], name: "Fixture Author", total: "1")
+    fixture.details = ["12": detailsRow("12", tags: ["Scene", "Everyone"])]
+    store.search()
+    try await finished(store)
+    store.selectedItem = store.items.first
+    store.open(.creator(id: Self.author, name: "Fixture Author"), leavingAt: 300)
+    try await finished(store)
+
+    try await store.signInToSteamWeb { WebSignInCookies(session: "\(Self.author)||0123456789abcdef0123") }
+    try await finished(store)
+    var reads = fixture.browsePagesRequested.count
+    XCTAssertEqual(store.sourceHistory, [.browse], "Back still returns to the list")
+    XCTAssertNil(store.back(), "a list read again starts at the top")
+    XCTAssertEqual(store.source, .browse)
+    XCTAssertNil(store.selectedItem)
+    try await finished(store)
+    XCTAssertEqual(fixture.browsePagesRequested.count, reads + 1)
+    XCTAssertEqual(fixture.cookies.last, signedIn)
+    XCTAssertEqual(store.items.map(\.id), ["12"])
+
+    store.open(.creator(id: Self.author, name: "Fixture Author"), leavingAt: 300)
+    try await finished(store)
+    try store.signOutOfSteamWeb()
+    try await finished(store)
+    reads = fixture.browsePagesRequested.count
+    XCTAssertNil(store.back())
+    try await finished(store)
+    XCTAssertEqual(fixture.browsePagesRequested.count, reads + 1)
+    XCTAssertNil(fixture.cookies.last ?? nil, "read as anyone sees it")
+  }
+
+  /// An author opened while the one opened before is still on its way leaves the list on show
+  /// as Back keeps it already; and Back keeps only the newest lists, so a long chain of authors
+  /// does not hold every page it read.
+  func testBackKeepsEachListOnceAndOnlyTheNewest() async throws {
+    let store = fixture.store
+    fixture.browse = browseHTML(rows: [wallpaperRow("12", tags: ["Scene", "Everyone"])])
+    fixture.profiles[Self.author] = profileHTML(ids: ["12"], name: "Fixture Author", total: "1")
+    fixture.details = ["12": detailsRow("12", tags: ["Scene", "Everyone"])]
+    store.search()
+    try await finished(store)
+
+    store.open(.creator(id: Self.author, name: "First"), leavingAt: 500)
+    store.open(.creator(id: Self.author, name: "Second"))
+    try await finished(store)
+    XCTAssertEqual(store.sourceHistory, [.browse])
+    XCTAssertEqual(store.back(), 500, "where the list was left, not where the second click found it")
+    XCTAssertEqual(store.items.map(\.id), ["12"])
+
+    for index in 0...WorkshopStore.maxHistory {
+      store.open(.creator(id: Self.author, name: "Author \(index)"))
+      try await finished(store)
+    }
+    XCTAssertEqual(store.sourceHistory.count, WorkshopStore.maxHistory)
+    XCTAssertEqual(store.sourceHistory.first, .creator(id: Self.author, name: "Author 0"), "the oldest was let go")
+  }
+
+  /// An author opened from the tiles of one search while the next is still on its way: Back
+  /// returns to the search made last, read from its first page, not to the tiles it was replacing.
+  func testBackReturnsToASearchStillOnItsWayWhenTheAuthorWasOpened() async throws {
+    let store = fixture.store
+    fixture.browse = browseHTML(rows: [wallpaperRow("12", tags: ["Scene", "Everyone"])])
+    fixture.profiles[Self.author] = profileHTML(ids: ["12"], name: "Fixture Author", total: "1")
+    fixture.details = ["12": detailsRow("12", tags: ["Scene", "Everyone"])]
+    store.searchText = "night"
+    store.search()
+    try await finished(store)
+
+    store.searchText = "dusk"
+    store.sort = .newest
+    store.search()
+    store.open(.creator(id: Self.author, name: "Fixture Author"), leavingAt: 300)
+    try await finished(store)
+
+    XCTAssertNil(store.back(), "a search that was never on show starts at the top")
+    XCTAssertEqual(store.searchText, "dusk")
+    XCTAssertEqual(store.sort, .newest)
+    try await finished(store)
+    XCTAssertEqual(store.committedQuery?.text, "dusk")
+    XCTAssertEqual(store.committedQuery?.sort, .newest)
+  }
+
+  /// A subscribe or unsubscribe changes what Your subscriptions lists, so Back reads that list
+  /// again instead of showing the pages it kept from before.
+  func testSubscribingOrUnsubscribingReadsTheSubscriptionsBackReturnsToAgain() async throws {
+    let store = fixture.store
+    fixture.subscriptionPages = [1: subscriptionsHTML(ids: ["1", "2"], total: "2")]
+    fixture.profiles[Self.author] = profileHTML(ids: ["3"], name: "Fixture Author", total: "1")
+    fixture.details = [
+      "1": detailsRow("1", tags: ["Scene", "Everyone"]), "2": detailsRow("2", tags: ["Scene", "Everyone"]),
+      "3": detailsRow("3", tags: ["Scene", "Everyone"]),
+    ]
+    try await store.signInToSteamWeb { WebSignInCookies(session: "\(Self.author)||0123456789abcdef0123") }
+    store.open(.subscriptions)
+    try await finished(store)
+    XCTAssertEqual(store.items.map(\.id), ["1", "2"])
+
+    store.open(.creator(id: Self.author, name: "Fixture Author"), leavingAt: 200)
+    try await finished(store)
+    var reads = fixture.subscriptionReads
+    XCTAssertEqual(store.back(), 200, "unchanged, the subscriptions come back as they were left")
+    try await finished(store)
+    XCTAssertEqual(fixture.subscriptionReads, reads)
+
+    store.open(.creator(id: Self.author, name: "Fixture Author"), leavingAt: 200)
+    try await finished(store)
+    try await store.setSubscribed(false, itemID: "1")
+    fixture.subscriptionPages = [1: subscriptionsHTML(ids: ["2"], total: "1")]
+    reads = fixture.subscriptionReads
+    XCTAssertEqual(store.sourceHistory, [.subscriptions])
+    XCTAssertNil(store.back(), "changed, the subscriptions are read again from the top")
+    try await finished(store)
+    XCTAssertEqual(fixture.subscriptionReads, reads + 1)
+    XCTAssertEqual(store.items.map(\.id), ["2"])
   }
 
   /// Subscribing and unsubscribing change the account's subscriptions on Steam: a POST to
@@ -444,7 +830,7 @@ final class WorkshopSourceTests: XCTestCase {
     let read = Task { try await store.refreshSubscribedIDs() }
     for _ in 0..<500 where fixture.subscriptionReads == 0 { try await Task.sleep(for: .milliseconds(10)) }
     XCTAssertEqual(fixture.subscriptionReads, 1, "the read is held at Steam")
-    store.signOutOfSteamWeb()
+    try store.signOutOfSteamWeb()
     try await store.signInToSteamWeb { WebSignInCookies(session: "\(Self.author)||fedcba9876543210fedc") }
     fixture.subscriptionPages = [1: Data("<html><head><title>Sign In</title></head></html>".utf8)]
     gate.signal()
@@ -466,7 +852,7 @@ final class WorkshopSourceTests: XCTestCase {
     let read = Task { try await store.missingSubscriptions(installed: []) }
     for _ in 0..<500 where fixture.subscriptionReads == 0 { try await Task.sleep(for: .milliseconds(10)) }
     XCTAssertEqual(fixture.subscriptionReads, 1, "the read is held at Steam")
-    store.signOutOfSteamWeb()
+    try store.signOutOfSteamWeb()
     try await store.signInToSteamWeb { WebSignInCookies(session: "\(Self.author)||fedcba9876543210fedc") }
     fixture.subscriptionPages = [1: Data("<html><head><title>Sign In</title></head></html>".utf8)]
     gate.signal()
@@ -512,13 +898,21 @@ final class WorkshopSourceTests: XCTestCase {
     let thread = try await fixture.service.comments(itemID: "55", creatorID: Self.author)
     XCTAssertEqual(thread.total, 12)
     XCTAssertEqual(thread.comments.count, 2)
+    XCTAssertEqual(thread.comments[0].id, "1")
     XCTAssertEqual(thread.comments[0].author, "Tom & Jerry")
     XCTAssertEqual(thread.comments[0].text, "Lovely <3\nSecond line link")
     XCTAssertEqual(thread.comments[0].date, Date(timeIntervalSince1970: 1_759_312_800))
+    XCTAssertEqual(thread.comments[1].id, "2")
     XCTAssertEqual(thread.comments[1].author, "B")
     XCTAssertEqual(thread.comments[1].text, "Nice")
     XCTAssertEqual(fixture.commentPaths, ["/comment/PublishedFile_Public/render/\(Self.author)/55?start=0&count=10"])
     XCTAssertEqual(fixture.cookies.compactMap { $0 }, [], "the public thread is read without the session")
+
+    _ = try await fixture.service.comments(itemID: "55", creatorID: Self.author, start: 10, count: 10)
+    XCTAssertEqual(
+      fixture.commentPaths.last,
+      "/comment/PublishedFile_Public/render/\(Self.author)/55?start=10&count=10",
+      "pagination forwards start to Steam")
 
     fixture.comments = Data("not json".utf8)
     do {
@@ -556,7 +950,7 @@ final class WorkshopSourceTests: XCTestCase {
     XCTAssertEqual(url.queryItems?.first { $0.name == "browsefilter" }?.value, "myfavorites")
     XCTAssertEqual(url.queryItems?.first { $0.name == "sortmethod" }?.value, "alpha")
 
-    store.signOutOfSteamWeb()
+    try store.signOutOfSteamWeb()
     XCTAssertEqual(store.items, [], "signing out empties the account's own list")
   }
 
@@ -578,7 +972,7 @@ final class WorkshopSourceTests: XCTestCase {
     while !gate.isHolding, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
     XCTAssertTrue(gate.isHolding, "the favorites request reached Steam with the session")
     let load = try XCTUnwrap(store.searchTask)
-    store.signOutOfSteamWeb()
+    try store.signOutOfSteamWeb()
     gate.open()
     // The cancelled load settles only after Steam's answer was handed over, or was dropped.
     await load.value
@@ -624,7 +1018,7 @@ final class WorkshopSourceTests: XCTestCase {
     fixture.subscriptionPages = [1: subscriptionsHTML(ids: ["1"], total: "1")]
     try await store.signInToSteamWeb { WebSignInCookies(session: "\(Self.author)||0123456789abcdef0123") }
     try await finished(store)
-    store.signOutOfSteamWeb()
+    try store.signOutOfSteamWeb()
     XCTAssertNil(store.steamWebSession)
     XCTAssertEqual(store.items, [])
     XCTAssertFalse(store.hasLoaded)
@@ -651,9 +1045,9 @@ final class WorkshopSourceTests: XCTestCase {
     XCTAssertEqual(relaunched.steamWebSession?.cookie, access)
     XCTAssertEqual(relaunched.items.map(\.id), ["1"])
     XCTAssertEqual(fixture.cookies.last, "steamLoginSecure=\(access)")
-    XCTAssertTrue(fixture.renewalForms.isEmpty, "a fresh cookie is not renewed")
+    XCTAssertTrue(fixture.renewalRequests.isEmpty, "a fresh cookie is not renewed")
 
-    relaunched.signOutOfSteamWeb()
+    try relaunched.signOutOfSteamWeb()
     XCTAssertNil(fixture.webSessions.session)
 
     try await fixture.store.signInToSteamWeb { WebSignInCookies(session: access, companion: refresh) }
@@ -664,6 +1058,31 @@ final class WorkshopSourceTests: XCTestCase {
     XCTAssertNil(fixture.webSessions.session, "a session Steam ended is not taken back next launch")
   }
 
+  /// A sign-out the keychain refuses leaves the account signed in, with its list on show, rather
+  /// than claiming a sign-out the next launch would undo; once the keychain lets go, it signs out.
+  func testASignOutTheKeychainRefusesKeepsTheAccountAndItsList() async throws {
+    let cookie = SteamWebFixtures.cookie(SteamWebFixtures.token(expiresIn: 3600))
+    let store = fixture.store
+    try await store.signInToSteamWeb { WebSignInCookies(session: cookie) }
+    fixture.subscriptionPages = [1: subscriptionsHTML(ids: ["1"], total: "1")]
+    fixture.details = ["1": detailsRow("1", tags: ["Scene", "Everyone"])]
+    store.open(.subscriptions)
+    try await finished(store)
+    fixture.webSessions.keepsOnRemove = true
+
+    XCTAssertThrowsError(try store.signOutOfSteamWeb())
+
+    XCTAssertEqual(store.steamWebSession?.cookie, cookie)
+    XCTAssertEqual(fixture.webSessions.session?.cookie, cookie)
+    XCTAssertEqual(store.items.map(\.id), ["1"])
+
+    fixture.webSessions.keepsOnRemove = false
+    try store.signOutOfSteamWeb()
+    XCTAssertNil(store.steamWebSession)
+    XCTAssertNil(fixture.webSessions.session)
+    XCTAssertTrue(store.items.isEmpty)
+  }
+
   /// The cookie lasts about a day and the renewal token months: an expired cookie is traded for a
   /// new one before subscriptions are read, and the new one is saved. Steam refusing the token
   /// ends the session.
@@ -671,7 +1090,12 @@ final class WorkshopSourceTests: XCTestCase {
     let refreshToken = SteamWebFixtures.token(expiresIn: 86_400, salt: "r")
     let expired = SteamWebFixtures.cookie(SteamWebFixtures.token(expiresIn: -60))
     let fresh = SteamWebFixtures.token(expiresIn: 3600, salt: "n")
-    fixture.renewal = Data(#"{"response":{"access_token":"\#(fresh)"}}"#.utf8)
+    let renewedCookie = SteamWebFixtures.cookie(fresh)
+    fixture.renewal = try JSONSerialization.data(withJSONObject: [
+      "success": true, "login_url": "https://steamcommunity.com/login/settoken",
+      "nonce": "nonce+1", "auth": "auth+2/=", "steamID": SteamWebFixtures.account,
+    ])
+    fixture.transferCookie = renewedCookie
     fixture.subscriptionPages = [1: subscriptionsHTML(ids: ["1"], total: "1")]
     fixture.details = ["1": detailsRow("1", tags: ["Scene", "Everyone"])]
     let store = fixture.store
@@ -682,28 +1106,82 @@ final class WorkshopSourceTests: XCTestCase {
     try await finished(store)
 
     XCTAssertEqual(store.items.map(\.id), ["1"])
-    XCTAssertEqual(fixture.renewalForms.count, 1)
-    let form = try XCTUnwrap(fixture.renewalForms.first)
-    XCTAssertTrue(form.contains("refresh_token=\(refreshToken)"))
-    XCTAssertTrue(form.contains("steamid=\(SteamWebFixtures.account)"))
-    let renewedCookie = SteamWebFixtures.cookie(fresh)
+    XCTAssertEqual(fixture.renewalRequests.count, 1)
+    let renewal = try XCTUnwrap(fixture.renewalRequests.first)
+    XCTAssertEqual(renewal.cookie, "steamRefresh_steam=\(SteamWebFixtures.account)%7C%7C\(refreshToken)")
+    XCTAssertEqual(renewal.form, "redir=https%3A%2F%2Fsteamcommunity.com%2F")
+    let transfer = try XCTUnwrap(fixture.transferForms.first)
+    XCTAssertTrue(transfer.contains("auth=auth%2B2%2F%3D"), "base64 + is escaped rather than read as a space: \(transfer)")
+    XCTAssertTrue(transfer.contains("nonce=nonce%2B1"))
+    XCTAssertTrue(transfer.contains("steamID=\(SteamWebFixtures.account)"))
     XCTAssertEqual(fixture.cookies.last, "steamLoginSecure=\(renewedCookie)")
     XCTAssertFalse(fixture.cookies.contains("steamLoginSecure=\(expired)"), "the expired cookie is never sent")
     XCTAssertEqual(store.steamWebSession?.cookie, renewedCookie)
     XCTAssertEqual(fixture.webSessions.session?.cookie, renewedCookie)
     XCTAssertEqual(fixture.webSessions.session?.refreshToken, refreshToken)
 
-    // Steam refuses the token: the session ends, here and on this Mac.
-    try await store.signInToSteamWeb {
-      WebSignInCookies(session: expired, companion: SteamWebFixtures.cookie(refreshToken))
+    // Steam refuses the token, points elsewhere, or refuses settoken: the session ends, here and on this Mac.
+    for (renewalAnswer, transferResult) in [
+      (Data(#"{"success":false,"error":15}"#.utf8), 1),
+      (Data(#"{"success":true,"login_url":"https://example.invalid/login/settoken","nonce":"n","auth":"a"}"#.utf8), 1),
+      (fixture.renewal, 8),
+    ] {
+      try await store.signInToSteamWeb {
+        WebSignInCookies(session: expired, companion: SteamWebFixtures.cookie(refreshToken))
+      }
+      fixture.renewal = renewalAnswer
+      fixture.transferResult = transferResult
+      do {
+        _ = try await store.missingSubscriptions(installed: [])
+        XCTFail("A refused renewal must ask for a new sign-in")
+      } catch is SteamSignInRequired {}
+      XCTAssertNil(store.steamWebSession)
+      XCTAssertNil(fixture.webSessions.session)
     }
-    fixture.renewal = Data(#"{"response":{}}"#.utf8)
+  }
+
+  /// Issue #231: once a session without a renewal token expires, Steam redirects the
+  /// subscriptions page to `/login/home/` (its SSR sign-in page, titled `Steam Community :: Sign In`
+  /// or in the system language). That ends the session and clears stale personal tiles instead of
+  /// wedging with "Steam returned an unreadable Workshop page", while public browsing falls back
+  /// to reading as anyone.
+  func testARedirectToSteamsSSRSignInPageEndsTheSessionAndFallsBackForPublicBrowse() async throws {
+    let store = fixture.store
+    fixture.subscriptionPages = [1: subscriptionsHTML(ids: ["1"], total: "1")]
+    fixture.details = ["1": detailsRow("1", tags: ["Scene", "Everyone"])]
+    fixture.browse = browseHTML(rows: [wallpaperRow("12", tags: ["Scene", "Everyone"])])
+
+    try await store.signInToSteamWeb { WebSignInCookies(session: "\(Self.author)||0123456789abcdef0123") }
+    store.open(.subscriptions)
+    try await finished(store)
+    XCTAssertEqual(store.items.map(\.id), ["1"])
+
+    fixture.redirectsSubscriptionsToSignIn = true
     do {
-      _ = try await store.missingSubscriptions(installed: [])
-      XCTFail("A refused renewal must ask for a new sign-in")
+      _ = try await store.refreshSubscribedIDs()
+      XCTFail("A redirect to Steam's sign-in page must end the session")
     } catch is SteamSignInRequired {}
     XCTAssertNil(store.steamWebSession)
     XCTAssertNil(fixture.webSessions.session)
+    XCTAssertEqual(store.items, [], "stale personal tiles are cleared once the session ends")
+
+    try await store.signInToSteamWeb { WebSignInCookies(session: "\(Self.author)||0123456789abcdef0123") }
+    store.open(.subscriptions)
+    try await finished(store)
+    XCTAssertNil(store.steamWebSession)
+    XCTAssertNil(fixture.webSessions.session)
+    XCTAssertEqual(store.errorMessage, SteamSignInRequired().localizedDescription)
+    XCTAssertEqual(store.items, [])
+
+    // A public list whose session Steam redirects to sign-in forgets the session and reads anonymously.
+    fixture.redirectsAuthenticatedBrowseToSignIn = true
+    try await store.signInToSteamWeb { WebSignInCookies(session: "\(Self.author)||0123456789abcdef0123") }
+    store.open(.browse)
+    try await finished(store)
+    XCTAssertNil(store.errorMessage)
+    XCTAssertNil(store.steamWebSession)
+    XCTAssertEqual(store.items.map(\.id), ["12"])
+    XCTAssertNil(fixture.cookies.last ?? nil)
   }
 
   /// Issue #27: choosing subscriptions without a Steam Community session, while another list
@@ -777,6 +1255,39 @@ final class WorkshopSourceTests: XCTestCase {
     XCTAssertEqual(store.items.count, 30)
     XCTAssertTrue(Set(store.items.map(\.id)).isDisjoint(with: kept[0..<30]))
     XCTAssertNil(store.errorMessage)
+  }
+
+  /// A closed panel keeps where each screened page starts: page 2 read again after a close holds
+  /// what it held, not the tiles of page 1 again, and a second close before the visit keeps it.
+  func testUnloadKeepsWhereEachScreenedPageStarts() async throws {
+    var kept: [String] = []
+    var details: [String: [String: Any]] = [:]
+    for page in 1...4 {
+      let rows = (0..<30).map { index -> [String: Any] in
+        let id = String(page * 1000 + index)
+        let child = String(page * 1000 + 500 + index)
+        let rating = index % 3 == 0 ? "Mature" : "Everyone"
+        details[child] = detailsRow(child, tags: ["Scene", rating])
+        if rating == "Everyone" { kept.append(id) }
+        return collectionRow(id, children: [(child, 0, 0)])
+      }
+      fixture.browsePages[page] = browseHTML(rows: rows, page: page, pages: 4, count: 120)
+    }
+    fixture.details = details
+    let store = fixture.store
+
+    store.open(.collections)
+    try await finished(store)
+    store.loadPage(2)
+    try await finished(store)
+    XCTAssertEqual(store.items.map(\.id), Array(kept[30..<60]))
+
+    store.unload()
+    store.unload()
+    store.loadIfNeeded()
+    try await finished(store)
+    XCTAssertEqual(store.page, 2)
+    XCTAssertEqual(store.items.map(\.id), Array(kept[30..<60]))
   }
 
   /// A panel page whose read limit runs out before any collection passes is empty but leaves
@@ -1108,7 +1619,7 @@ final class WorkshopSourceTests: XCTestCase {
     XCTAssertEqual(fixture.browseSections.last, "collections")
     XCTAssertEqual(fixture.cookies.last, signedIn)
 
-    store.signOutOfSteamWeb()
+    try store.signOutOfSteamWeb()
     try await finished(store)
     XCTAssertEqual(store.items.map(\.id), ["901"], "a public list stays on show")
     XCTAssertEqual(fixture.browseSections.count, 4, "signing out reads it again")
@@ -1124,7 +1635,7 @@ final class WorkshopSourceTests: XCTestCase {
     fixture.browse = browseHTML(rows: [wallpaperRow("12", tags: ["Scene", "Everyone"])])
     store.open(.browse)
     try await finished(store)
-    XCTAssertEqual(fixture.renewalForms.count, 1)
+    XCTAssertEqual(fixture.renewalRequests.count, 1)
     XCTAssertNil(store.errorMessage)
     XCTAssertEqual(store.items.map(\.id), ["12"])
     XCTAssertNil(store.steamWebSession)
@@ -1326,15 +1837,33 @@ private final class SourceFixture {
   var favoriteProfilesRequested: [String] { answers.read { $0.favoriteProfilesRequested } }
   var browseSections: [String] { answers.read { $0.browseSections } }
   var browsePagesRequested: [Int] { answers.read { $0.browsePagesRequested } }
-  var detailsRequests: Int { answers.read { $0.detailsRequests } }
+  var collectionRequests: Int { answers.read { $0.collectionRequests } }
+  var detailBatches: [[String]] { answers.read { $0.detailBatches } }
+  var detailsRequests: Int { answers.read { $0.detailBatches.count } }
   var cookies: [String?] { answers.read { $0.cookies } }
-  /// What Steam's token service answers a renewal with; empty refuses it, as Steam does.
+  /// What Steam's renewal endpoint answers; false refuses it, as Steam does.
   var renewal: Data {
     get { answers.read { $0.renewal } }
     set { answers.write { $0.renewal = newValue } }
   }
-  /// The form of each renewal request.
-  var renewalForms: [String] { answers.read { $0.renewalForms } }
+  var renewalRequests: [(form: String, cookie: String?)] { answers.read { $0.renewalRequests } }
+  var transferForms: [String] { answers.read { $0.transferForms } }
+  var transferCookie: String? {
+    get { answers.read { $0.transferCookie } }
+    set { answers.write { $0.transferCookie = newValue } }
+  }
+  var transferResult: Int {
+    get { answers.read { $0.transferResult } }
+    set { answers.write { $0.transferResult = newValue } }
+  }
+  var redirectsSubscriptionsToSignIn: Bool {
+    get { answers.read { $0.redirectsSubscriptionsToSignIn } }
+    set { answers.write { $0.redirectsSubscriptionsToSignIn = newValue } }
+  }
+  var redirectsAuthenticatedBrowseToSignIn: Bool {
+    get { answers.read { $0.redirectsAuthenticatedBrowseToSignIn } }
+    set { answers.write { $0.redirectsAuthenticatedBrowseToSignIn = newValue } }
+  }
   var subscribeAnswer: Data {
     get { answers.read { $0.subscribeAnswer } }
     set { answers.write { $0.subscribeAnswer = newValue } }
@@ -1405,10 +1934,16 @@ private final class SourceAnswers: @unchecked Sendable {
     var favoriteProfilesRequested: [String] = []
     var browseSections: [String] = []
     var browsePagesRequested: [Int] = []
-    var detailsRequests = 0
+    var collectionRequests = 0
+    var detailBatches: [[String]] = []
     var cookies: [String?] = []
-    var renewal = Data(#"{"response":{}}"#.utf8)
-    var renewalForms: [String] = []
+    var renewal = Data(#"{"success":false,"error":15}"#.utf8)
+    var renewalRequests: [(form: String, cookie: String?)] = []
+    var transferForms: [String] = []
+    var transferCookie: String?
+    var transferResult = 1
+    var redirectsSubscriptionsToSignIn = false
+    var redirectsAuthenticatedBrowseToSignIn = false
     /// What Steam answers a subscribe or unsubscribe with, and each such request.
     var subscribeAnswer = Data(#"{"success":1}"#.utf8)
     var subscribeRequests: [(path: String, form: String, cookie: String?)] = []
@@ -1434,57 +1969,83 @@ private final class SourceAnswers: @unchecked Sendable {
     }
   }
 
-  /// The status and body Steam would answer `request` with.
-  func answer(_ request: URLRequest, body: Data) -> (Int, Data) {
-    guard let url = request.url, let host = url.host else { return (404, Data()) }
+  /// The status, headers and body Steam would answer `request` with.
+  func answer(_ request: URLRequest, body: Data) -> (Int, [String: String], Data) {
+    guard let url = request.url, let host = url.host else { return (404, [:], Data()) }
     let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     let value = { (name: String) in query.first { $0.name == name }?.value }
     // `URL.path` drops a trailing slash.
     let path = url.path.hasSuffix("/") ? String(url.path.dropLast()) : url.path
     if value("browsefilter") == "myfavorites", let gate = read({ $0.favoritesGate }) { gate.hold() }
+    let ssrLogin = Data("""
+      <!DOCTYPE html><html lang="en"><head><title>Steam Community :: Sign In</title></head><body>
+      <script type="application/json" id="valve-ssr-data">{"route":"/login/home","UserConfig":{"logged_in":false,"steamid":"0"}}</script>
+      </body></html>
+      """.utf8)
     return lock.withLock {
-      if host == "steamcommunity.com" { state.cookies.append(request.value(forHTTPHeaderField: "Cookie")) }
+      if host == "steamcommunity.com", path != "/login/settoken", !path.hasPrefix("/login") {
+        state.cookies.append(request.value(forHTTPHeaderField: "Cookie"))
+      }
       switch (host, path) {
+      case ("steamcommunity.com", "/login/home"), ("steamcommunity.com", "/login"):
+        return (200, [:], ssrLogin)
       case ("steamcommunity.com", "/workshop/browse"):
+        if state.redirectsAuthenticatedBrowseToSignIn, request.value(forHTTPHeaderField: "Cookie") != nil {
+          return (302, ["Location": "https://steamcommunity.com/login/home/?goto=%2Fworkshop%2Fbrowse%2F"], Data())
+        }
         state.browseSections.append(value("section") ?? "")
         let page = Int(value("p") ?? "1") ?? 1
         state.browsePagesRequested.append(page)
-        if !state.browseQueue.isEmpty { return (200, state.browseQueue.removeFirst()) }
-        return (200, state.browsePages[page] ?? state.browse)
+        if !state.browseQueue.isEmpty { return (200, [:], state.browseQueue.removeFirst()) }
+        return (200, [:], state.browsePages[page] ?? state.browse)
       case ("steamcommunity.com", "/sharedfiles/subscribe"), ("steamcommunity.com", "/sharedfiles/unsubscribe"):
         state.subscribeRequests.append(
           (path, String(decoding: body, as: UTF8.self), request.value(forHTTPHeaderField: "Cookie")))
-        return (200, state.subscribeAnswer)
+        return (200, [:], state.subscribeAnswer)
       case (_, _) where host == "steamcommunity.com" && path.hasPrefix("/comment/PublishedFile_Public/render/"):
         state.commentPaths.append(path + "?" + (url.query ?? ""))
-        return (200, state.comments)
-      case ("api.steampowered.com", "/IAuthenticationService/GenerateAccessTokenForApp/v1"):
-        state.renewalForms.append(String(decoding: body, as: UTF8.self))
-        return (200, state.renewal)
+        return (200, [:], state.comments)
+      case ("login.steampowered.com", "/jwt/ajaxrefresh"):
+        state.renewalRequests.append(
+          (String(decoding: body, as: UTF8.self), request.value(forHTTPHeaderField: "Cookie")))
+        return (200, [:], state.renewal)
+      case ("steamcommunity.com", "/login/settoken"):
+        state.transferForms.append(String(decoding: body, as: UTF8.self))
+        var headers: [String: String] = [:]
+        if let cookie = state.transferCookie {
+          headers["Set-Cookie"] =
+            "steamCountry=SG%7C1; path=/; secure; HttpOnly; SameSite=None, "
+            + "steamLoginSecure=\(cookie); Path=/; Expires=Wed, 17 Nov 2027 17:00:00 GMT; Secure; HttpOnly; SameSite=None"
+        }
+        return (200, headers, Data(#"{"result":\#(state.transferResult)}"#.utf8))
       case ("api.steampowered.com", "/ISteamRemoteStorage/GetCollectionDetails/v1"):
-        return (200, state.collection)
+        state.collectionRequests += 1
+        return (200, [:], state.collection)
       case ("api.steampowered.com", "/ISteamRemoteStorage/GetPublishedFileDetails/v1"):
-        state.detailsRequests += 1
         let form = String(decoding: body, as: UTF8.self)
         let ids = form.split(separator: "&").filter { $0.hasPrefix("publishedfileids") }
           .compactMap { $0.split(separator: "=").last.map(String.init) }
+        state.detailBatches.append(ids)
         let rows: [[String: Any]] = ids.map { state.details[$0] ?? ["publishedfileid": $0, "result": 9] }
         let json = try? JSONSerialization.data(withJSONObject: ["response": ["publishedfiledetails": rows]])
-        return (200, json ?? Data())
+        return (200, [:], json ?? Data())
       default:
         let parts = path.split(separator: "/")
         guard host == "steamcommunity.com", parts.count == 3, parts[0] == "profiles", parts[2] == "myworkshopfiles"
-        else { return (404, Data()) }
+        else { return (404, [:], Data()) }
         if value("browsefilter") == "mysubscriptions" {
-          return (200, state.subscriptionPages[Int(value("p") ?? "1") ?? 1] ?? Data())
+          if state.redirectsSubscriptionsToSignIn {
+            return (302, ["Location": "https://steamcommunity.com/login/home/?goto=%2Fprofiles%2F1%2Fmyworkshopfiles%2F"], Data())
+          }
+          return (200, [:], state.subscriptionPages[Int(value("p") ?? "1") ?? 1] ?? Data())
         }
         if value("browsefilter") == "myfavorites" {
           let order = value("sortmethod") ?? ""
           state.favoriteOrdersRequested.append(order)
           state.favoriteProfilesRequested.append(String(parts[1]))
-          return (200, state.favoritePages[order] ?? Data())
+          return (200, [:], state.favoritePages[order] ?? Data())
         }
-        return (200, state.profiles[String(parts[1])] ?? Data())
+        return (200, [:], state.profiles[String(parts[1])] ?? Data())
       }
     }
   }
@@ -1525,8 +2086,21 @@ private final class SourceFixtureProtocol: URLProtocol, @unchecked Sendable {
     }
     let body = Self.body(of: request)
     let finish = { [self] in
-      let (status, data) = answers.answer(request, body: body)
-      let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+      let (status, headers, data) = answers.answer(request, body: body)
+      let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+      if (300..<400).contains(status), let location = headers["Location"],
+         let destination = URL(string: location, relativeTo: url)?.absoluteURL {
+        var next = URLRequest(url: destination)
+        next.httpShouldHandleCookies = request.httpShouldHandleCookies
+        if let cookie = request.value(forHTTPHeaderField: "Cookie") {
+          next.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        if let testID = request.value(forHTTPHeaderField: "X-Source-Test") {
+          next.setValue(testID, forHTTPHeaderField: "X-Source-Test")
+        }
+        client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: response)
+        return
+      }
       client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
       client?.urlProtocol(self, didLoad: data)
       client?.urlProtocolDidFinishLoading(self)

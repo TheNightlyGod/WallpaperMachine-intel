@@ -1,18 +1,26 @@
 import SwiftUI
 
-/// Settings › Library & Steam: where wallpapers live, SteamCMD, the shared scene resources, the
-/// Workshop updates check, how many downloads run at once, and the Steam account.
+/// Settings › Library & Steam: where wallpapers live, the folders the library follows, SteamCMD, the shared scene resources, the
+/// Workshop updates check, how many downloads run at once, background rendering of sharper previews, and the Steam account.
 struct LibrarySettingsSection: View {
   private static let folder = SettingsItem.Group("folder")
+  private static let linked = SettingsItem.Group("linked-folders", title: "Linked folders")
   private static let steamCMD = SettingsItem.Group("steamcmd", title: "SteamCMD")
   private static let scene = SettingsItem.Group("scene", title: "Shared scene resources")
   private static let updates = SettingsItem.Group("updates", title: "Workshop updates")
   private static let downloads = SettingsItem.Group("downloads", title: "Downloads")
+  private static let previews = SettingsItem.Group("previews", title: "Sharper previews")
   private static let account = SettingsItem.Group("account")
 
   static let libraryFolder = SettingsItem(
     id: "library.folder", section: .library, group: folder, title: "Wallpaper library",
-    keywords: ["Show in Finder"])
+    keywords: ["Show in Finder", "Change in Storage…"])
+
+  static let linkedFolders = SettingsItem(
+    id: "library.linked-folders", section: .library, group: linked, title: "Link a folder",
+    note:
+      "Wallpapers you put in a linked folder are added to the library. With Mirror deletions on, a file you delete there leaves the library too; otherwise its wallpaper stays.",
+    keywords: ["Link Folder…", "Mirror deletions", "Unlink"])
 
   static let steamStatus = SettingsItem(
     id: "library.steamcmd-status", section: .library, group: steamCMD, title: "Installation",
@@ -58,6 +66,7 @@ struct LibrarySettingsSection: View {
     keywords: [
       "Check Now", "Checking…", "Not checked yet.",
       "\("12:00"): everything is up to date.",
+      "View in Installed", "Update All (\(1))",
     ])
 
   static let downloadsAtOnce = SettingsItem(
@@ -69,34 +78,97 @@ struct LibrarySettingsSection: View {
       "Steam ended one of the sessions, so downloads run one at a time until you reopen the app."
     ])
 
+  static let stillRendering = SettingsItem(
+    id: "library.still-rendering", section: .library, group: previews,
+    title: "Render sharper previews in the background",
+    note:
+      "Draws each wallpaper once, out of sight, and keeps a sharp picture of it for the wallpaper carousel. Web wallpapers are drawn without internet access. It uses the GPU while it runs, and waits while the Mac is on battery, in Low Power Mode or hot.",
+    keywords: ["Wallpaper carousel", "Pause", "Resume"])
+
   static let steamAccount = SettingsItem(
     id: "library.steam-account", section: .library, group: account, title: "Steam account",
     note: "You sign in when a download starts.", keywords: ["Log out…", "Not signed in"])
+  static let workshopAccount = SettingsItem(
+    id: "library.workshop-account", section: .library, group: account, title: "Steam Workshop account",
+    note: "Workshop browsing uses a separate sign-in from downloads.",
+    keywords: ["Sign in to Steam…", "Show sign-in window", "Sign out of Steam"])
   static let context = SettingsItem(
     id: "library.context", section: .library, group: account,
     title: "Setup, compatibility & account privacy",
     keywords: ["Wallpaper Engine on Steam", "macOS app security"])
 
   static let items = [
-    libraryFolder, steamStatus, steamActions, steamCandidate, sceneStatus, sceneActions,
-    updatesDaily, updatesCheck, downloadsAtOnce, steamAccount, context,
+    libraryFolder, linkedFolders, steamStatus, steamActions, steamCandidate, sceneStatus, sceneActions,
+    updatesDaily, updatesCheck, downloadsAtOnce, stillRendering, steamAccount, workshopAccount, context,
   ]
+
+  @Environment(PanelController.self) private var controller
 
   var body: some View {
     SettingsPage(.library) {
       SettingsGroup(Self.folder, in: .library) { LibraryFolderRow() }
+      SettingsGroup(Self.linked, in: .library) { LibraryLinkedFolderRows() }
       SettingsGroup(Self.steamCMD, in: .library) { LibrarySteamCMDRows() }
       SettingsGroup(Self.scene, in: .library) { LibrarySceneRows() }
       SettingsGroup(Self.updates, in: .library) { LibraryUpdatesRows() }
       SettingsGroup(Self.downloads, in: .library) { LibraryDownloadsRow() }
+      if controller.stillRenderingRow != nil {
+        SettingsGroup(Self.previews, in: .library) { LibraryStillRenderingRow() }
+      }
       SettingsGroup(Self.account, in: .library) {
         LibraryAccountRow()
+        LibraryWorkshopAccountRow()
         SettingsDisclosure(Self.context) { LibraryContextContent() }
       }
     }
     // Row buttons, menus and switches share one size across Settings, the left-aligned action
     // rows (SteamCMD, scene resources) included.
     .controlSize(.small)
+  }
+}
+
+// MARK: - Sharper previews
+
+/// The switch that allows rendering a still of each wallpaper in the background, how far the
+/// rendering is, and Pause or Resume while wallpapers are left.
+private struct LibraryStillRenderingRow: View {
+  @Environment(PanelController.self) private var controller
+
+  var body: some View {
+    if let row = controller.stillRenderingRow {
+      DisplaysRow(
+        item: LibrarySettingsSection.stillRendering, details: row.status.map { [$0] } ?? [], labelsControl: false
+      ) {
+        HStack(spacing: 8) {
+          if row.offersPause {
+            Button {
+              controller.launch(PanelActionCoordinator.key("stillRenderingPause"), policy: .latestWins) {
+                try await controller.setStillRenderingPaused(!row.isPaused)
+              }
+            } label: {
+              if row.isPaused { Text("Resume") } else { Text("Pause") }
+            }
+            .buttonStyle(.panelSecondary(size: .small))
+            .accessibilityIdentifier("library.still-rendering.pause")
+          }
+          Toggle(
+            noLabel,
+            isOn: Binding(
+              get: { row.isOn },
+              set: { on in
+                controller.launch(PanelActionCoordinator.key("stillRendering"), policy: .latestWins) {
+                  try await controller.setStillRendering(on)
+                }
+              })
+          )
+          .labelsHidden()
+          .toggleStyle(.switch)
+          .accessibilityLabel(Text("Render sharper previews in the background"))
+          .accessibilityIdentifier("library.still-rendering.toggle")
+        }
+      }
+      .announcesChanges(of: row.status)
+    }
   }
 }
 
@@ -111,11 +183,115 @@ private struct LibraryFolderRow: View {
       item: LibrarySettingsSection.libraryFolder, note: "", details: [path.isEmpty ? L("Unavailable") : path],
       labelsControl: false
     ) {
-      Button("Show in Finder") {
-        controller.launch(PanelActionCoordinator.key("showLibrary")) { try await controller.showLibrary() }
+      HStack(spacing: 8) {
+        Button("Change in Storage…") {
+          controller.launch(PanelActionCoordinator.key("navigate"), policy: .latestWins) {
+            try await controller.openSettings(.storage)
+          }
+        }
+        .buttonStyle(.panelSecondary(size: .small))
+        .accessibilityIdentifier("library.folder.openStorage")
+        Button("Show in Finder") {
+          controller.launch(PanelActionCoordinator.key("showLibrary")) { try await controller.showLibrary() }
+        }
+        .buttonStyle(.panelSecondary(size: .small))
+        .disabled(controller.isStoreBusy)
       }
-      .disabled(controller.isStoreBusy)
     }
+  }
+}
+
+// MARK: - Linked folders
+
+/// One row per linked folder, the go-ahead a mass removal waits for under it, and Link Folder….
+private struct LibraryLinkedFolderRows: View {
+  @Environment(PanelController.self) private var controller
+
+  var body: some View {
+    let rows = controller.linkedFolderRows
+    ForEach(rows) { row in
+      LinkedFolderRowView(row: row)
+    }
+    let linkKey = PanelActionCoordinator.key("linkFolder")
+    DisplaysRow(item: LibrarySettingsSection.linkedFolders, note: rows.isEmpty ? nil : "", labelsControl: false) {
+      Button("Link Folder…") {
+        controller.launch(linkKey) { try await controller.linkFolder() }
+      }
+      .buttonStyle(.panelSecondary(size: .small))
+      .disabled(controller.isBusy(linkKey))
+      .accessibilityIdentifier("library.linkedFolders.link")
+    }
+  }
+}
+
+private struct LinkedFolderRowView: View {
+  let row: LinkedFolderRow
+
+  @Environment(PanelController.self) private var controller
+
+  var body: some View {
+    let id = row.id.uuidString
+    DisplaysRow(
+      item: LibrarySettingsSection.linkedFolders, title: row.path, note: "", details: details,
+      isPath: true, warnings: warnings, identity: id, labelsControl: false
+    ) {
+      HStack(spacing: 8) {
+        Toggle(
+          "Mirror deletions",
+          isOn: Binding(
+            get: { row.mirrorsDeletions },
+            set: { on in
+              controller.launch(PanelActionCoordinator.key("linkedFolderMirror", id: id), policy: .latestWins) {
+                try await controller.setLinkedFolderMirrorsDeletions(on, for: row.id)
+              }
+            })
+        )
+        .toggleStyle(.switch)
+        Button("Unlink") {
+          controller.launch(PanelActionCoordinator.key("unlinkFolder", id: id)) {
+            try await controller.unlinkFolder(row.id)
+          }
+        }
+        .buttonStyle(.panelSecondary(size: .small))
+      }
+    }
+    if row.heldCount > 0 {
+      DisplaysRow(
+        item: LibrarySettingsSection.linkedFolders,
+        title: L("\(row.heldCount) wallpapers left this folder at once. Move them to the Trash too?"),
+        note: "", identity: id + ".held", labelsControl: false
+      ) {
+        HStack(spacing: 8) {
+          Button("Move to Trash", role: .destructive) {
+            controller.launch(PanelActionCoordinator.key("linkedFolderRemoveHeld", id: id)) {
+              try await controller.removeHeldLinkedFolderWallpapers(row.id)
+            }
+          }
+          .buttonStyle(.panelSecondary(size: .small))
+          Button("Keep") {
+            controller.launch(PanelActionCoordinator.key("linkedFolderKeepHeld", id: id)) {
+              try await controller.keepHeldLinkedFolderWallpapers(row.id)
+            }
+          }
+          .buttonStyle(.panelSecondary(size: .small))
+        }
+      }
+    }
+  }
+
+  private var details: [String] {
+    var lines = [L("\(row.wallpaperCount) wallpapers")]
+    if row.missingCount > 0 { lines.append(L("\(row.missingCount) kept after leaving the folder")) }
+    return lines
+  }
+
+  private var warnings: [String] {
+    var lines: [String] = []
+    if row.isUnavailable {
+      lines.append(L("The folder can’t be read right now. Nothing is removed until it’s back."))
+    }
+    if let failure = row.failure { lines.append(failure) }
+    return lines
   }
 }
 
@@ -159,13 +335,14 @@ private struct LibrarySteamCMDRows: View {
               try await controller.revealSteamCMDCandidate()
             }
           }
+          .buttonStyle(.panelSecondary(size: .small))
           .disabled(presentation.revealIsDisabled)
-          Button("Discard…") {
+          Button("Discard…", role: .destructive) {
             controller.launch(PanelActionCoordinator.key("setupDiscardCandidate")) {
               try await controller.discardSteamCMDCandidate()
             }
           }
-          .foregroundStyle(theme.surface.danger.color)
+          .buttonStyle(.panelSecondary(size: .small))
           .disabled(presentation.discardIsDisabled)
         }
       }
@@ -186,6 +363,7 @@ private struct LibrarySteamCMDRows: View {
             try await controller.cancelSteamCMDSetup()
           }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(presentation.cancelIsDisabled)
       }
       if let primary = presentation.primary {
@@ -202,6 +380,7 @@ private struct LibrarySteamCMDRows: View {
             try await controller.locateSteamCMD()
           }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(presentation.locateIsDisabled)
       }
       if presentation.showsApprove {
@@ -210,6 +389,7 @@ private struct LibrarySteamCMDRows: View {
             try await controller.approveSteamCMD()
           }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(presentation.approveIsDisabled)
       }
       Spacer(minLength: 0)
@@ -233,7 +413,7 @@ private struct LibrarySteamCMDRows: View {
     if prominent {
       Button(title, action: action).buttonStyle(.panelPrimary(size: .small))
     } else {
-      Button(title, action: action)
+      Button(title, action: action).buttonStyle(.panelSecondary(size: .small))
     }
   }
 }
@@ -260,17 +440,10 @@ private struct LibrarySceneRows: View {
         .accessibilityAddTraits(.updatesFrequently)
     }
     if presentation.isPending {
-      Group {
-        if let progress = presentation.progress {
-          ProgressView(value: progress)
-        } else {
-          ProgressView()
-        }
-      }
-      .progressViewStyle(.linear)
-      .accessibilityLabel(Text("Shared resources download progress"))
-      .padding(.horizontal, 12)
-      .padding(.vertical, 10)
+      ProgressBar(value: presentation.progress)
+        .accessibilityLabel(Text("Shared resources download progress"))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
     if let error = presentation.error { DisplaysMessageRow(text: error, isError: true) }
     ForEach(presentation.warnings, id: \.self) { DisplaysMessageRow(text: $0) }
@@ -289,9 +462,10 @@ private struct LibrarySceneRows: View {
           if prominent {
             Button(title(of: action)) { run(action) }.buttonStyle(.panelPrimary(size: .small))
           } else if action == .removeRequest {
-            Button(title(of: action)) { run(action) }.foregroundStyle(theme.surface.danger.color)
+            Button(title(of: action), role: .destructive) { run(action) }
+              .buttonStyle(.panelSecondary(size: .small))
           } else {
-            Button(title(of: action)) { run(action) }
+            Button(title(of: action)) { run(action) }.buttonStyle(.panelSecondary(size: .small))
           }
         }
         .disabled(action == .locate ? presentation.locateIsDisabled : busy)
@@ -347,6 +521,9 @@ private struct LibraryUpdatesRows: View {
     let settings = controller.librarySteamSettings
     let updates = controller.workshopUpdates
     let busy = controller.isStoreBusy
+    let updateAllKey = PanelActionCoordinator.key("workshopUpdateAll")
+    let presentation = LibraryUpdatesPresentation.make(
+      updates: updates, isUpdatingAll: controller.isBusy(updateAllKey), isStoreBusy: busy)
 
     SettingsRow(LibrarySettingsSection.updatesDaily) {
       Toggle(
@@ -369,9 +546,32 @@ private struct LibraryUpdatesRows: View {
           try await controller.checkWorkshopUpdates()
         }
       }
+      .buttonStyle(.panelSecondary(size: .small))
       .disabled(busy || updates.isChecking)
     }
     .announcesChanges(of: updates.errorMessage)
+    if presentation.showsActions && controller.settings.search.shows(LibrarySettingsSection.updatesCheck) {
+      TagFlow(spacing: 8, centersRows: true) {
+        Button("Update All (\(presentation.updateCount))") {
+          controller.launch(updateAllKey) {
+            try await controller.updateAllWorkshopItems()
+          }
+        }
+        .buttonStyle(.panelPrimary(size: .small))
+        .disabled(presentation.updateAllIsDisabled)
+        .accessibilityIdentifier("library.updates.updateAll")
+        Button("View in Installed") {
+          controller.launch(PanelActionCoordinator.key("navigate"), policy: .latestWins) {
+            try await controller.showInstalledUpdates()
+          }
+        }
+        .buttonStyle(.panelSecondary(size: .small))
+        .accessibilityIdentifier("library.updates.viewInInstalled")
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 12)
+      .padding(.vertical, 8)
+    }
     if let error = updates.errorMessage, !error.isEmpty {
       DisplaysMessageRow(text: error, isError: true)
     }
@@ -412,6 +612,38 @@ private struct LibraryDownloadsRow: View {
 
 // MARK: - Steam account
 
+private struct LibraryWorkshopAccountRow: View {
+  @Environment(PanelController.self) private var controller
+
+  var body: some View {
+    let session = controller.workshop.steamWebSession
+    let identity = LibraryWorkshopAccountNote.identity(
+      isSignedIn: session != nil, personaName: session?.personaName)
+    DisplaysRow(
+      item: LibrarySettingsSection.workshopAccount,
+      details: identity.map { [$0] } ?? [],
+      labelsControl: false
+    ) {
+      if session != nil {
+        Button("Sign out of Steam") { controller.workshopBrowser.signOutOfSteam() }
+          .buttonStyle(.panelSecondary(size: .small))
+      } else if controller.workshop.isSigningInToSteamWeb {
+        Button("Show sign-in window") { controller.workshopBrowser.signInToSteam() }
+          .buttonStyle(.panelSecondary(size: .small))
+      } else {
+        Button("Sign in to Steam…") { controller.workshopBrowser.signInToSteam() }
+          .buttonStyle(.panelSecondary(size: .small))
+      }
+    }
+    .task(id: session?.steamID) {
+      guard session != nil, session?.personaName == nil else { return }
+      controller.launch(PanelActionCoordinator.key("steamWebPersona")) {
+        try await controller.refreshSteamWebPersonaName()
+      }
+    }
+  }
+}
+
 private struct LibraryAccountRow: View {
   @Environment(PanelController.self) private var controller
   @Environment(\.panelTheme) private var theme
@@ -425,12 +657,12 @@ private struct LibraryAccountRow: View {
       note: LibraryAccountNote.text(account: account, hasPendingDownload: hasDownload), labelsControl: false
     ) {
       if account != nil {
-        Button("Log out…") {
+        Button("Log out…", role: .destructive) {
           controller.launch(PanelActionCoordinator.key("logOutSteam")) {
             try await controller.logOutSteam()
           }
         }
-        .foregroundStyle(theme.surface.danger.color)
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(hasDownload || controller.isStoreBusy)
       } else if let qr = controller.steamQRSession {
         Button("Sign in with a QR code…") {
@@ -439,6 +671,7 @@ private struct LibraryAccountRow: View {
             controller.launch(PanelActionCoordinator.key("startSteamQRSignIn")) { try await controller.startSteamQRSignIn() }
           }
         }
+        .buttonStyle(.panelSecondary(size: .small))
         .disabled(hasDownload)
         .popover(isPresented: $showsQRSignIn) {
           SteamQRSignInSection(session: qr) { showsQRSignIn = false }
@@ -491,7 +724,7 @@ private struct LibraryContextContent: View {
       }
       .font(.system(size: 12))
     }
-    .buttonStyle(.link)
+    .buttonStyle(.panelLink)
   }
 
   private func paragraphs(path: String) -> some View {

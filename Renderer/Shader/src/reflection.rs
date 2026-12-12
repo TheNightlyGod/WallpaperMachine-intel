@@ -316,6 +316,17 @@ impl FragmentColour {
     }
 }
 
+/// An alternative fragment stage reading its own attachment pixel. A normalized sample
+/// from the fragment position carries its required extent. A projected one carries
+/// the varying location that the vertex stage must supply from its final clip position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FramebufferFetch {
+    pub slot: u8,
+    pub extent: Option<[u32; 2]>,
+    pub projected: Option<u32>,
+    pub source: String,
+}
+
 /// What the engine has to supply for a program, or for one of its stages.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reflection {
@@ -339,6 +350,10 @@ pub struct Reflection {
     /// Fragment stage: the proven channels of colour 0 (`"fragment_colour"`, written only when
     /// its alpha is proven).
     pub fragment_colour: Option<FragmentColour>,
+    /// Fragment resource slot and the validated Metal variant reading colour attachment zero.
+    pub framebuffer_fetch: Option<FramebufferFetch>,
+    /// Vertex varying locations proven to hold (clip.x, -clip.y, clip.w).
+    pub projected_outputs: Vec<u32>,
 }
 
 /// A problem found while building or merging reflection.
@@ -438,6 +453,24 @@ pub fn active_slot_for_texture(name: &str) -> Result<Option<u8>, ReflectionError
             Err(ReflectionError::TextureSlotOutOfRange { name: name.to_string(), slot: n })
         }
         SlotName::Canonical(n) => Ok(Some(n as u8)),
+    }
+}
+
+impl FramebufferFetch {
+    /// Whether a projected read is linked to a proven vertex output.
+    pub fn linked(&self, projected_outputs: &[u32]) -> bool {
+        self.projected.is_none_or(|loc| projected_outputs.contains(&loc))
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut fetch_fields = vec![("slot", self.slot.to_string()), ("msl", json::string(&self.source))];
+        if self.projected.is_some() {
+            fetch_fields.push(("projected", json::boolean(true)));
+        }
+        if let Some(extent) = self.extent {
+            fetch_fields.push(("extent", json::array(extent.iter().map(u32::to_string))));
+        }
+        json::object(&fetch_fields)
     }
 }
 
@@ -542,6 +575,12 @@ impl Reflection {
             slots.extend(part.active_texture_slots.iter().copied());
         }
 
+        let projected_outputs: Vec<u32> =
+            parts.iter().flat_map(|p| p.projected_outputs.iter().copied()).collect();
+        let framebuffer_fetch = parts
+            .iter()
+            .find_map(|p| p.framebuffer_fetch.clone())
+            .filter(|f| f.linked(&projected_outputs));
         let merged = Reflection {
             descriptor_bindings: descriptors.into_values().collect(),
             uniform_blocks: blocks.into_values().cloned().collect(),
@@ -550,6 +589,8 @@ impl Reflection {
             vertex_position,
             fragment_always_writes,
             read_uniforms,
+            projected_outputs,
+            framebuffer_fetch,
             fragment_colour,
         };
         merged.check_limits()?;
@@ -574,6 +615,9 @@ impl Reflection {
         }
         if let Some(read) = &self.read_uniforms {
             fields.push(("read_uniforms", json::array(read.iter().map(|name| json::string(name)))));
+        }
+        if let Some(fetch) = self.framebuffer_fetch.as_ref().filter(|f| f.linked(&self.projected_outputs)) {
+            fields.push(("framebuffer_fetch", fetch.to_json()));
         }
         if let Some(colour) = &self.fragment_colour {
             fields.push(("fragment_colour", colour.to_json()));

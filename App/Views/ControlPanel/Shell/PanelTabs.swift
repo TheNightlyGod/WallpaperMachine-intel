@@ -11,6 +11,11 @@ import SwiftUI
 /// pages, the page on show as selected.
 struct PanelTabs: View {
   @Environment(PanelController.self) private var controller
+  @Environment(\.panelTheme) private var theme
+  @Environment(\.panelIsVisible) private var isVisible
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Namespace private var tabFrames
 
   /// The tabs in order.
   static let pages: [SidebarSelection] = [.wallpaper, .workshop, .pixiv, .settings]
@@ -26,18 +31,25 @@ struct PanelTabs: View {
         } label: {
           if isCompact {
             Image(systemName: Self.symbol(of: page))
-              .font(.system(size: 13, weight: .medium))
               .frame(width: 18)
           } else {
             Text(verbatim: Self.name(of: page))
           }
         }
         .buttonStyle(PanelTabStyle(isSelected: page == selection))
+        .matchedGeometryEffect(id: page, in: tabFrames)
         .help(isCompact ? Self.name(of: page) : "")
         .accessibilityLabel(Text(verbatim: Self.name(of: page)))
         .accessibilityAddTraits(page == selection ? .isSelected : [])
         .accessibilityIdentifier("tab-\(Self.identifier(of: page))")
       }
+    }
+    .background {
+      selectionIndicator
+        .matchedGeometryEffect(id: selection, in: tabFrames, isSource: false)
+        .animation(Self.selectionAnimation(isVisible: isVisible, reduceMotion: reduceMotion), value: selection)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
     // The toolbar's glass capsule reaches about 4 pt past a tab above and below; the same inset at
     // the ends keeps the first and last tab's capsule concentric with it.
@@ -46,6 +58,26 @@ struct PanelTabs: View {
     .accessibilityElement(children: .contain)
     .accessibilityLabel(Text(verbatim: L("Main navigation")))
     .accessibilityIdentifier("panel-tabs")
+  }
+
+  @ViewBuilder private var selectionIndicator: some View {
+    let accent = theme.accent.accent.color
+    if #available(macOS 26.0, *), !reduceTransparency {
+      GlassEffectContainer {
+        Color.clear
+          .glassEffect(.regular.tint(accent.opacity(0.16)), in: Capsule())
+          .glassEffectID("selection", in: tabFrames)
+      }
+    } else if reduceTransparency {
+      Capsule().fill(theme.surface.card.color)
+        .overlay { Capsule().strokeBorder(theme.accent.primaryLine.color, lineWidth: 1) }
+    } else {
+      Capsule().fill(accent.opacity(0.16))
+    }
+  }
+
+  static func selectionAnimation(isVisible: Bool, reduceMotion: Bool) -> Animation? {
+    isVisible && !reduceMotion ? .spring(duration: 0.3, bounce: 0.12) : nil
   }
 
   static func name(of page: SidebarSelection) -> String {
@@ -77,8 +109,7 @@ struct PanelTabs: View {
   }
 }
 
-/// A tab: its name in a capsule, tinted with the accent while its page is on show, and lit on hover
-/// otherwise.
+/// The button above the moving capsule. Its label keeps its width as the selection changes.
 private struct PanelTabStyle: ButtonStyle {
   let isSelected: Bool
 
@@ -96,7 +127,7 @@ private struct PanelTabBody: View {
 
   var body: some View {
     configuration.label
-      .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+      .font(.panel(.control))
       .foregroundStyle(isSelected ? theme.accent.accent.color : theme.surface.text.color)
       .lineLimit(1)
       .padding(.horizontal, 10)
@@ -107,8 +138,7 @@ private struct PanelTabBody: View {
   }
 
   private var background: Color {
-    if isSelected { return theme.accent.accent.color.opacity(configuration.isPressed ? 0.24 : 0.16) }
     if configuration.isPressed { return theme.surface.pressed.color }
-    return isHovering ? theme.surface.hover.color : .clear
+    return isHovering && !isSelected ? theme.surface.hover.color : .clear
   }
 }

@@ -48,6 +48,14 @@ final class InstalledBrowserModel {
   /// What is ticked for a batch action. It outlives the view, search and filters (see
   /// `LibrarySelection`), and is dropped only for wallpapers that left the library.
   var selection = LibrarySelection()
+  /// Active uninterrupted Shift+Arrow range selection base, so reversing arrow direction shrinks the
+  /// range cleanly without losing ticks made before the gesture.
+  struct KeyboardRange: Equatable {
+    let anchor: String
+    let base: LibrarySelection
+    let lastSelection: LibrarySelection
+  }
+  @ObservationIgnored var keyboardRange: KeyboardRange?
   /// Selection mode: every tile shows its check, and a click ticks instead of choosing.
   var isSelecting = false
   /// The press-and-sweep gesture in progress, if any. Views never read it: it changes with every
@@ -225,26 +233,26 @@ final class InstalledBrowserModel {
     return effective
   }
 
-  /// How many filters are in effect, for the Filter button's badge.
+  /// How many filters are in effect, including the view's own Favorites or collection scope, for
+  /// the Filters sidebar header and its Clear button.
   var filterCount: Int { effectiveFilter.activeCount }
+
+  /// How many filters narrow the view on show (excluding Favorites and the shown collection), for
+  /// the Filter button's badge.
+  var narrowingFilterCount: Int { effectiveFilter.narrowingFilterCount }
 
   /// Whether a search or a filter narrows the view the chips light, so the grid can show fewer
   /// wallpapers than the window's subtitle counts. Favorites and a collection are that view, not a
   /// narrowing of it.
   var narrowsView: Bool {
-    var narrowing = effectiveFilter
-    narrowing.collectionID = nil
-    if scope == .favorites {
-      narrowing.requiredTags.removeAll { $0 == LibraryFilterCatalog.favoriteTag }
-    }
-    return !narrowing.text.isEmpty || narrowing.hasFilters
+    !effectiveFilter.text.isEmpty || narrowingFilterCount > 0
   }
 
-  /// What VoiceOver reads after the Filter button's name: how many filters apply, and whether the
-  /// Filters sidebar is open, which the web panel's button said with `aria-expanded`. Two separate
-  /// facts, so a list of them.
+  /// What VoiceOver reads after the Filter button's name: how many narrowing filters apply, and
+  /// whether the Filters sidebar is open, which the web panel's button said with `aria-expanded`.
+  /// Two separate facts, so a list of them.
   var filterButtonValue: String {
-    let count = filterCount
+    let count = narrowingFilterCount
     var parts: [String] = []
     if count > 0 { parts.append(L("\(count) active")) }
     parts.append(controller.shell.areFiltersShown ? L("Expanded") : L("Collapsed"))
@@ -293,20 +301,61 @@ final class InstalledBrowserModel {
 
   /// How the chip of `tag` stands: selected (required), hidden (excluded) or neither.
   func chipSelection(_ tag: String) -> TagChip.Selection {
-    if filter.requiredTags.contains(tag) { return .required }
-    return filter.excludedTags.contains(tag) ? .excluded : .plain
+    filter.chipSelection(tag)
   }
 
   /// Selects, hides or lets go of a chip; a tag is never both required and excluded.
   func setChip(_ tag: String, _ selection: TagChip.Selection) {
-    filter.requiredTags.removeAll { $0 == tag }
-    filter.excludedTags.removeAll { $0 == tag }
-    switch selection {
-    case .plain: break
-    case .required: filter.requiredTags.append(tag)
-    case .excluded: filter.excludedTags.append(tag)
-    }
+    filter.setChip(tag, selection)
     filtersChanged(immediately: true)
+  }
+
+  /// Toggles a tag clicked in the Installed inspector: a normal click toggles it as a required tag
+  /// and an Option-click toggles it as an excluded tag.
+  func toggleTagFromInspector(_ tag: String, exclude: Bool) {
+    let canonical = LibraryFilterCatalog.canonicalTag(tag)
+    guard !canonical.isEmpty else { return }
+    let current = chipSelection(canonical)
+    if exclude {
+      setChip(canonical, current == .excluded ? .plain : .excluded)
+    } else {
+      setChip(canonical, current == .required ? .plain : .required)
+    }
+  }
+
+  /// Removable active filter chips for `ActiveFilterChipsBar`, strictly aligned with
+  /// `narrowingFilterCount` (excluding the Favorites and collection view scopes themselves).
+  var activeFilterChips: [ActiveFilterChip] {
+    let effective = effectiveFilter
+    let required =
+      effective.collectionID == nil
+      ? effective.requiredTags.filter { $0 != LibraryFilterCatalog.favoriteTag }
+      : effective.requiredTags
+    var chips: [ActiveFilterChip] = required.map { tag in
+      ActiveFilterChip(
+        id: "req-\(tag)", title: LibraryFilterCatalog.displayName(for: tag), tone: .included
+      ) { [weak self] in
+        self?.setRequired(tag, false)
+      }
+    }
+    chips.append(
+      contentsOf: effective.excludedTags.map { tag in
+        ActiveFilterChip(
+          id: "exc-\(tag)", title: LibraryFilterCatalog.displayName(for: tag), tone: .excluded
+        ) { [weak self] in
+          self?.setIncluded(tag, true)
+        }
+      })
+    return chips
+  }
+
+  /// Opens the Filters sidebar with the Collections group expanded and begins naming a new
+  /// collection, so users can create one from the scope bar or a context menu even when Filters is
+  /// closed.
+  func beginCreatingCollectionInSidebar() {
+    openFilterGroups.insert("collections")
+    controller.shell.setFiltersShown(true)
+    controller.shell.collectionEditor.beginCreate()
   }
 
   /// Reset of a chip section: no chip of it selected or hidden.
@@ -357,6 +406,20 @@ final class InstalledBrowserModel {
     filtersChanged(immediately: true)
   }
 
+  /// Clears every narrowing filter while keeping the active Favorites or collection view scope
+  /// and the search text (used by `ActiveFilterChipsBar`'s Clear button).
+  func clearNarrowingFilters() {
+    if effectiveFilter.collectionID == nil,
+      filter.requiredTags.contains(LibraryFilterCatalog.favoriteTag)
+    {
+      filter.requiredTags = [LibraryFilterCatalog.favoriteTag]
+    } else {
+      filter.requiredTags = []
+    }
+    filter.excludedTags = []
+    filtersChanged(immediately: true)
+  }
+
   func clearSearch() {
     guard !filter.text.isEmpty else { return }
     filter.text = ""
@@ -371,10 +434,25 @@ final class InstalledBrowserModel {
     filtersChanged(immediately: true)
   }
 
-  /// Shows every wallpaper again, as an empty collection's Show all wallpapers does.
+  /// Shows every wallpaper again, as an empty collection's or empty Favorites' Show all wallpapers
+  /// does.
   func showAllWallpapers() {
-    guard filter.collectionID != nil else { return }
+    guard filter.collectionID != nil || filter.requiredTags.contains(LibraryFilterCatalog.favoriteTag)
+    else { return }
     filter.collectionID = nil
+    filter.requiredTags.removeAll { $0 == LibraryFilterCatalog.favoriteTag }
+    filtersChanged(immediately: true)
+  }
+
+  /// Shows every installed wallpaper that has a Workshop update: clears any search, collection
+  /// and other filters so none of the updates are hidden, requires the Update tag, and scrolls
+  /// to the top.
+  func showUpdates() {
+    filter = LibraryFilter(requiredTags: [LibraryFilterCatalog.updateTag])
+    isTextWhole = false
+    restoredTags = []
+    scrollOffset = 0
+    scrollToTopCount += 1
     filtersChanged(immediately: true)
   }
 
@@ -396,6 +474,8 @@ final class InstalledBrowserModel {
     var favorites: Set<String>?
     /// The history's revision, while the list is sorted by last use.
     var history: UInt64?
+    /// The usage store's revision, while the list is sorted by most used.
+    var usage: UInt64?
     var language: String
   }
 
@@ -433,6 +513,7 @@ final class InstalledBrowserModel {
       rows: controller.libraryRowsCache.rebuilds, sort: sort, descending: descending,
       favorites: sort == .favorites ? favorites : nil,
       history: sort == .lastUsed ? controller.historyRevision : nil,
+      usage: sort == .mostUsed ? controller.usageRevision : nil,
       language: PanelLocale.shared.tag)
     let members = shownCollection?.wallpaperIDs
     let named = filter.text.isEmpty ? [] : filter.membersOfCollectionsNamed(in: controller.collectionRows)
@@ -448,6 +529,7 @@ final class InstalledBrowserModel {
       sorted = sort.sorted(
         rows, descending: descending, favorites: favorites,
         lastUsed: sort == .lastUsed ? controller.lastUsedDates : [:],
+        usage: sort == .mostUsed ? controller.usageStats : [:],
         locale: PanelLocale.shared.locale)
       sortedCache = (sortedKey, sorted)
     }
@@ -463,10 +545,15 @@ final class InstalledBrowserModel {
     let rowCount = visibleRows.count
     guard rowCount == 0 else { return nil }
     let collection = shownCollection
+    let favorites = controller.favoriteIDs
+    let installedFavoriteCount =
+      favorites.isEmpty
+      ? 0 : controller.libraryRows.reduce(0) { $0 + (favorites.contains($1.id) ? 1 : 0) }
     return LibraryEmptyState.make(
       rowCount: rowCount, isLoading: controller.isLibraryLoading,
       loadFailure: controller.libraryLoadFailure, libraryIsEmpty: controller.libraryRows.isEmpty,
-      collection: collection.map { ($0.name, $0.count) }, filter: effectiveFilter,
+      collection: collection.map { ($0.name, $0.count) },
+      installedFavoriteCount: installedFavoriteCount, filter: effectiveFilter,
       isInstalled: { controller.libraryRow(id: $0) != nil }, textIsWhole: isTextWhole)
   }
 
@@ -497,10 +584,10 @@ final class InstalledBrowserModel {
   /// How long the summary must stay the same before VoiceOver hears it.
   static let summaryDelay = Duration.milliseconds(500)
 
-  /// What the bar under the grid says first: that the library is loading, how many wallpapers are
-  /// ticked, or how many the grid shows. Nil while the grid stands empty: its empty state says why.
+  /// What the bar under the grid says first: how many wallpapers are ticked, or how many the grid
+  /// shows. Nil while the grid stands empty, the first read of the library among them: its empty
+  /// state says why.
   var summary: String? {
-    if controller.isLibraryLoading { return L("Loading your library…") }
     let selected = selectedIDs.count
     if selected > 0 { return L("\(selected) selected") }
     guard emptyState == nil else { return nil }
@@ -529,8 +616,8 @@ final class InstalledBrowserModel {
 
   // MARK: Restoring and reporting the view
 
-  /// Comes back to what the last window left, once: the text, sort, direction and tags, and the
-  /// scroll offset the grid restores itself to.
+  /// Comes back to what the last window left, once: the text, sort, direction, tags and
+  /// collection (if it still exists), and the scroll offset the grid restores itself to.
   private func restore(_ saved: PanelViewState?) {
     guard let saved else { return }
     filter.text = saved.installed.text
@@ -539,6 +626,11 @@ final class InstalledBrowserModel {
     descending = saved.installed.descending
     filter.requiredTags = Self.unique(saved.installed.tags)
     filter.excludedTags = Self.unique(saved.installed.excludedTags)
+    if let collectionID = saved.installed.collectionID,
+      controller.collectionRows.contains(where: { $0.id == collectionID })
+    {
+      filter.collectionID = collectionID
+    }
     restoredTags = Set(filter.requiredTags)
     scrollOffset = CGFloat(saved.scroll["installed"] ?? 0)
   }
@@ -581,10 +673,13 @@ final class InstalledBrowserModel {
     reportTask = nil
     hasUnreportedChange = false
     var state = controller.navigation.viewState ?? PanelViewState()
+    let collectionID = effectiveFilter.collectionID.flatMap {
+      !$0.isEmpty && $0.count <= PanelViewState.maxCollectionIDLength ? $0 : nil
+    }
     state.installed = PanelViewState.Installed(
       text: filter.text.count <= PanelViewState.maxTextLength ? filter.text : "",
       sort: sort.rawValue, descending: descending, tags: filter.requiredTags,
-      excludedTags: filter.excludedTags)
+      excludedTags: filter.excludedTags, collectionID: collectionID)
     state.scroll["installed"] = Double(max(0, scrollOffset.rounded()))
     controller.storeViewState(state)
   }

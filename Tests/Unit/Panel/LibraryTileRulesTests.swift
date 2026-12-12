@@ -55,6 +55,60 @@ final class LibraryTileRulesTests: PanelTestCase {
     XCTAssertEqual(LibraryTileMarks(LibraryRows.row("c"), isFavorite: false).names, [])
   }
 
+  /// A wallpaper that is in the library and a ticked tile must never look alike: the library mark is
+  /// another symbol than the tick, on a disc that is never the accent's, whatever the tone, the
+  /// appearance and the accent (a light one included, whose fill is darkest).
+  func testAWallpaperInYourLibraryNeverWearsTheTick() {
+    XCTAssertNotEqual(TileMark.inLibrary.systemImage, LibraryTileChrome.checkSymbol)
+    XCTAssertFalse(
+      TileMark.allCases.map(\.systemImage).contains(LibraryTileChrome.checkSymbol),
+      "no mark is drawn with the tick")
+    for tone in [AppThemePreferences.Tone.neutral, .warm, .cool] {
+      for appearance in [PanelAppearance.light, .dark] {
+        for accent in ["#007aff", "#ffcc00", "#1d1d1f"] {
+          var preferences = AppThemePreferences()
+          preferences.tone = tone
+          preferences.accent = accent
+          let theme = PanelTheme(preferences: preferences, appearance: appearance)
+          let context = "\(tone) \(appearance) \(accent)"
+          XCTAssertNotEqual(TileMark.inLibrary.look(in: theme).fill, theme.accent.primary, context)
+          XCTAssertEqual(
+            TileMark.inLibrary.look(in: theme).fill, TileMark.subscribed.look(in: theme).fill,
+            "\(context): the dark disc of every information mark")
+        }
+      }
+    }
+  }
+
+  /// A mark lies over a picture of any colour, so what the wallpaper is or has (in the library,
+  /// approved, a favorite, subscribed, a preset) looks the same in every tone, season and
+  /// appearance; only the update arrow, something to act on, wears the accent.
+  func testAnInformationMarkLooksTheSameInEveryLook() {
+    let information = TileMark.allCases.filter { $0 != .update }
+    func looks(_ theme: PanelTheme) -> [PanelColor] {
+      information.flatMap { mark in [mark.look(in: theme).glyph, mark.look(in: theme).fill] }
+    }
+    let reference = looks(PanelTheme(appearance: .light))
+    for appearance in [PanelAppearance.light, .dark] {
+      for tone in [AppThemePreferences.Tone.neutral, .warm, .cool] {
+        var preferences = AppThemePreferences()
+        preferences.tone = tone
+        let theme = PanelTheme(preferences: preferences, appearance: appearance)
+        XCTAssertEqual(looks(theme), reference, "\(tone) \(appearance)")
+      }
+      for season in Season.allCases {
+        let seasonal = PanelTheme(season: season, appearance: appearance)
+        XCTAssertEqual(looks(seasonal), reference, "\(season.rawValue) \(appearance)")
+      }
+    }
+  }
+
+  func testEverySymbolATileMarkOrItsTickDrawsIsInTheSymbolSet() {
+    for name in TileMark.allCases.map(\.systemImage) + [LibraryTileChrome.checkSymbol] {
+      XCTAssertNotNil(NSImage(systemSymbolName: name, accessibilityDescription: nil), "\(name) is not an SF Symbol")
+    }
+  }
+
   // MARK: Controls, pill and emphasis
 
   private func chrome(
@@ -179,6 +233,12 @@ final class LibraryTileRulesTests: PanelTestCase {
     XCTAssertEqual(
       state(collection: ("Night", 0), text: "x", collectionID: "n"), .emptyCollection(name: "Night"),
       "an empty collection is empty, not filtered away")
+    XCTAssertEqual(
+      state(collection: ("Night", 0), text: "x", tags: ["Anime"], collectionID: "n"),
+      .emptyCollection(name: "Night"), "a search and filters together do not explain an empty collection")
+    XCTAssertEqual(
+      state(collection: ("Night", 2), text: "x", collectionID: "n"), .searchAndFilters,
+      "a collection holding wallpapers that the search misses is a miss, not an empty collection")
     XCTAssertEqual(state(text: "x", tags: ["Anime"]), .searchAndFilters)
     XCTAssertEqual(state(text: "x"), .search(text: "x"))
     let link = "https://steamcommunity.com/sharedfiles/filedetails/?id=3632513108"
@@ -211,5 +271,35 @@ final class LibraryTileRulesTests: PanelTestCase {
       LibraryEmptyState.make(
         rowCount: 3, isLoading: false, libraryIsEmpty: false, collection: nil,
         filter: LibraryFilter(), isInstalled: { _ in false }, textIsWhole: true))
+  }
+
+  func testEmptyFavoritesSaysSoInsteadOfBlamingFilters() {
+    func state(
+      empty: Bool = false, collection: (String, Int)? = nil, favorites: Int = 0,
+      text: String = "", tags: [String] = ["Favorite"], collectionID: String? = nil
+    ) -> LibraryEmptyState? {
+      var filter = LibraryFilter(text: text, requiredTags: tags)
+      filter.collectionID = collectionID
+      return LibraryEmptyState.make(
+        rowCount: 0, isLoading: false, libraryIsEmpty: empty,
+        collection: collection.map { (name: $0.0, memberCount: $0.1) },
+        installedFavoriteCount: favorites, filter: filter,
+        isInstalled: { _ in false }, textIsWhole: true)
+    }
+
+    XCTAssertEqual(state(), .emptyFavorites, "no installed favorites is an empty Favorites view, not a filter hiding everything")
+    XCTAssertEqual(
+      state(text: "zzz", tags: ["Favorite", "Approved"]), .emptyFavorites,
+      "search and extra filters do not explain an empty Favorites view")
+    XCTAssertEqual(state(empty: true), .emptyLibrary, "an empty library takes precedence")
+    XCTAssertEqual(
+      state(collection: ("Quiet", 0), collectionID: "q"), .emptyCollection(name: "Quiet"),
+      "an empty collection takes precedence over Favorites")
+    XCTAssertEqual(
+      state(favorites: 2, tags: ["Favorite", "Approved"]), .filters(count: 2),
+      "with installed favorites, an extra filter hiding them reports filters")
+    XCTAssertEqual(
+      state(favorites: 2, text: "zzz"), .searchAndFilters,
+      "with installed favorites, a search that misses them is not an empty Favorites view")
   }
 }

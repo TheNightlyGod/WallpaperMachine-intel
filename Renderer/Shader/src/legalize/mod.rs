@@ -42,7 +42,7 @@ use bindings::{Bindings, allocate_program, allocate_standalone};
 use block::{Member, plan_block};
 use collect::{StageDecls, collect, normalize};
 pub use collect::TexKind;
-use interface::{StageInterface, assign_program, assign_standalone, input_plans, output_plans, reconcile};
+use interface::{StageInterface, assign_program, assign_standalone, input_plans, output_plans, reconcile, reconcile_converted_consumers};
 
 /// What to legalize. A missing stage means the other one is legalized alone.
 #[derive(Clone, Copy, Debug)]
@@ -199,12 +199,13 @@ pub fn legalize(input: &ProgramInput<'_>) -> Result<LegalProgram, LegalizeError>
         return Err(LegalizeError::request("no stage to legalize"));
     }
     let standalone = parsed.len() == 1;
-    if standalone {
+    let check_converted_consumers = if standalone {
         collect(&parsed[0].module, parsed[0].kind)?.check_interface_bounds(&parsed[0].text)?;
+        false
     } else {
         let (v, f) = parsed.split_at_mut(1);
-        reconcile(&mut v[0].module, &mut f[0].module, &v[0].text, &f[0].text)?;
-    }
+        reconcile(&mut v[0].module, &mut f[0].module, &v[0].text, &f[0].text)?
+    };
 
     // Convert (C1), then classify what the converted stages declare.
     let mut work = Vec::new();
@@ -216,6 +217,9 @@ pub fn legalize(input: &ProgramInput<'_>) -> Result<LegalProgram, LegalizeError>
         let mut module = c.module;
         normalize(&mut module);
         let mut decls = collect(&module, kind)?;
+        if check_converted_consumers && kind == StageKind::Fragment {
+            reconcile_converted_consumers(&decl_list[0].1, &mut decls, &module)?;
+        }
         for texture in &mut decls.textures {
             if texture.kind == TexKind::D2Ms && texture.encoded()
                 .is_some_and(|slot| input.single_sample_slots.iter().any(|s| u32::from(*s) == slot)) {

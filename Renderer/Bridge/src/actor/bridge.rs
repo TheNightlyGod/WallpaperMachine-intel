@@ -18,8 +18,7 @@ use kameo::{
     reply::DelegatedReply,
 };
 use wallpaper_core::{
-    DisplaySnapshotEntry, PropertyPreview,
-    SceneResolution, WallpaperAssignment,
+    DisplaySnapshotEntry, PropertyPreview, RendererSwitch, SceneResolution, WallpaperAssignment,
     media::audio::AudioVolume,
     project::{ScalingMode, SceneDesc, SceneFraming, SceneHandle, SerdeValudeExt},
     render::{
@@ -34,7 +33,7 @@ use crate::{
             self, AudioRequirementChanged, Bootstrap,
             ClearShaderCache,
             CompleteAudioResponse, EditEngineOption, EditProperty,
-            GetAllSnapshots, GetAppSnapshot, GetLibrarySnapshot, GetLockScreenScenes, GetWallpaperPreview,
+            GetAllSnapshots, GetAppSnapshot, GetLibrarySnapshot, GetLockScreenScenes, GetNativeWallpaperScenes, GetWallpaperPreview,
             GetMonitorInformationSnapshot, GetSceneProbeRequest, GetSettingsSnapshot,
             GetWallpaperOptionsSnapshot, GetWebWallpapers,
             InitialFrameReady, InjectDisplayForTest, InjectSceneProjectForTest,
@@ -46,20 +45,22 @@ use crate::{
             ReplaceWallpaperConfigForTest, RestoreAllEngineOptionDefaults, RestoreAllPropertyDefaults,
             RestoreEngineOptionDefault, RestorePropertyDefault,
             SelectWallpaper,
-            SetAudioResponseEnabled, SetBatteryQualityProfile,
-            SetDisplayConfigEnabled, SetDisplayPosition,
+            SetAudioResponseEnabled, SetAudioResponseTargetApp, SetAudioResponseTuning,
+            SetBatteryQualityProfile,
+            SetDisplayConfigEnabled, SetDisplayPosition, SetDisplayVolume, SetDisplayMuted,
             SetDisplayParkedWallpapers, SetDisplayPresentationSuspended,
             FanOutSystemMediaArtwork, FanOutSystemMediaEvent, GetSystemMediaConsentHandles,
-            GetSystemMediaSceneHandles, SetFilter,
+            GetSystemMediaSceneHandles, ResolveUserShortcutContext, SetFilter,
             SetFrameRateCap, SetGlobalPlayback, SetQualityThrottle,
             SetLaunchAtLogin, SetMediaIntegrationEnabled,
             SetMuted, SetAudioGain, SetAudioSuppressed, SetBatteryMode, SetLabelLanguages, SetPowerSource,
             SetPresentationSuspended, SetPresentationUnloaded, SetPropertyPath,
-            SetMetalFxUpscalingEnabled, SetRenderScale,
-            SetRendererCountersEnabled, SetScalingFactor, SetScalingMode,
-            SetSceneOnDemandEnabled, SetSceneOptimizationEnabled, SetSceneQuality,
-            SetSceneDisplayFramingEnabled, SetSceneResolution, SetSceneVideoPlaneSamplingEnabled,
-            SetTargetFps, SetVerboseLogging, SetVolume, SetWebAudioSubscribed,
+            SetRenderScale,
+            SetRendererCountersEnabled, SetRendererSwitch, SetScalingFactor, SetScalingMode,
+            SetSceneQuality, SetSceneResolution,
+            SetTargetFps, SetVerboseLogging, SetVolume, SetLockScreenAudioDemand,
+            SetWallpaperRenderScale, SetWallpaperSceneQuality,
+            SetWebAudioSubscribed,
             Shutdown,
         },
         state::BridgeActorState,
@@ -73,14 +74,17 @@ use crate::{
         BridgeRendererCountersReport, BridgeRendererSurfaceCounters, BridgeScalingMode,
         BridgeSnapshotBundle, BridgeWallpaperKind,
         BridgeWallpaperMutationBundle, BridgeWallpaperPreview, BridgeWebWallpaper, MousePollingControl,
+        engine_error,
     },
     config::{
-        ConfigStore, FramingCfg, SceneResolutionCfg,
-        SerializedSelector, WallpaperConfig,
+        ConfigStore, FramingCfg, RendererSwitchConfig, SceneResolutionCfg, SerializedSelector,
+        WallpaperConfig, clamp_audio_response_noise_floor_db, clamp_audio_response_sensitivity,
+        clamp_audio_response_smoothing, normalize_audio_response_target_app,
     },
     display::{DisplaySelectorExt, DisplaySnapshotExt},
     engine::{
-        ActivationInputs, AudioCaptureDemand, AudioGain, EngineFacade, LoadJournal,
+        ActivationInputs, AudioCaptureDemand, AudioGain, EngineFacade, LiveOverlay, LoadJournal,
+        WebWallpaperDesc, lut_catalog::LutCatalog,
     },
     library::scan,
     login::LaunchAtLoginController,
@@ -89,10 +93,8 @@ use crate::{
         DirectoryMode, FileMedia, ProjectModel, ProjectProperty, PropertyKind, PropertyMetadata,
         PropertyValue,
     },
-    state::drafts::{moved_framing, saved_framing},
+    state::drafts::{WallpaperOptionsDraft, moved_framing, saved_framing},
 };
-
-const MIRROR_DISPLAY_MODE: &str = "mirror";
 
 #[derive(kameo::Actor)]
 pub struct BridgeActor<E: EngineFacade> {
@@ -126,6 +128,10 @@ pub struct BridgeActor<E: EngineFacade> {
     /// is the one the scene shows. A wallpaper without a mark shows its saved
     /// look.
     previewed_properties: HashSet<String>,
+    /// Displays that most recently received a sub-native render scale (`< 1.0`),
+    /// so switching from a scaled wallpaper back to a native-scale wallpaper
+    /// resets the display's runtime render scale back to `1.0`.
+    reduced_scale_displays: Arc<std::sync::Mutex<BTreeSet<u32>>>,
 }
 
 enum PlaybackChangeOrigin {
@@ -175,6 +181,7 @@ pub(super) fn assemble_actor<E: EngineFacade>(
         desktop_preloads: BTreeMap::new(),
         previewed_framing: HashSet::new(),
         previewed_properties: HashSet::new(),
+        reduced_scale_displays: Arc::default(),
     };
     actor.refresh_mouse_polling_policy();
     actor
@@ -295,11 +302,6 @@ async fn register_audio_capture<E: EngineFacade>(
     Ok(())
 }
 
-/// The error a failed engine call reaches the caller as.
-fn engine_failed(error: wallpaper_core::EngineError) -> BridgeError {
-    BridgeError::engine(error.to_string())
-}
-
 fn map_send_error<M>(error: SendError<M, BridgeError>) -> BridgeError {
     match error {
         SendError::HandlerError(error) => error,
@@ -338,14 +340,24 @@ fn web_audio_consumers(
     .unwrap_or(u32::MAX)
 }
 
-/// Adds the authored kind, and the file/directory options, beside a property's
-/// value in an `applyUserProperties` payload.
+/// Wallpaper Engine's built-in audio-processing toggle in an
+/// `applyUserProperties` payload.
 ///
-/// Wallpaper Engine passes the property type through to the page, and a page
-/// cannot act on a file or directory property without it: the value alone says
-/// nothing about whether to screen extensions, nor whether the directory is
-/// pulled from on demand or pushed wholesale.
-fn describe_property_kind(
+/// It is passed only to projects that declare `general.supportsaudioprocessing`,
+/// which do not normally list it among their `properties`; pages that draw audio
+/// gate on it. The wallpaper's audio-response setting stands in for it, and a
+/// property the project does declare under this id is passed as authored.
+const AUDIO_PROCESSING_PROPERTY: &str = "audioprocessing";
+
+/// Adds the authored definition beside a property's value in an
+/// `applyUserProperties` payload.
+///
+/// Wallpaper Engine hands the page each property as its project.json entry with
+/// the current `value` in it, and pages read from that: a combo's `options`, a
+/// slider's `min` and `max`. The type matters most for files and directories,
+/// where the value alone says nothing about whether to screen extensions, nor
+/// whether the directory is pulled from on demand or pushed wholesale.
+fn describe_property(
     property: &ProjectProperty,
     entry: &mut serde_json::Map<String, serde_json::Value>,
 ) {
@@ -366,22 +378,70 @@ fn describe_property_kind(
         "type".to_string(),
         serde_json::Value::String(kind.to_string()),
     );
+    // `json!` turns a non-finite number into null rather than failing.
+    let _ = entry.insert("order".to_string(), serde_json::json!(property.order));
+    if !property.label_html.is_empty() {
+        let _ = entry.insert("text".to_string(), serde_json::json!(property.label_html));
+    }
+    if let Some(condition) = &property.condition {
+        let _ = entry.insert("condition".to_string(), serde_json::json!(condition));
+    }
+    describe_property_metadata(&property.metadata, entry);
+}
 
-    let (filter, mode) = match &property.metadata {
-        PropertyMetadata::File { filter } => (Some(filter), None),
-        PropertyMetadata::Directory { filter, mode } => (Some(filter), Some(*mode)),
-        _ => return,
-    };
+fn describe_property_metadata(
+    metadata: &PropertyMetadata,
+    entry: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    match metadata {
+        PropertyMetadata::Slider { min, max, step, precision, fraction } => {
+            entry.extend([
+                ("min".to_string(), serde_json::json!(min)),
+                ("max".to_string(), serde_json::json!(max)),
+                ("step".to_string(), serde_json::json!(step)),
+                ("precision".to_string(), serde_json::json!(precision)),
+                ("fraction".to_string(), serde_json::json!(fraction)),
+            ]);
+        }
+        PropertyMetadata::Combo { options } => {
+            let options = options
+                .iter()
+                .map(|option| serde_json::json!({ "label": option.label, "value": option.json_value }))
+                .collect::<Vec<_>>();
+            let _ = entry.insert("options".to_string(), serde_json::Value::Array(options));
+        }
+        PropertyMetadata::File { filter } => {
+            describe_file_property(filter.raw.as_deref(), filter.media, None, entry);
+        }
+        PropertyMetadata::Directory { filter, mode } => {
+            describe_file_property(filter.raw.as_deref(), filter.media, Some(*mode), entry);
+        }
+        _ => {}
+    }
+}
+
+fn describe_file_property(
+    raw: Option<&str>,
+    media: FileMedia,
+    mode: Option<DirectoryMode>,
+    entry: &mut serde_json::Map<String, serde_json::Value>,
+) {
     // Absent when the project declared nothing, so a page can tell "any file"
-    // from a filter this build happened to fall back to.
-    if filter.is_some_and(|filter| filter.raw.is_some()) {
-        let media = match filter.map(|filter| filter.media) {
-            Some(FileMedia::Video) => "video",
+    // from a filter this build happened to fall back to. `fileType` is the
+    // authored key a Wallpaper Engine page reads; `fileFilter` is the media
+    // kind this build resolved it to, which the host reads.
+    if let Some(raw) = raw {
+        let media = match media {
+            FileMedia::Video => "video",
             _ => "image",
         };
         let _ = entry.insert(
             "fileFilter".to_string(),
             serde_json::Value::String(media.to_string()),
+        );
+        let _ = entry.insert(
+            "fileType".to_string(),
+            serde_json::Value::String(raw.to_string()),
         );
     }
     if let Some(mode) = mode {
@@ -402,6 +462,22 @@ impl<E: EngineFacade> BridgeActor<E> {
     fn playback_paused(&self) -> bool {
         self.state.presentation_suspended
             || self.state.playback_state == crate::api::BridgePlaybackState::Paused
+    }
+
+    /// Whether playback policy (user pause or battery pause) holds the lock
+    /// screen still, independent of transient desktop presentation suspension.
+    fn lock_screen_paused(&self) -> bool {
+        self.state.playback_state == BridgePlaybackState::Paused
+            || self.state.pending_user_pause_after_initial_frame
+            || (self.state.power_source == crate::power::PowerSource::Battery
+                && self.state.app_config.power.on_battery == crate::config::BatteryModeCfg::Pause
+                && !self.state.battery_pause_suppressed)
+    }
+
+    /// True while the lock-screen / screen-saver extension is actively
+    /// forwarding audio to an unpaused surface and playback policy allows it.
+    fn lock_screen_audio_consumer(&self) -> bool {
+        self.state.lock_screen_audio_active && !self.lock_screen_paused()
     }
 
     /// True when no connected display can present: either a global reason, or
@@ -582,13 +658,13 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
                 .engine
                 .preview_property_override(handle, scene_path.clone(), shown.clone())
                 .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
             drawn |= outcome == PropertyPreview::Shown;
             let outcome = self
                 .engine
                 .preview_user_options(handle, scene_path.clone(), scene_options.clone())
                 .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
             drawn |= outcome == PropertyPreview::Shown;
         }
         // A scene the engine declined no longer draws this wallpaper, so there
@@ -598,6 +674,37 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
             self.previewed_properties.remove(wallpaper_id);
         }
         Ok(())
+    }
+
+    fn model_uses_authored_filter(model: &ProjectModel) -> bool {
+        !model.unresolved_image_filter.is_empty()
+            || model.engine_option_defaults.as_ref().is_some_and(|opts| !opts.image_filter.is_empty())
+    }
+
+    fn refresh_lut_catalog(&mut self) -> &LutCatalog {
+        let catalog = LutCatalog::refreshed(self.state.lut_catalog.as_ref(), &self.paths.assets_root());
+        if self.state.image_filters() != catalog.names() {
+            for model in self.state.project_models.values_mut() {
+                model.resolve_authored_image_filter(&catalog);
+            }
+        }
+        self.state.lut_catalog.insert(catalog)
+    }
+
+    fn refresh_image_filter_for(&mut self, wallpaper_id: &str) {
+        if self.state.project_models.get(wallpaper_id).is_some_and(Self::model_uses_authored_filter) {
+            self.refresh_lut_catalog();
+        }
+    }
+
+    fn refresh_committed_image_filters(&mut self) {
+        let uses_filter = self.state.app_config.monitors.iter()
+            .filter_map(|monitor| monitor.wallpaper.as_ref())
+            .filter_map(|id| self.state.project_models.get(id))
+            .any(Self::model_uses_authored_filter);
+        if uses_filter {
+            self.refresh_lut_catalog();
+        }
     }
 
     /// Reads again what the per-wallpaper options of `wallpaper_id` depend on
@@ -611,10 +718,7 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
         if !matches!(kind, BridgeWallpaperKind::ProjectScene | BridgeWallpaperKind::Video) {
             return;
         }
-        self.state.lut_catalog = Some(crate::engine::lut_catalog::LutCatalog::refreshed(
-            self.state.lut_catalog.as_ref(),
-            &self.paths.assets_root(),
-        ));
+        self.refresh_lut_catalog();
         if kind == BridgeWallpaperKind::ProjectScene {
             let project = self.paths.project_json(wallpaper_id);
             let engine = &self.engine;
@@ -631,11 +735,15 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
 
         for monitor in self.state.app_config.monitors.iter().filter(|monitor| {
             monitor.enabled
-                && (if monitor.mode.eq_ignore_ascii_case(MIRROR_DISPLAY_MODE) {
-                    include_mirrors && monitor
-                            .mirror_target
-                            .as_ref()
-                            .is_some_and(|target| self.target_has_wallpaper(target, wallpaper_id))
+                && (if monitor.is_mirror() {
+                    include_mirrors
+                        && !self
+                            .state
+                            .app_config
+                            .selector_shadowed_by_live_primary(&monitor.selector, &displays)
+                        && monitor.mirror_target.as_ref().is_some_and(|target| {
+                            self.target_has_wallpaper(target, &displays, wallpaper_id)
+                        })
                 } else {
                     monitor.wallpaper.as_deref() == Some(wallpaper_id)
                 })
@@ -657,12 +765,58 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
         handles
     }
 
-    fn target_has_wallpaper(&self, selector: &SerializedSelector, wallpaper_id: &str) -> bool {
+    /// The configured sound of each independent live scene for this wallpaper.
+    fn wallpaper_audio_outputs(
+        &self,
+        wallpaper_id: &str,
+    ) -> Vec<(SceneHandle, crate::config::AudioCfg)> {
+        let displays = self.engine.display_snapshot();
+        let Some(config) = self.state.wallpaper_configs.get(wallpaper_id) else {
+            return Vec::new();
+        };
+        let normalized = self.state.app_config.normalized(&displays);
+        normalized
+            .monitor_rows(&displays)
+            .into_iter()
+            .filter_map(|row| {
+                if !row.config.enabled
+                    || row.config.is_mirror()
+                    || row.config.wallpaper.as_deref() != Some(wallpaper_id)
+                {
+                    return None;
+                }
+                let display = displays.get(row.display_index?)?;
+                let render = crate::engine::select_render_setting(
+                    &config.monitors,
+                    &row.selector,
+                    &display.desc,
+                    &displays,
+                );
+                Some((display.handle?, config.audio.for_display(render)))
+            })
+            .collect()
+    }
+
+    fn target_has_wallpaper(
+        &self,
+        selector: &SerializedSelector,
+        displays: &[DisplaySnapshotEntry],
+        wallpaper_id: &str,
+    ) -> bool {
+        let effective_selector = if self
+            .state
+            .app_config
+            .selector_shadowed_by_live_primary(selector, displays)
+        {
+            &SerializedSelector::Primary
+        } else {
+            selector
+        };
         self.state.app_config.monitors.iter().any(|monitor| {
             monitor.enabled
-                && !monitor.mode.eq_ignore_ascii_case(MIRROR_DISPLAY_MODE)
+                && !monitor.is_mirror()
                 && monitor.wallpaper.as_deref() == Some(wallpaper_id)
-                && monitor.selector == *selector
+                && monitor.selector == *effective_selector
         })
     }
 
@@ -680,6 +834,10 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
         }
         match origin {
             PlaybackChangeOrigin::Manual => {
+                log::info!(
+                    "wallpaper playback {} by the user",
+                    if playback_state == BridgePlaybackState::Paused { "paused" } else { "resumed" }
+                );
                 // The user's latest choice is what the next launch restores, and it
                 // overrides a restored pause that has not come back yet.
                 self.state.pending_user_pause_after_initial_frame = false;
@@ -744,33 +902,63 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
     }
 
 
-    /// Every open scene handle, once each.
-    #[allow(clippy::single_call_fn)]
-    fn open_scene_handles(&self) -> Vec<SceneHandle> {
-        let mut handles = Vec::new();
-        for entry in self.engine.display_snapshot() {
-            let Some(handle) = entry.handle else {
-                continue;
-            };
-            if !handles.contains(&handle) {
-                handles.push(handle);
-            }
-        }
-        handles
-    }
-
-    /// Pushes the render scale that is in force to every open scene.
+    /// Pushes the effective render scale in force to every open scene,
+    /// combining each display's wallpaper override with the global default and
+    /// active battery/thermal throttling via `.min(...)`.
     ///
     /// Set as a live renderer property, one open scene at a time. Going
     /// through a reconcile instead would reparse every project and reopen
     /// every video for what is a quality control the user drags.
     async fn apply_effective_render_scale(&self) -> Result<(), BridgeError> {
-        let scale = self.effective_render_scale();
-        for handle in self.open_scene_handles() {
+        let displays = self.engine.display_snapshot();
+        let normalized = self.state.app_config.normalized(&displays);
+        let rows = normalized.monitor_rows(&displays);
+        let mut seen = Vec::new();
+        for entry in &displays {
+            let Some(handle) = entry.handle else {
+                continue;
+            };
+            if seen.contains(&handle) {
+                continue;
+            }
+            seen.push(handle);
+            let wallpaper_id = rows
+                .iter()
+                .find(|row| {
+                    row.connected
+                        && row.config.enabled
+                        && row
+                            .display_index
+                            .and_then(|index| displays.get(index))
+                            .is_some_and(|display| display.desc.display_id == entry.desc.display_id)
+                })
+                .and_then(|row| {
+                    if row.config.is_mirror() {
+                        let target = row.config.mirror_target.as_ref()?;
+                        let source_display = target.to_selector().resolve_display(&displays)?;
+                        let source_selector = source_display.config_selector(&displays);
+                        rows.iter()
+                            .find(|candidate| candidate.selector == source_selector)
+                            .and_then(|source_row| source_row.config.wallpaper.as_deref())
+                    } else {
+                        row.config.wallpaper.as_deref()
+                    }
+                });
+            let scale = wallpaper_id.map_or_else(
+                || self.effective_render_scale(),
+                |id| self.effective_render_scale_for_wallpaper(id),
+            );
             self.engine
                 .set_render_scale(handle, scale)
                 .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
+            if let Ok(mut reduced) = self.reduced_scale_displays.lock() {
+                if scale < 1.0 {
+                    reduced.insert(entry.desc.display_id);
+                } else {
+                    reduced.remove(&entry.desc.display_id);
+                }
+            }
         }
         Ok(())
     }
@@ -779,6 +967,17 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
         self.state
             .app_config
             .effective_render_scale(self.state.quality_in_force())
+    }
+
+    fn effective_render_scale_for_wallpaper(&self, wallpaper_id: &str) -> f32 {
+        let override_scale = self
+            .state
+            .wallpaper_configs
+            .get(wallpaper_id)
+            .and_then(|config| config.render_scale);
+        self.state
+            .app_config
+            .effective_render_scale_for_wallpaper(override_scale, self.state.quality_in_force())
     }
 
     /// The frame-rate ceiling in force: the global cap, the reduced-quality
@@ -790,7 +989,7 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
 
     /// Saved rate, never above the ceiling currently in force.
     fn live_target_fps(&self, rate: u32) -> u32 {
-        capped_frame_rate(rate, self.active_target_fps_cap())
+        self.state.live_overlay().fps(rate)
     }
 
     /// Puts the quality settings the current power source and any quality
@@ -834,11 +1033,11 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
             let Some(configured) = rates.get(&entry.desc.display_id).copied() else {
                 continue;
             };
-            let fps = cap.map_or(configured, |cap| configured.min(cap)).max(1);
+            let fps = self.live_target_fps(configured);
             self.engine
                 .set_fps(handle, fps)
                 .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
         }
         Ok(())
     }
@@ -908,7 +1107,7 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
         let displays = self.engine.display_snapshot();
         let monitor = self.state.app_config.monitors.iter().find(|monitor| {
             monitor.enabled
-                && !monitor.mode.eq_ignore_ascii_case(MIRROR_DISPLAY_MODE)
+                && !monitor.is_mirror()
                 && monitor.wallpaper.as_deref() == Some(wallpaper_id)
                 && monitor.selector == *selector
         })?;
@@ -926,10 +1125,11 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
         selector: &SerializedSelector,
         displays: &[DisplaySnapshotEntry],
     ) -> Option<SceneHandle> {
+        if self.operation_selector_matches_live_primary(selector, displays) {
+            return None;
+        }
         let monitor = self.state.app_config.monitors.iter().find(|monitor| {
-            monitor.enabled
-                && monitor.mode.eq_ignore_ascii_case(MIRROR_DISPLAY_MODE)
-                && monitor.selector == *selector
+            monitor.enabled && monitor.is_mirror() && monitor.selector == *selector
         })?;
         monitor
             .selector
@@ -950,16 +1150,28 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
         Ok(())
     }
 
+    /// Saves `app_config` to the store, when the bridge has one.
+    fn save_app_config(&self, app_config: &crate::config::AppConfig) -> Result<(), BridgeError> {
+        if let Some(store) = &self.config_store {
+            store.save_app_config(app_config)?;
+        }
+        Ok(())
+    }
+
     fn refresh_library(&mut self) -> Result<(), BridgeError> {
         let workshop_root = self.paths.steam_workshop_root();
         let entries = scan(&workshop_root)?;
+        let catalog = self.refresh_lut_catalog();
         let project_models = entries
             .iter()
             .filter_map(|entry| {
                 let project_json = workshop_root.join(&entry.workshop_id).join("project.json");
                 ProjectModel::load(&entry.workshop_id, project_json)
                     .ok()
-                    .map(|model| (entry.workshop_id.clone(), model))
+                    .map(|mut model| {
+                        model.resolve_authored_image_filter(catalog);
+                        (entry.workshop_id.clone(), model)
+                    })
             })
             .inspect(|(id, model)| {
                 let unreadable = model.unreadable_condition_count();
@@ -1003,11 +1215,24 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
         Ok(())
     }
 
+    fn ensure_wallpaper_config_loaded(&mut self, wallpaper_id: &str) -> Result<(), BridgeError> {
+        if self.state.wallpaper_configs.contains_key(wallpaper_id)
+            || self.state.wallpaper_drafts.contains_key(wallpaper_id)
+        {
+            return Ok(());
+        }
+        if let Some(store) = &self.config_store {
+            let config = store.load_wallpaper(wallpaper_id)?;
+            self.state
+                .wallpaper_configs
+                .entry(wallpaper_id.to_owned())
+                .or_insert(config);
+        }
+        Ok(())
+    }
+
     async fn refresh_displays(&mut self) -> Result<(), BridgeError> {
-        self.engine
-            .refresh_displays()
-            .await
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
+        self.engine.refresh_displays().await.map_err(engine_error)?;
         self.refresh_mouse_polling_policy();
         self.sync_displays()
     }
@@ -1019,9 +1244,7 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
             return Ok(());
         }
 
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&next)?;
-        }
+        self.save_app_config(&next)?;
         self.state.app_config = next;
         self.state.rebase_drafts();
         Ok(())
@@ -1144,13 +1367,18 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
             .collect()
     }
 
+    fn web_properties_json_for(&self, desc: &WebWallpaperDesc) -> String {
+        self.web_properties_json(&desc.wallpaper_id, &desc.properties, desc.audio_response_enabled)
+    }
+
     fn web_properties_json(
         &self,
         wallpaper_id: &str,
         properties: &BTreeMap<String, PropertyValue>,
+        audio_processing: bool,
     ) -> String {
         let model = self.state.project_models.get(wallpaper_id);
-        let properties = properties
+        let mut properties = properties
             .iter()
             .map(|(id, value)| {
                 let mut entry = serde_json::Map::new();
@@ -1158,13 +1386,21 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
                     model.properties.iter().find(|property| property.id == *id)
                 }) {
                     let _ = entry.insert("value".to_string(), property.web_value(value));
-                    describe_property_kind(property, &mut entry);
+                    describe_property(property, &mut entry);
                 } else {
                     let _ = entry.insert("value".to_string(), value.to_json());
                 }
                 (id.clone(), serde_json::Value::Object(entry))
             })
             .collect::<serde_json::Map<_, _>>();
+        if model.is_some_and(|model| model.supports_audio_processing)
+            && !properties.contains_key(AUDIO_PROCESSING_PROPERTY)
+        {
+            let _ = properties.insert(
+                AUDIO_PROCESSING_PROPERTY.to_string(),
+                serde_json::json!({ "value": audio_processing, "type": "bool" }),
+            );
+        }
         serde_json::Value::Object(properties).to_string()
     }
 
@@ -1195,8 +1431,8 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
                     .into_os_string()
                     .into_string()
                     .map_err(|_| BridgeError::invalid_input("web wallpaper path is not UTF-8"))?;
-                let properties_json =
-                    self.web_properties_json(&desc.wallpaper_id, &desc.properties);
+                let properties_json = self.web_properties_json_for(&desc);
+                let render_scale = self.effective_render_scale_for_wallpaper(&desc.wallpaper_id);
                 let media_integration_enabled = self
                     .state
                     .wallpaper_configs
@@ -1214,7 +1450,7 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
                     project_path,
                     entry_file: desc.entry_file,
                     fps: desc.fps,
-                    render_scale: self.effective_render_scale(),
+                    render_scale,
                     paused: desc.paused,
                     volume: desc.volume,
                     muted: desc.muted,
@@ -1224,6 +1460,22 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
                 })
             })
             .collect()
+    }
+
+    fn preview_draft(&self, wallpaper_id: &str) -> Result<WallpaperOptionsDraft, BridgeError> {
+        if self.state.wallpaper_drafts.contains_key(wallpaper_id)
+            || self.state.wallpaper_configs.contains_key(wallpaper_id)
+        {
+            return self.state.wallpaper_draft(wallpaper_id);
+        }
+        let saved = self.config_store.as_ref()
+            .map(|store| store.read_wallpaper(wallpaper_id))
+            .transpose()?
+            .flatten();
+        match saved {
+            Some(config) => Ok(WallpaperOptionsDraft::from_committed(config)),
+            None => self.state.wallpaper_draft(wallpaper_id),
+        }
     }
 
     fn wallpaper_preview(
@@ -1243,12 +1495,12 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
         }
         let edits = model.checked_edits(pending)?;
         let engine_edits = self.state.checked_engine_edits(wallpaper_id, pending_engine_options)?;
-        let draft = self
-            .state
-            .wallpaper_draft(wallpaper_id)?
+        let authored = model.engine_option_defaults.as_deref();
+        let draft = self.preview_draft(wallpaper_id)?
             .with_edits(model, &edits)
-            .with_engine_edits(&engine_edits);
+            .with_engine_edits(&engine_edits, authored);
         let config = draft.current();
+        let engine_options = config.effective_engine_options(authored);
         let render = config.monitors.iter().find(|render| render.selector.id() == display_id);
         let overrides = model.override_values(&config.property_overrides);
         let properties = model.properties.iter()
@@ -1256,7 +1508,7 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
             .map(|property| (property.id.clone(), property.effective_value(&overrides)))
             .collect::<BTreeMap<_, _>>();
         let properties_json = if entry.kind == BridgeWallpaperKind::Webpage {
-            self.web_properties_json(wallpaper_id, &properties)
+            self.web_properties_json(wallpaper_id, &properties, config.audio.response_enabled)
         } else {
             let values = properties.iter().map(|(id, value)| (id.clone(), value.to_json()))
                 .collect::<serde_json::Map<_, _>>();
@@ -1279,12 +1531,16 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
             scaling_factor: render.map_or(1.0, |render| render.scaling_factor),
             volume: config.audio.volume,
             engine_options: (entry.kind != BridgeWallpaperKind::Webpage)
-                .then(|| (&config.engine_options).into()),
-            lut_path: crate::engine::lut_catalog::lut_file(&self.paths.assets_root(), &config.engine_options.image_filter)
+                .then(|| engine_options.as_ref().into()),
+            lut_path: crate::engine::lut_catalog::lut_file(&self.paths.assets_root(), &engine_options.image_filter)
                 .filter(|file| file.is_file())
                 .map(path)
                 .transpose()?,
-            scene_quality: self.state.app_config.quality.scene.to_scene().into(),
+            scene_quality: config
+                .scene_quality
+                .unwrap_or(self.state.app_config.quality.scene)
+                .to_scene()
+                .into(),
         })
     }
 
@@ -1299,7 +1555,70 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
             frame_rate_cap: self.active_target_fps_cap(),
             ..self.activation_inputs(&displays, self.state.playback_state == BridgePlaybackState::Paused)
         };
+        self.native_scenes_from(inputs)
+    }
 
+    fn native_wallpaper_scenes(&self, wallpaper_id: &str) -> Result<Vec<BridgeLockScreenScene>, BridgeError> {
+        use std::path::{Component, Path};
+        let mut components = Path::new(wallpaper_id).components();
+        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+            return Err(BridgeError::invalid_input("invalid native wallpaper identifier"));
+        }
+        let entry = self.state.library.iter().find(|entry| entry.id == wallpaper_id)
+            .ok_or_else(|| BridgeError::invalid_input(format!("unknown wallpaper id {wallpaper_id}")))?;
+        if !entry.supported || entry.kind == BridgeWallpaperKind::Unknown {
+            return Err(BridgeError::invalid_input("this wallpaper type cannot be exported"));
+        }
+        let model = self.state.project_model(wallpaper_id)?;
+        if self.state.held_wallpapers.contains(wallpaper_id) {
+            return Err(BridgeError::engine(format!("wallpaper {wallpaper_id} is held after repeated load failures")));
+        }
+        let saved = match self.state.wallpaper_configs.get(wallpaper_id) {
+            Some(config) => config.clone(),
+            None => self.config_store.as_ref()
+                .map(|store| store.read_wallpaper(wallpaper_id))
+                .transpose()?
+                .flatten()
+                .unwrap_or_else(|| WallpaperConfig::new_for(wallpaper_id, match model.project_type {
+                    wallpaper_core::project::WallpaperProjectType::Scene => "scene",
+                    wallpaper_core::project::WallpaperProjectType::Video => "video",
+                    wallpaper_core::project::WallpaperProjectType::Web => "web",
+                    wallpaper_core::project::WallpaperProjectType::Unknown => "unknown",
+                })),
+        };
+        let wallpapers = BTreeMap::from([(wallpaper_id.to_owned(), saved)]);
+        let displays = self.engine.display_snapshot();
+        let mut app_config = self.state.app_config.clone();
+        app_config.monitors = app_config.monitor_rows(&displays).into_iter()
+            .filter_map(|row| {
+                let display = displays.get(row.display_index?)?;
+                let mut monitor = self.state.app_config.monitors.iter()
+                    .find(|monitor| monitor.selector == row.selector)
+                    .or_else(|| self.state.app_config.monitors.iter().find(|monitor| {
+                        monitor.selector.to_selector().resolve_display(&displays)
+                            .is_some_and(|resolved| resolved.desc.display_id == display.desc.display_id)
+                    }))
+                    .cloned()
+                    .unwrap_or(row.config);
+                if !monitor.enabled || monitor.is_mirror() {
+                    return None;
+                }
+                monitor.selector = row.selector;
+                monitor.wallpaper = Some(wallpaper_id.to_owned());
+                Some(monitor)
+            })
+            .collect();
+        let no_suspended_displays = BTreeSet::new();
+        let paused = self.lock_screen_paused();
+        self.native_scenes_from(ActivationInputs {
+            app_config: &app_config,
+            wallpapers: &wallpapers,
+            suspended_displays: &no_suspended_displays,
+            ..self.activation_inputs(&displays, paused)
+        })
+    }
+
+    fn native_scenes_from(&self, inputs: ActivationInputs<'_>) -> Result<Vec<BridgeLockScreenScene>, BridgeError> {
         // Plain videos included: the extension plays each with its own players, and holds the
         // clip with the failure when they cannot.
         let mut scenes = inputs
@@ -1337,7 +1656,6 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
                     .project_models
                     .get(&wallpaper_id)
                     .is_some_and(|model| model.project_type == wallpaper_core::project::WallpaperProjectType::Video);
-                scene.media_integration_enabled = false;
                 for path in [&mut scene.scene_path, &mut scene.assets_path] {
                     if !std::path::Path::new(path.as_str()).is_absolute() {
                         *path = std::path::absolute(&*path)
@@ -1376,20 +1694,21 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
                     framing: scene.framing.into(),
                     properties_json,
                     paused: scene.paused,
-                    engine_options: self
-                        .state
-                        .wallpaper_configs
+                    engine_options: inputs
+                        .wallpapers
                         .get(&wallpaper_id)
-                        .map(|config| (&config.engine_options).into()),
+                        .map(|config| inputs.engine_options_for(&wallpaper_id, config).as_ref().into()),
                     scene_quality: (!is_video).then(|| scene.quality.into()),
                     border_color: is_video
                         .then(|| {
-                            self.state.wallpaper_configs.get(&wallpaper_id).and_then(|config| {
+                            inputs.wallpapers.get(&wallpaper_id).and_then(|config| {
                                 inputs.scheme_color(&wallpaper_id, config)
                             })
                         })
                         .flatten()
                         .map(Into::into),
+                    media_integration_enabled: !is_video && scene.media_integration_enabled,
+                    audio_response_enabled: !is_video && scene.audio_response_enabled,
                 })
             })
             .collect::<Result<Vec<_>, BridgeError>>()?;
@@ -1427,8 +1746,13 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
                 })?
                 .title
                 .clone();
-            let properties_json =
-                self.web_properties_json(&desc.wallpaper_id, &desc.properties);
+            let properties_json = self.web_properties_json_for(&desc);
+            let media_integration_enabled = inputs
+                .wallpapers
+                .get(&desc.wallpaper_id)
+                .map_or(crate::config::MEDIA_INTEGRATION_DEFAULT, |config| {
+                    config.media_integration_enabled
+                });
             scenes.push(BridgeLockScreenScene {
                 display_id: desc.display.display_id,
                 wallpaper_id: desc.wallpaper_id,
@@ -1445,6 +1769,8 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
                 engine_options: None,
                 scene_quality: None,
                 border_color: None,
+                media_integration_enabled,
+                audio_response_enabled: desc.audio_response_enabled,
             });
         }
         Ok(scenes)
@@ -1471,13 +1797,9 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
             return Ok(None);
         }
 
+        let overlay = self.state.live_overlay();
         if scenes.iter().all(|scene| {
-            let live = live_scene(
-                scene.clone(),
-                self.active_target_fps_cap(),
-                self.state.audio_suppressed,
-                self.state.audio_gain,
-            );
+            let live = overlay.scene(scene.clone());
             snapshot.iter().any(|entry| {
                 entry.handle.is_some()
                     && entry
@@ -1512,11 +1834,17 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
     fn audio_capture_demand(&self, paused: bool) -> AudioCaptureDemand {
         let displays = self.engine.display_snapshot();
         let inputs = self.activation_inputs(&displays, paused);
-        let external_consumers = web_audio_consumers(&inputs, &self.state.web_audio_subscribers) > 0;
+        let lock_screen_audio = self.lock_screen_audio_consumer();
+        let external_consumers =
+            web_audio_consumers(&inputs, &self.state.web_audio_subscribers) > 0
+                || lock_screen_audio;
         let Ok(scenes) = inputs.build() else {
             // Without a resolvable scene list, fall back to the coarse global
             // condition rather than guessing that nothing consumes audio.
-            return AudioCaptureDemand { suspended: paused, external_consumers };
+            return AudioCaptureDemand {
+                suspended: paused && !lock_screen_audio,
+                external_consumers,
+            };
         };
 
         let scene_consumers = scenes.iter().any(|scene| {
@@ -1528,6 +1856,36 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
             suspended: !scene_consumers && !external_consumers,
             external_consumers,
         }
+    }
+
+    async fn sync_audio_capture(&self, handles: Vec<SceneHandle>) -> Result<(), BridgeError> {
+        let displays = self.engine.display_snapshot();
+        let scenes = self
+            .activation_inputs(&displays, self.playback_paused())
+            .build()
+            .unwrap_or_default();
+        let mut first_error = None;
+        for handle in handles {
+            let Some(display_id) = displays
+                .iter()
+                .find(|display| display.handle == Some(handle))
+                .map(|display| display.desc.display_id)
+            else {
+                continue;
+            };
+            let response_enabled = scenes
+                .iter()
+                .find(|scene| scene.display.display_id == display_id)
+                .is_some_and(|scene| scene.audio_response_enabled);
+            if let Err(error) = register_audio_capture(&self.engine, handle, response_enabled).await {
+                first_error.get_or_insert_with(|| engine_error(error));
+            }
+        }
+        let demand_result = self.engine
+            .set_audio_capture_demand(self.audio_capture_demand(self.playback_paused()))
+            .await
+            .map_err(engine_error);
+        first_error.map_or(demand_result, Err)
     }
 
     /// Wallpapers that enable audio response, whose scene reads audio and that
@@ -1553,6 +1911,7 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
         u32::try_from(scene_consumers)
             .unwrap_or(u32::MAX)
             .saturating_add(web_audio_consumers(&inputs, &self.state.web_audio_subscribers))
+            .saturating_add(u32::from(self.lock_screen_audio_consumer()))
     }
 
     async fn apply_engine_pause(&self, previous_paused: bool) -> Result<(), BridgeError> {
@@ -1623,33 +1982,6 @@ impl<E: EngineFacade + Clone> BridgeActor<E> {
     }
 }
 
-/// The saved rate, never above the ceiling in force.
-fn capped_frame_rate(rate: u32, cap: Option<u32>) -> u32 {
-    cap.map_or(rate, |cap| rate.min(cap)).max(1)
-}
-
-/// `scene` as its renderer runs it: the saved rate under the frame-rate
-/// ceiling in force, the saved mute with the transient mute on top, and the
-/// saved volume under the transient gain.
-///
-/// All three are applied live, and applying them rewrites the open scene's
-/// descriptor. The engine reopens any scene whose descriptor differs from the
-/// one it is handed, so every reconcile hands over, and every unchanged check
-/// compares against, this form. The saved values would reload each capped,
-/// muted or turned-down scene on every Apply, display edit, backend switch or
-/// repair.
-fn live_scene(
-    mut scene: SceneDesc,
-    fps_cap: Option<u32>,
-    audio_suppressed: bool,
-    audio_gain: AudioGain,
-) -> SceneDesc {
-    scene.fps = capped_frame_rate(scene.fps, fps_cap);
-    scene.audio_muted = scene.audio_muted || audio_suppressed;
-    scene.audio_volume = audio_gain.applied_to_volume(scene.audio_volume);
-    scene
-}
-
 impl<E: EngineFacade + Clone> Message<Bootstrap> for BridgeActor<E> {
     type Reply = messages::BootstrapReply;
 
@@ -1663,18 +1995,11 @@ impl<E: EngineFacade + Clone> Message<Bootstrap> for BridgeActor<E> {
         // Process-wide renderer switches live in C, not in the config file, so
         // a persisted opt-in only survives a restart if it is pushed back in
         // before anything opens.
-        let experimental = self.state.app_config.experimental;
-        if let Err(error) = self
-            .engine
-            .set_scene_optimization_enabled(self.state.app_config.quality.scene_optimization_enabled)
-        {
-            self.state.errors.push(error.to_string());
-        }
-        if let Err(error) = self
-            .engine
-            .set_scene_on_demand_enabled(self.state.app_config.quality.scene_on_demand_enabled)
-        {
-            self.state.errors.push(error.to_string());
+        for switch in RendererSwitch::ALL {
+            let enabled = switch.saved(&self.state.app_config);
+            if let Err(error) = self.engine.set_renderer_switch(switch, enabled) {
+                self.state.errors.push(error.to_string());
+            }
         }
         // Before any scene opens: a scene sizes its render targets from this
         // when its graph is built, and the engine's own default is the canvas.
@@ -1686,19 +2011,17 @@ impl<E: EngineFacade + Clone> Message<Bootstrap> for BridgeActor<E> {
         }
         if let Err(error) = self
             .engine
-            .set_scene_video_plane_sampling_enabled(experimental.scene_video_plane_sampling)
+            .set_audio_response_tuning(self.state.app_config.effective_audio_response_tuning())
         {
             self.state.errors.push(error.to_string());
         }
         if let Err(error) = self
             .engine
-            .set_scene_display_framing_enabled(experimental.scene_display_framing)
+            .set_audio_response_target_app(
+                self.state.app_config.effective_audio_response_target_app(),
+            )
+            .await
         {
-            self.state.errors.push(error.to_string());
-        }
-        if let Err(error) = self.engine.set_metalfx_upscaling_enabled(
-            self.state.app_config.quality.metalfx_upscaling_enabled,
-        ) {
             self.state.errors.push(error.to_string());
         }
 
@@ -1772,7 +2095,21 @@ impl<E: EngineFacade + Clone> Message<GetLockScreenScenes> for BridgeActor<E> {
         _msg: GetLockScreenScenes,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        self.refresh_committed_image_filters();
         self.lock_screen_scenes()
+    }
+}
+
+impl<E: EngineFacade + Clone> Message<GetNativeWallpaperScenes> for BridgeActor<E> {
+    type Reply = messages::LockScreenScenesReply;
+
+    async fn handle(
+        &mut self,
+        msg: GetNativeWallpaperScenes,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.refresh_image_filter_for(&msg.wallpaper_id);
+        self.native_wallpaper_scenes(&msg.wallpaper_id)
     }
 }
 
@@ -1831,7 +2168,7 @@ impl<E: EngineFacade + Clone> Message<PollMousePosition> for BridgeActor<E> {
         self.engine
             .poll_mouse_position()
             .await
-            .map_err(|error| BridgeError::engine(error.to_string()))
+            .map_err(engine_error)
     }
 }
 
@@ -1895,6 +2232,8 @@ impl<E: EngineFacade + Clone> Message<GetWallpaperOptionsSnapshot> for BridgeAct
         msg: GetWallpaperOptionsSnapshot,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        self.state.ensure_wallpaper_exists(&msg.wallpaper_id)?;
+        self.ensure_wallpaper_config_loaded(&msg.wallpaper_id)?;
         self.refresh_engine_option_inputs(&msg.wallpaper_id);
         let displays = self.engine.display_snapshot();
         self.state.options(&displays, msg.wallpaper_id, &self.paths)
@@ -2093,7 +2432,19 @@ impl<E: EngineFacade + Clone> Message<RefreshLibrary> for BridgeActor<E> {
         _msg: RefreshLibrary,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        let shown = self.state.configured_project_models(&self.state.app_config);
         self.refresh_library()?;
+        // A running scene was opened from the manifest read before. When that
+        // manifest was rewritten (a reinstall that adds a preset's colour
+        // options, an edited project file), what is saved now describes another
+        // scene, and nothing else would tell the one on screen.
+        let rewritten = shown
+            .iter()
+            .any(|(id, model)| self.state.project_models.get(id).is_some_and(|read| read != model));
+        if rewritten && let Err(error) = self.reconcile_configured_operation().await {
+            // The library did refresh; the scene keeps what it showed.
+            log::warn!("could not show a rewritten project on its running scene: {}", error.message());
+        }
         self.invalidate_operations();
         Ok(self.all_snapshots())
     }
@@ -2181,9 +2532,7 @@ impl<E: EngineFacade + Clone> Message<SetBatteryMode> for BridgeActor<E> {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         self.state.app_config.power.on_battery = msg.mode;
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
-        }
+        self.save_app_config(&self.state.app_config)?;
         // Leaving reduced quality has to hand the saved scale and rates back
         // in this step, not on the next power sample.
         self.apply_quality_profile().await?;
@@ -2202,9 +2551,7 @@ impl<E: EngineFacade + Clone> Message<SetFrameRateCap> for BridgeActor<E> {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         self.state.app_config.quality.frame_rate_cap = msg.cap.map(|cap| cap.max(1));
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
-        }
+        self.save_app_config(&self.state.app_config)?;
         self.apply_quality_profile().await?;
         self.invalidate_operations();
         Ok(self.all_snapshots())
@@ -2269,11 +2616,12 @@ impl<E: EngineFacade + Clone> Message<SetAudioSuppressed> for BridgeActor<E> {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         self.state.audio_suppressed = msg.suppressed;
+        let overlay = self.state.live_overlay();
         for (handle, scene) in self.open_configured_scenes()? {
             self.engine
-                .set_audio_muted(handle, scene.audio_muted || msg.suppressed)
+                .set_audio_muted(handle, overlay.muted(scene.audio_muted))
                 .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
         }
         self.invalidate_operations();
         Ok(self.all_snapshots())
@@ -2288,15 +2636,15 @@ impl<E: EngineFacade + Clone> Message<SetAudioGain> for BridgeActor<E> {
         msg: SetAudioGain,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let gain = AudioGain::new(msg.gain)?;
-        self.state.audio_gain = gain;
+        self.state.audio_gain = AudioGain::new(msg.gain)?;
+        let overlay = self.state.live_overlay();
         // Scenes take the new volume live. Web pages and native video take it
         // from the descriptors in the snapshots this returns.
         for (handle, scene) in self.open_configured_scenes()? {
             self.engine
-                .set_audio_volume(handle, gain.applied_to_volume(scene.audio_volume))
+                .set_audio_volume(handle, overlay.volume(scene.audio_volume))
                 .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
         }
         self.invalidate_operations();
         Ok(self.all_snapshots())
@@ -2312,9 +2660,7 @@ impl<E: EngineFacade + Clone> Message<SetVerboseLogging> for BridgeActor<E> {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         self.state.app_config.diagnostics.verbose_logging = msg.enabled;
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
-        }
+        self.save_app_config(&self.state.app_config)?;
         crate::logging::ApplicationLogger::set_verbose(msg.enabled);
         self.invalidate_operations();
         Ok(self.all_snapshots())
@@ -2453,7 +2799,7 @@ impl<E: EngineFacade + Clone> Message<SetDisplayParkedWallpapers> for BridgeActo
         self.engine
             .set_parked_scenes(display_id, scene_paths)
             .await
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
+            .map_err(engine_error)?;
         self.desktop_preloads.retain(|(display, wallpaper), _| *display != display_id || msg.wallpaper_ids.contains(wallpaper));
         log::info!(
             "display {display_id} keeps {} wallpaper(s) paused when it moves on",
@@ -2483,11 +2829,12 @@ impl<E: EngineFacade + Clone> Message<messages::PreloadDesktopWallpaper> for Bri
         let target = (msg.display_id, msg.wallpaper_id.clone());
         let mut config = self.state.app_config.clone();
         let selector = config.monitors.iter().find(|monitor| {
-            monitor.enabled && !monitor.mode.eq_ignore_ascii_case(MIRROR_DISPLAY_MODE)
+            monitor.enabled && !monitor.is_mirror()
                 && monitor.selector.to_selector().resolve_display(&displays)
                     .is_some_and(|display| display.desc.display_id == msg.display_id)
         }).map(|monitor| monitor.selector.clone()).map_or_else(
             || self.resolve_operation_selector(&msg.display_id.to_string(), &displays), Ok)?;
+        let preload_render_scale = self.effective_render_scale_for_wallpaper(&msg.wallpaper_id);
         config.monitors = vec![crate::config::MonitorCfg {
             selector,
             wallpaper: Some(msg.wallpaper_id), ..Default::default()
@@ -2495,9 +2842,15 @@ impl<E: EngineFacade + Clone> Message<messages::PreloadDesktopWallpaper> for Bri
         let inputs = || ActivationInputs { app_config: &config, paused: true, audio_suppressed: true,
             ..self.activation_inputs(&displays, true) };
         if let Some(scene) = inputs().build()?.into_iter().next() {
-            let scene = live_scene(scene, self.active_target_fps_cap(), true, self.state.audio_gain);
-            self.engine.preload_scene(scene, f64::from(self.effective_render_scale())).await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+            let overlay = LiveOverlay { audio_suppressed: true, ..self.state.live_overlay() };
+            let scene = overlay.scene(scene);
+            self.engine.preload_scene(scene, f64::from(preload_render_scale)).await
+                .map_err(engine_error)?;
+            if preload_render_scale < 1.0 {
+                if let Ok(mut reduced) = self.reduced_scale_displays.lock() {
+                    reduced.insert(msg.display_id);
+                }
+            }
         }
         let result = crate::api::BridgeDesktopPreload {
             web: self.web_wallpapers_from(inputs())?.into_iter().next(),
@@ -2537,9 +2890,7 @@ impl<E: EngineFacade + Clone> Message<SetSceneResolution> for BridgeActor<E> {
             return Ok(self.all_snapshots());
         }
         self.state.app_config.quality.scene_resolution = msg.resolution;
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
-        }
+        self.save_app_config(&self.state.app_config)?;
         // The size the canvas is rasterized at, not what a scene is: the
         // process switch is set, and every open scene is then handed the render
         // scale it already has, which is when a running scene reads the switch
@@ -2548,7 +2899,7 @@ impl<E: EngineFacade + Clone> Message<SetSceneResolution> for BridgeActor<E> {
         // choice.
         self.engine
             .set_scene_resolution(scene_resolution(msg.resolution))
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
+            .map_err(engine_error)?;
         self.apply_effective_render_scale().await?;
         self.invalidate_operations();
         Ok(self.all_snapshots())
@@ -2567,9 +2918,7 @@ impl<E: EngineFacade + Clone> Message<SetSceneQuality> for BridgeActor<E> {
             return Ok(self.all_snapshots());
         }
         self.state.app_config.quality.scene = msg.quality;
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
-        }
+        self.save_app_config(&self.state.app_config)?;
         // Shadows, volumetrics, reflection and post-processing change how a
         // scene is parsed, so each running scene loads once more: the new
         // quality makes its description differ. Videos and web pages carry no
@@ -2597,9 +2946,7 @@ impl<E: EngineFacade + Clone> Message<SetRenderScale> for BridgeActor<E> {
     ) -> Self::Reply {
         let scale = crate::config::clamp_render_scale(msg.scale);
         self.state.app_config.quality.render_scale = scale;
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
-        }
+        self.save_app_config(&self.state.app_config)?;
         // What the user saved is not necessarily what runs: a battery profile
         // already in force keeps its own scale until the machine leaves
         // battery power.
@@ -2620,9 +2967,7 @@ impl<E: EngineFacade + Clone> Message<SetBatteryQualityProfile> for BridgeActor<
         let quality = &mut self.state.app_config.quality;
         quality.battery.render_scale = crate::config::clamp_render_scale(msg.render_scale);
         quality.battery.target_fps = msg.target_fps.max(1);
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
-        }
+        self.save_app_config(&self.state.app_config)?;
         // A machine already on reduced quality has to pick the new scale and
         // rate up now. Leaving that mode is `SetBatteryMode`'s restore.
         self.apply_quality_profile().await?;
@@ -2631,120 +2976,84 @@ impl<E: EngineFacade + Clone> Message<SetBatteryQualityProfile> for BridgeActor<
     }
 }
 
-impl<E: EngineFacade + Clone> Message<SetSceneOptimizationEnabled> for BridgeActor<E> {
-    type Reply = messages::SetSceneOptimizationEnabledReply;
+impl<E: EngineFacade + Clone> Message<SetRendererSwitch> for BridgeActor<E> {
+    type Reply = messages::SetRendererSwitchReply;
 
+    /// Saves one process-wide renderer switch, then pushes it. A change that
+    /// could not be saved is kept in memory and never reaches the renderer; one
+    /// the renderer refused stays saved, and the refusal is returned.
     async fn handle(
         &mut self,
-        msg: SetSceneOptimizationEnabled,
+        msg: SetRendererSwitch,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.state.app_config.quality.scene_optimization_enabled = msg.enabled;
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
-        }
-        // Frame-building strategy, not scene content: running scenes pick it
-        // up where they are, so nothing here rebuilds or reparses anything.
+        let SetRendererSwitch { switch, enabled } = msg;
+        *switch.slot(&mut self.state.app_config) = enabled;
+        self.save_app_config(&self.state.app_config)?;
+        // How a frame is built, timed or shown, not what a scene is: running
+        // scenes pick the change up where they are, so nothing here rebuilds,
+        // reparses or reopens anything, and a pause the user asked for is
+        // untouched.
         self.engine
-            .set_scene_optimization_enabled(msg.enabled)
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
+            .set_renderer_switch(switch, enabled)
+            .map_err(engine_error)?;
         self.invalidate_operations();
         Ok(self.all_snapshots())
     }
 }
 
-impl<E: EngineFacade + Clone> Message<SetSceneOnDemandEnabled> for BridgeActor<E> {
-    type Reply = messages::SetSceneOnDemandEnabledReply;
+impl<E: EngineFacade + Clone> Message<SetAudioResponseTuning> for BridgeActor<E> {
+    type Reply = messages::SetAudioResponseTuningReply;
 
     async fn handle(
         &mut self,
-        msg: SetSceneOnDemandEnabled,
+        msg: SetAudioResponseTuning,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.state.app_config.quality.scene_on_demand_enabled = msg.enabled;
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
+        if !msg.sensitivity.is_finite()
+            || !msg.noise_floor_db.is_finite()
+            || !msg.smoothing.is_finite()
+        {
+            return Err(BridgeError::invalid_input(
+                "audio response tuning values must be finite",
+            ));
         }
-        // When a scene ticks, not what a scene is: running scenes re-decide
-        // where they are, so nothing here rebuilds, reparses, or restarts a
-        // wallpaper, and a pause the user asked for is untouched.
+        let sensitivity = clamp_audio_response_sensitivity(msg.sensitivity);
+        let noise_floor_db = clamp_audio_response_noise_floor_db(msg.noise_floor_db);
+        let smoothing = clamp_audio_response_smoothing(msg.smoothing);
+        self.state.app_config.audio_response_sensitivity = sensitivity;
+        self.state.app_config.audio_response_noise_floor_db = noise_floor_db;
+        self.state.app_config.audio_response_smoothing = smoothing;
+        self.save_app_config(&self.state.app_config)?;
         self.engine
-            .set_scene_on_demand_enabled(msg.enabled)
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
+            .set_audio_response_tuning(wallpaper_core::AudioResponseTuning {
+                sensitivity,
+                noise_floor_db,
+                smoothing,
+            })
+            .map_err(engine_error)?;
         self.invalidate_operations();
         Ok(self.all_snapshots())
     }
 }
 
-impl<E: EngineFacade + Clone> Message<SetSceneVideoPlaneSamplingEnabled> for BridgeActor<E> {
-    type Reply = messages::SetSceneVideoPlaneSamplingEnabledReply;
+impl<E: EngineFacade + Clone> Message<SetAudioResponseTargetApp> for BridgeActor<E> {
+    type Reply = messages::SetAudioResponseTargetAppReply;
 
     async fn handle(
         &mut self,
-        msg: SetSceneVideoPlaneSamplingEnabled,
+        msg: SetAudioResponseTargetApp,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.state
-            .app_config
-            .experimental
-            .scene_video_plane_sampling = msg.enabled;
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
+        let normalized = normalize_audio_response_target_app(msg.bundle_id.as_deref());
+        let previous = self.state.app_config.audio_response_target_app.clone();
+        self.state.app_config.audio_response_target_app = normalized.clone();
+        self.save_app_config(&self.state.app_config)?;
+        if let Err(error) = self.engine.set_audio_response_target_app(normalized).await {
+            self.state.app_config.audio_response_target_app = previous;
+            let _ = self.save_app_config(&self.state.app_config);
+            return Err(engine_error(error));
         }
-        // Which of two already-compiled programs draws a video material, not
-        // what a scene is: a running scene picks the change up at its next
-        // frame boundary, so nothing here rebuilds, reparses or reopens
-        // anything.
-        self.engine
-            .set_scene_video_plane_sampling_enabled(msg.enabled)
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
-        self.invalidate_operations();
-        Ok(self.all_snapshots())
-    }
-}
-
-impl<E: EngineFacade + Clone> Message<SetSceneDisplayFramingEnabled> for BridgeActor<E> {
-    type Reply = messages::SetSceneDisplayFramingEnabledReply;
-
-    async fn handle(
-        &mut self,
-        msg: SetSceneDisplayFramingEnabled,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        self.state.app_config.experimental.scene_display_framing = msg.enabled;
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
-        }
-        // How much of a scene's layout is drawn, not what a scene is: a
-        // running scene picks the change up at its next frame by sizing its
-        // render targets again in place, so nothing here rebuilds, reparses
-        // or reopens anything.
-        self.engine
-            .set_scene_display_framing_enabled(msg.enabled)
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
-        self.invalidate_operations();
-        Ok(self.all_snapshots())
-    }
-}
-
-impl<E: EngineFacade + Clone> Message<SetMetalFxUpscalingEnabled> for BridgeActor<E> {
-    type Reply = messages::SetMetalFxUpscalingEnabledReply;
-
-    async fn handle(
-        &mut self,
-        msg: SetMetalFxUpscalingEnabled,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        self.state.app_config.quality.metalfx_upscaling_enabled = msg.enabled;
-        if let Some(store) = &self.config_store {
-            store.save_app_config(&self.state.app_config)?;
-        }
-        // How a finished frame is brought to the display, not what a scene
-        // draws: running scenes pick it up at their next presented frame, so
-        // nothing here rebuilds, reparses or reopens anything.
-        self.engine
-            .set_metalfx_upscaling_enabled(msg.enabled)
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
         self.invalidate_operations();
         Ok(self.all_snapshots())
     }
@@ -2776,7 +3085,32 @@ impl<E: EngineFacade + Clone> Message<SetWebAudioSubscribed> for BridgeActor<E> 
         self.engine
             .set_audio_capture_demand(self.audio_capture_demand(self.playback_paused()))
             .await
-            .map_err(|error| BridgeError::engine(error.to_string()))
+            .map_err(engine_error)
+    }
+}
+
+impl<E: EngineFacade + Clone> Message<SetLockScreenAudioDemand> for BridgeActor<E> {
+    type Reply = messages::SetLockScreenAudioDemandReply;
+
+    async fn handle(
+        &mut self,
+        msg: SetLockScreenAudioDemand,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let previous = self.state.lock_screen_audio_active;
+        if previous == msg.active {
+            return Ok(());
+        }
+        self.state.lock_screen_audio_active = msg.active;
+        if let Err(error) = self
+            .engine
+            .set_audio_capture_demand(self.audio_capture_demand(self.playback_paused()))
+            .await
+        {
+            self.state.lock_screen_audio_active = previous;
+            return Err(engine_error(error));
+        }
+        Ok(())
     }
 }
 
@@ -2792,33 +3126,7 @@ impl<E: EngineFacade + Clone> Message<AudioRequirementChanged> for BridgeActor<E
         msg: AudioRequirementChanged,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let displays = self.engine.display_snapshot();
-        let scenes = self
-            .activation_inputs(&displays, self.playback_paused())
-            .build()
-            .unwrap_or_default();
-        for handle in msg.handles {
-            // A handle no display shows any more was already released when
-            // its scene went away.
-            let Some(display_id) = displays
-                .iter()
-                .find(|display| display.handle == Some(handle))
-                .map(|display| display.desc.display_id)
-            else {
-                continue;
-            };
-            let response_enabled = scenes
-                .iter()
-                .find(|scene| scene.display.display_id == display_id)
-                .is_some_and(|scene| scene.audio_response_enabled);
-            register_audio_capture(&self.engine, handle, response_enabled)
-                .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
-        }
-        self.engine
-            .set_audio_capture_demand(self.audio_capture_demand(self.playback_paused()))
-            .await
-            .map_err(|error| BridgeError::engine(error.to_string()))
+        self.sync_audio_capture(msg.handles).await
     }
 }
 
@@ -2851,7 +3159,7 @@ impl<E: EngineFacade + Clone> Message<SetMediaIntegrationEnabled> for BridgeActo
             state.events[0] = wallpaper_core::media::MediaIntegrationEvent::StatusChanged { enabled: false };
             for handle in self.wallpaper_handles(&msg.wallpaper_id, true) {
                 self.engine.update_media(handle, false, state.clone()).await
-                    .map_err(|error| BridgeError::engine(error.to_string()))?;
+                    .map_err(engine_error)?;
             }
         }
         self.invalidate_operations();
@@ -2867,9 +3175,125 @@ impl<E: EngineFacade + Clone> Message<SetMediaIntegrationEnabled> for BridgeActo
                     .wallpaper_draft_mut(&msg.wallpaper_id)?
                     .set_media_integration_enabled_immediate(previous_enabled);
                 let _ = self.save_wallpaper(msg.wallpaper_id.clone(), reverted);
-                return Err(BridgeError::engine(error.to_string()));
+                return Err(engine_error(error));
             }
         }
+        self.wallpaper_bundle(msg.wallpaper_id)
+    }
+}
+
+impl<E: EngineFacade + Clone> Message<SetWallpaperRenderScale> for BridgeActor<E> {
+    type Reply = messages::SetWallpaperRenderScaleReply;
+
+    async fn handle(
+        &mut self,
+        msg: SetWallpaperRenderScale,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.state.ensure_wallpaper_exists(&msg.wallpaper_id)?;
+        self.ensure_wallpaper_config_loaded(&msg.wallpaper_id)?;
+        let clamped = msg.scale.map(crate::config::clamp_render_scale);
+        let previous = self
+            .state
+            .wallpaper_draft_mut(&msg.wallpaper_id)?
+            .current()
+            .render_scale;
+        if previous.map(f32::to_bits) == clamped.map(f32::to_bits) {
+            return self.wallpaper_bundle(msg.wallpaper_id);
+        }
+        let wallpaper_config = self
+            .state
+            .wallpaper_draft_mut(&msg.wallpaper_id)?
+            .set_render_scale_immediate(clamped);
+        if let Err(error) = self.save_wallpaper(msg.wallpaper_id.clone(), wallpaper_config) {
+            let _ = self
+                .state
+                .wallpaper_draft_mut(&msg.wallpaper_id)?
+                .set_render_scale_immediate(previous);
+            return Err(error);
+        }
+        self.invalidate_operations();
+        let effective = self.effective_render_scale_for_wallpaper(&msg.wallpaper_id);
+        let handles = self.wallpaper_handles(&msg.wallpaper_id, true);
+        let displays = self.engine.display_snapshot();
+        for handle in handles {
+            if let Err(error) = self.engine.set_render_scale(handle, effective).await {
+                let reverted = self
+                    .state
+                    .wallpaper_draft_mut(&msg.wallpaper_id)?
+                    .set_render_scale_immediate(previous);
+                let _ = self.save_wallpaper(msg.wallpaper_id.clone(), reverted);
+                return Err(engine_error(error));
+            }
+            if let (Some(display), Ok(mut reduced)) = (
+                displays.iter().find(|entry| entry.handle == Some(handle)),
+                self.reduced_scale_displays.lock(),
+            ) {
+                if effective < 1.0 {
+                    reduced.insert(display.desc.display_id);
+                } else {
+                    reduced.remove(&display.desc.display_id);
+                }
+            }
+        }
+        self.wallpaper_bundle(msg.wallpaper_id)
+    }
+}
+
+impl<E: EngineFacade + Clone> Message<SetWallpaperSceneQuality> for BridgeActor<E> {
+    type Reply = messages::SetWallpaperSceneQualityReply;
+
+    async fn handle(
+        &mut self,
+        msg: SetWallpaperSceneQuality,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.state.ensure_wallpaper_exists(&msg.wallpaper_id)?;
+        self.ensure_wallpaper_config_loaded(&msg.wallpaper_id)?;
+        let previous = self
+            .state
+            .wallpaper_draft_mut(&msg.wallpaper_id)?
+            .current()
+            .scene_quality;
+        if previous == msg.quality {
+            return self.wallpaper_bundle(msg.wallpaper_id);
+        }
+        let wallpaper_config = self
+            .state
+            .wallpaper_draft_mut(&msg.wallpaper_id)?
+            .set_scene_quality_immediate(msg.quality);
+        if let Err(error) = self.save_wallpaper(msg.wallpaper_id.clone(), wallpaper_config) {
+            let _ = self
+                .state
+                .wallpaper_draft_mut(&msg.wallpaper_id)?
+                .set_scene_quality_immediate(previous);
+            return Err(error);
+        }
+        let assigned = self.state.app_config.monitors.iter().any(|monitor| {
+            monitor.enabled
+                && !monitor.is_mirror()
+                && monitor.wallpaper.as_deref() == Some(msg.wallpaper_id.as_str())
+        });
+        if assigned {
+            let app_config = self.state.app_config.clone();
+            let wallpaper_configs = self.state.wallpaper_configs.clone();
+            let result = self
+                .reconcile_snapshot_operation(app_config, wallpaper_configs, false)
+                .await;
+            self.refresh_mouse_polling_policy();
+            match result {
+                Ok(scenes) => self.state.set_active_ids_from_scenes(&scenes),
+                Err(error) => {
+                    let reverted = self
+                        .state
+                        .wallpaper_draft_mut(&msg.wallpaper_id)?
+                        .set_scene_quality_immediate(previous);
+                    let _ = self.save_wallpaper(msg.wallpaper_id.clone(), reverted);
+                    return Err(error);
+                }
+            }
+        }
+        self.invalidate_operations();
         self.wallpaper_bundle(msg.wallpaper_id)
     }
 }
@@ -2975,7 +3399,7 @@ impl<E: EngineFacade + Clone> Message<messages::UpdateSceneMedia> for BridgeActo
         for handle in self.wallpaper_handles(&msg.wallpaper_id, true) {
             if !effective.contains(&handle) { continue; }
             self.engine.update_media(handle, true, msg.state.clone()).await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
         }
         Ok(())
     }
@@ -2993,7 +3417,7 @@ impl<E: EngineFacade + Clone> Message<FanOutSystemMediaEvent> for BridgeActor<E>
             self.engine
                 .submit_media_event_json(handle, msg.json.clone())
                 .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
         }
         Ok(())
     }
@@ -3013,7 +3437,7 @@ impl<E: EngineFacade + Clone> Message<FanOutSystemMediaArtwork> for BridgeActor<
             self.engine
                 .apply_system_media_artwork(handle, artwork.width, artwork.height, artwork.rgba.clone())
                 .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
         }
         Ok(())
     }
@@ -3035,6 +3459,24 @@ impl<E: EngineFacade + Clone> Message<GetSystemMediaSceneHandles> for BridgeActo
     }
 }
 
+impl<E: EngineFacade + Clone> Message<messages::GetSystemMediaScenes> for BridgeActor<E> {
+    type Reply = messages::GetSystemMediaScenesReply;
+
+    async fn handle(
+        &mut self,
+        _msg: messages::GetSystemMediaScenes,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let handles: HashSet<_> = self.media_scene_handles().into_iter().collect();
+        Ok(self.engine.scene_windows().into_iter()
+            .filter(|scene| !scene.parked && handles.contains(&scene.handle))
+            .map(|scene| crate::api::BridgeSystemMediaScene {
+                handle: scene.handle.raw(),
+                load_id: scene.load_id,
+            }).collect())
+    }
+}
+
 impl<E: EngineFacade + Clone> Message<GetSystemMediaConsentHandles> for BridgeActor<E> {
     type Reply = messages::GetSystemMediaConsentHandlesReply;
 
@@ -3048,6 +3490,58 @@ impl<E: EngineFacade + Clone> Message<GetSystemMediaConsentHandles> for BridgeAc
             .into_iter()
             .map(SceneHandle::raw)
             .collect())
+    }
+}
+
+impl<E: EngineFacade + Clone> Message<ResolveUserShortcutContext> for BridgeActor<E> {
+    type Reply = messages::ResolveUserShortcutContextReply;
+
+    async fn handle(
+        &mut self,
+        msg: ResolveUserShortcutContext,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let target = SceneHandle::new(msg.scene_handle);
+        let wallpaper_id = self
+            .engine
+            .scene_windows()
+            .into_iter()
+            .find(|scene| scene.handle == target)
+            .and_then(|scene| {
+                std::path::Path::new(&scene.desc.scene_path)
+                    .parent()?
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                let mut ids: Vec<&String> = self.state.wallpaper_configs.keys().collect();
+                ids.sort();
+                ids.into_iter().find_map(|id| {
+                    self.wallpaper_handles(id, true)
+                        .contains(&target)
+                        .then(|| id.clone())
+                })
+            });
+        let Some(wallpaper_id) = wallpaper_id else {
+            return Ok(None);
+        };
+        let media_integration_enabled = self
+            .state
+            .wallpaper_drafts
+            .get(&wallpaper_id)
+            .map(|draft| draft.current().media_integration_enabled)
+            .or_else(|| {
+                self.state
+                    .wallpaper_configs
+                    .get(&wallpaper_id)
+                    .map(|config| config.media_integration_enabled)
+            })
+            .unwrap_or(false);
+        Ok(Some(messages::UserShortcutContext {
+            wallpaper_id,
+            media_integration_enabled,
+        }))
     }
 }
 
@@ -3110,7 +3604,7 @@ impl<E: EngineFacade + Clone> Message<SetRendererCountersEnabled> for BridgeActo
     ) -> Self::Reply {
         self.engine
             .set_renderer_counters_enabled(msg.enabled)
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
+            .map_err(engine_error)?;
         self.state.renderer_counters_enabled = msg.enabled;
         Ok(())
     }
@@ -3128,7 +3622,7 @@ impl<E: EngineFacade + Clone> Message<RendererCounters> for BridgeActor<E> {
             .engine
             .renderer_counters()
             .await
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
+            .map_err(engine_error)?;
         Ok(BridgeRendererCountersReport {
             recording: self.state.renderer_counters_enabled,
             surfaces: surfaces.iter().map(renderer_surface_row).collect(),
@@ -3209,6 +3703,9 @@ fn renderer_surface_row(counters: &RendererSurfaceCounters) -> BridgeRendererSur
         video_imports: counters.value(K::VideoImports),
         video_conversion_live_bytes: counters.value(K::VideoConversionLiveBytes),
         video_conversion_peak_live_bytes: counters.value(K::VideoConversionPeakLiveBytes),
+        render_target_bytes: counters.value(K::RenderTargetBytes),
+        geometry_buffer_bytes: counters.value(K::GeometryBufferBytes),
+        edr_active: counters.value(K::EdrActive) != 0,
     }
 }
 
@@ -3313,6 +3810,7 @@ impl<E: EngineFacade + Clone> Message<Shutdown> for BridgeActor<E> {
     ) -> Self::Reply {
         // Quitting while a scene is still loading is not a crash.
         self.load_journal.clean_shutdown();
+        self.state.lock_screen_audio_active = false;
         self.mouse_polling.set_policy_enabled(false);
         let mut active_handles = Vec::new();
         for display in self.engine.display_snapshot() {
@@ -3339,7 +3837,7 @@ impl<E: EngineFacade + Clone> Message<Shutdown> for BridgeActor<E> {
         if result.is_err() {
             self.refresh_mouse_polling_policy();
         }
-        result.map_err(|error| BridgeError::engine(error.to_string()))
+        result.map_err(engine_error)
     }
 }
 
@@ -3352,21 +3850,22 @@ impl<E: EngineFacade + Clone> Message<SetVolume> for BridgeActor<E> {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         let SetVolume { wallpaper_id, volume } = msg;
-        let level = AudioVolume::try_from(volume)
+        AudioVolume::try_from(volume)
             .map_err(|error| BridgeError::invalid_input(error.to_string()))?;
         let saved = self
             .state
             .wallpaper_draft_mut(&wallpaper_id)?
             .set_volume_immediate(volume)?;
         self.save_wallpaper(wallpaper_id.clone(), saved)?;
-        // Mirrors follow their source, so only the scenes of their own are told.
-        // What is saved is `volume`; what plays is its share under the gain in force.
-        let live = self.state.audio_gain.applied_to_volume(level);
-        for handle in self.wallpaper_handles(&wallpaper_id, false) {
+        // Mirrors keep their own output settings. Independent scenes resolve any saved
+        // display choice before the temporary gain is applied.
+        for (handle, audio) in self.wallpaper_audio_outputs(&wallpaper_id) {
+            let level = AudioVolume::try_from(audio.volume)
+                .map_err(|error| BridgeError::invalid_input(error.to_string()))?;
             self.engine
-                .set_audio_volume(handle, live)
+                .set_audio_volume(handle, self.state.live_overlay().volume(level))
                 .await
-                .map_err(engine_failed)?;
+                .map_err(engine_error)?;
         }
         self.invalidate_operations();
         self.wallpaper_bundle(wallpaper_id)
@@ -3386,11 +3885,65 @@ impl<E: EngineFacade + Clone> Message<SetMuted> for BridgeActor<E> {
             .wallpaper_draft_mut(&msg.wallpaper_id)?
             .set_muted_immediate(msg.muted);
         self.save_wallpaper(msg.wallpaper_id.clone(), wallpaper_config)?;
-        for handle in self.wallpaper_handles(&msg.wallpaper_id, false) {
+        for (handle, audio) in self.wallpaper_audio_outputs(&msg.wallpaper_id) {
             self.engine
-                .set_audio_muted(handle, msg.muted || self.state.audio_suppressed)
+                .set_audio_muted(handle, self.state.live_overlay().muted(audio.muted))
                 .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
+        }
+        self.invalidate_operations();
+        self.wallpaper_bundle(msg.wallpaper_id)
+    }
+}
+
+impl<E: EngineFacade + Clone> Message<SetDisplayVolume> for BridgeActor<E> {
+    type Reply = messages::WallpaperMutationReply;
+
+    async fn handle(
+        &mut self,
+        msg: SetDisplayVolume,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let volume = AudioVolume::try_from(msg.volume)
+            .map_err(|error| BridgeError::invalid_input(error.to_string()))?;
+        let displays = self.engine.display_snapshot();
+        let selector = self.resolve_operation_selector(&msg.display_id, &displays)?;
+        let saved = self
+            .state
+            .wallpaper_draft_mut(&msg.wallpaper_id)?
+            .set_display_volume_immediate(selector.clone(), msg.volume, &displays)?;
+        self.save_wallpaper(msg.wallpaper_id.clone(), saved)?;
+        if let Some(handle) = self.display_handle(&msg.wallpaper_id, &selector) {
+            self.engine
+                .set_audio_volume(handle, self.state.live_overlay().volume(volume))
+                .await
+                .map_err(engine_error)?;
+        }
+        self.invalidate_operations();
+        self.wallpaper_bundle(msg.wallpaper_id)
+    }
+}
+
+impl<E: EngineFacade + Clone> Message<SetDisplayMuted> for BridgeActor<E> {
+    type Reply = messages::WallpaperMutationReply;
+
+    async fn handle(
+        &mut self,
+        msg: SetDisplayMuted,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let displays = self.engine.display_snapshot();
+        let selector = self.resolve_operation_selector(&msg.display_id, &displays)?;
+        let saved = self
+            .state
+            .wallpaper_draft_mut(&msg.wallpaper_id)?
+            .set_display_muted_immediate(selector.clone(), msg.muted, &displays);
+        self.save_wallpaper(msg.wallpaper_id.clone(), saved)?;
+        if let Some(handle) = self.display_handle(&msg.wallpaper_id, &selector) {
+            self.engine
+                .set_audio_muted(handle, self.state.live_overlay().muted(msg.muted))
+                .await
+                .map_err(engine_error)?;
         }
         self.invalidate_operations();
         self.wallpaper_bundle(msg.wallpaper_id)
@@ -3436,16 +3989,16 @@ impl<E: EngineFacade + Clone> Message<SetAudioResponseEnabled> for BridgeActor<E
             let mut result = Ok(());
             for &handle in &handles {
                 if let Err(error) = register_audio_capture(&engine, handle, msg.enabled).await {
-                    result = Err(BridgeError::engine(error.to_string()));
+                    result = Err(engine_error(error));
                     break;
                 }
             }
-            if result.is_err() {
+            if let Err(BridgeError::Error { message, .. }) = &mut result {
                 for handle in handles {
                     if let Err(error) =
                         register_audio_capture(&engine, handle, previous_enabled).await
                     {
-                        log::warn!("could not restore audio response after failed change: {error}");
+                        message.push_str(&format!("; {error}"));
                     }
                 }
             }
@@ -3472,28 +4025,32 @@ impl<E: EngineFacade + Clone> Message<CompleteAudioResponse> for BridgeActor<E> 
         self.pending_audio_changes.remove(&msg.wallpaper_id);
         let demand_result = if msg.result.is_ok() {
             self.engine.set_audio_capture_demand(self.audio_capture_demand(self.playback_paused()))
-                .await.map_err(|error| BridgeError::engine(error.to_string()))
+                .await.map_err(engine_error)
         } else { Ok(()) };
-        let demand_failed = demand_result.is_err();
-        if let Err(error) = msg.result.and(demand_result) {
-            let config = self
-                .state
-                .wallpaper_draft_mut(&msg.wallpaper_id)?
-                .set_audio_response_enabled_immediate(msg.previous_enabled);
-            self.save_wallpaper(msg.wallpaper_id.clone(), config)?;
-            if demand_failed {
-                for handle in self.wallpaper_handles(&msg.wallpaper_id, true) {
-                    if let Err(rollback) = register_audio_capture(&self.engine, handle, msg.previous_enabled).await {
-                        log::warn!("could not restore audio registration: {rollback}");
+        if let Err(BridgeError::Error { kind, mut message }) = msg.result.and(demand_result) {
+            match self.state.wallpaper_draft_mut(&msg.wallpaper_id) {
+                Ok(draft) => {
+                    let config = draft.set_audio_response_enabled_immediate(msg.previous_enabled);
+                    if let Some(store) = &self.config_store {
+                        if let Err(rollback) = store.save_wallpaper(&config) {
+                            message.push_str(&format!("; {rollback}"));
+                        }
                     }
+                    self.state.wallpaper_configs.insert(msg.wallpaper_id.clone(), config);
+                }
+                Err(rollback) => message.push_str(&format!("; {rollback}")),
+            }
+            self.invalidate_operations();
+            for handle in self.wallpaper_handles(&msg.wallpaper_id, true) {
+                if let Err(rollback) = register_audio_capture(&self.engine, handle, msg.previous_enabled).await {
+                    message.push_str(&format!("; {rollback}"));
                 }
             }
             if let Err(rollback) = self.engine
                 .set_audio_capture_demand(self.audio_capture_demand(self.playback_paused())).await {
-                log::warn!("could not restore audio demand: {rollback}");
+                message.push_str(&format!("; {rollback}"));
             }
-            self.invalidate_operations();
-            return Err(error);
+            return Err(BridgeError::Error { kind, message });
         }
         self.wallpaper_bundle(msg.wallpaper_id)
     }
@@ -3511,6 +4068,8 @@ impl<E: EngineFacade + Clone> Message<SetDisplayConfigEnabled> for BridgeActor<E
         let displays = self.engine.display_snapshot();
         let selector = self.resolve_operation_selector(&msg.display_id, &displays)?;
         // Read before the edit: the draft seeds its assignment from what is saved.
+        self.state.ensure_wallpaper_exists(&msg.wallpaper_id)?;
+        self.ensure_wallpaper_config_loaded(&msg.wallpaper_id)?;
         let enabled_displays = self.state.enabled_selectors(&msg.wallpaper_id);
         // The same display can be saved under several selectors, so the switch
         // has to reach every one a later primary change or reconnect may use.
@@ -3557,7 +4116,7 @@ impl<E: EngineFacade + Clone> Message<SetScalingMode> for BridgeActor<E> {
             self.engine
                 .set_scaling_mode(handle, mode)
                 .await
-                .map_err(engine_failed)?;
+                .map_err(engine_error)?;
         }
         self.invalidate_operations();
         self.wallpaper_bundle(wallpaper_id)
@@ -3584,7 +4143,7 @@ impl<E: EngineFacade + Clone> Message<SetScalingFactor> for BridgeActor<E> {
             self.engine
                 .set_scaling_factor(handle, factor)
                 .await
-                .map_err(engine_failed)?;
+                .map_err(engine_error)?;
         }
         self.invalidate_operations();
         self.wallpaper_bundle(wallpaper_id)
@@ -3622,7 +4181,7 @@ impl<E: EngineFacade + Clone> Message<SetDisplayPosition> for BridgeActor<E> {
                 self.engine
                     .set_framing(handle, update.framing.to_scene())
                     .await
-                    .map_err(|error| BridgeError::engine(error.to_string()))?;
+                    .map_err(engine_error)?;
                 self.previewed_framing.remove(&handle);
             }
             return self.wallpaper_bundle(msg.wallpaper_id);
@@ -3653,7 +4212,7 @@ impl<E: EngineFacade + Clone> Message<SetDisplayPosition> for BridgeActor<E> {
             self.engine
                 .set_framing(handle, update.framing.to_scene())
                 .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
             self.previewed_framing.remove(&handle);
         }
         self.invalidate_operations();
@@ -3701,7 +4260,7 @@ impl<E: EngineFacade + Clone> Message<PreviewDisplayPosition> for BridgeActor<E>
         self.engine
             .preview_framing(handle, framing.to_scene())
             .await
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
+            .map_err(engine_error)?;
         self.previewed_framing.insert(handle);
         Ok(())
     }
@@ -3754,7 +4313,7 @@ impl<E: EngineFacade + Clone> Message<SetTargetFps> for BridgeActor<E> {
             self.engine
                 .set_fps(handle, self.live_target_fps(resolved))
                 .await
-                .map_err(|error| BridgeError::engine(error.to_string()))?;
+                .map_err(engine_error)?;
         }
         self.invalidate_operations();
         self.wallpaper_bundle(msg.wallpaper_id)
@@ -3840,9 +4399,12 @@ impl<E: EngineFacade + Clone> Message<EditEngineOption> for BridgeActor<E> {
             &msg.wallpaper_id,
             vec![BridgeEngineOptionEdit { option: msg.option, value: msg.value }],
         )?;
+        self.ensure_wallpaper_config_loaded(&msg.wallpaper_id)?;
+        let authored = self.state.project_models.get(&msg.wallpaper_id)
+            .and_then(|model| model.engine_option_defaults.clone());
         let draft = self.state.wallpaper_draft_mut(&msg.wallpaper_id)?;
         for (option, value) in &edits {
-            draft.edit_engine_option(*option, value);
+            draft.edit_engine_option(*option, value, authored.as_deref());
         }
         self.invalidate_operations();
         self.wallpaper_bundle(msg.wallpaper_id)
@@ -3868,6 +4430,7 @@ impl<E: EngineFacade + Clone> Message<RestoreEngineOptionDefault> for BridgeActo
                 msg.option
             )));
         }
+        self.ensure_wallpaper_config_loaded(&msg.wallpaper_id)?;
         self.state
             .wallpaper_draft_mut(&msg.wallpaper_id)?
             .restore_engine_option_default(option);
@@ -3890,6 +4453,7 @@ impl<E: EngineFacade + Clone> Message<RestoreAllEngineOptionDefaults> for Bridge
                 "only scene and video wallpapers have Wallpaper Engine options",
             ));
         }
+        self.ensure_wallpaper_config_loaded(&msg.wallpaper_id)?;
         self.state
             .wallpaper_draft_mut(&msg.wallpaper_id)?
             .restore_all_engine_option_defaults();

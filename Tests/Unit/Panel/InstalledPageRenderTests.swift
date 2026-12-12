@@ -171,16 +171,76 @@ final class InstalledPageRenderTests: PanelTestCase {
     named.close()
   }
 
+  func testTheLibraryViewsAndPlayKeepTheirPlacesInTheNarrowestColumnInEveryLanguage() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    try await prepare(panel)
+    let model = panel.controller.library
+    let night = try panel.collections.create(
+      name: "Wallpapers for a long night in the mountains", wallpaperIDs: ["item3", "item4"])
+    model.show(.collection(night.id))
+    // The narrowest page column: the smallest window with the inspector opened beside it, by choice.
+    let shell = panel.controller.shell
+    shell.windowWidthChanged(.compact)
+    shell.toggleInspector()
+    XCTAssertTrue(shell.isInspectorShown)
+    PanelLocale.shared.bind(to: panel.controller.appLanguage)
+    let controls = ["scope-all", "scope-favorites", "scope-collection", "scope-play", "scope-play-order"]
+    for language in AppLanguage.supported.map(\.tag) {
+      try panel.controller.appLanguage.set(language)
+      let size = Self.sizes[0]
+      let hosted = HostedPanel(panel, size: size)
+      try await hosted.settle(0.5)
+      hosted.layout(at: size)
+      try await hosted.settle(0.3)
+      assertFits(hosted, size, "views, \(language)")
+      let view = hosted.hosting.view
+      let bounds = hosted.window.convertToScreen(view.convert(view.bounds, to: nil))
+      var frames: [String: NSRect] = [:]
+      for identifier in controls {
+        let frame = try XCTUnwrap(element(identifier, in: view), "\(language): \(identifier)").frame
+        XCTAssertFalse(frame.isEmpty, "\(language): \(identifier) is drawn")
+        XCTAssertTrue(
+          bounds.insetBy(dx: -1, dy: -1).contains(frame), "\(language): \(identifier) inside the window")
+        for (other, placed) in frames {
+          XCTAssertFalse(
+            frame.insetBy(dx: 0.5, dy: 0.5).intersects(placed), "\(language): \(identifier) over \(other)")
+        }
+        frames[identifier] = frame
+      }
+      XCTAssertGreaterThanOrEqual(
+        frames["scope-collection"]?.width ?? 0, 96, "\(language): the collection keeps a readable name")
+      XCTAssertTrue(
+        element("scope-collection", in: view)?.help?.contains(night.name) == true,
+        "\(language): the collection's tooltip reads the whole name its chip may cut short")
+      if language != "en" {
+        XCTAssertNotEqual(
+          element("scope-all", in: view)?.label, "All wallpapers", "\(language): the chip follows the language")
+      }
+      hosted.close()
+    }
+  }
+
   func testEveryEmptyStateFitsTheNarrowestWindowInEveryLanguage() async throws {
     let panel = try makeController()
     defer { Task { await panel.shutdown() } }
     try await prepare(panel)
     let model = panel.controller.library
     PanelLocale.shared.bind(to: panel.controller.appLanguage)
+    let quiet = try panel.collections.create(name: "Quiet", wallpaperIDs: [])
     let states: [() -> Void] = [
       { model.setText("https://steamcommunity.com/sharedfiles/filedetails/?id=3632513108") },
       { model.setText("zzz") }, { model.setRequired("Customizable", true) },
       { model.setRequired("Customizable", false); model.setText("") },
+      {
+        model.show(.collection(quiet.id))
+        XCTAssertEqual(model.emptyState, .emptyCollection(name: "Quiet"))
+      },
+      {
+        panel.controller.favoriteIDs = []
+        model.show(.favorites)
+        XCTAssertEqual(model.emptyState, .emptyFavorites)
+      },
     ]
     for language in AppLanguage.supported.map(\.tag) {
       try panel.controller.appLanguage.set(language)
@@ -191,6 +251,7 @@ final class InstalledPageRenderTests: PanelTestCase {
         assertFits(hosted, Self.sizes[0], "empty, \(language)")
         hosted.close()
       }
+      // Clears the collection too, so the next language starts from every wallpaper.
       model.clearSearchAndFilters()
     }
     let empty = try makeController()
@@ -223,6 +284,8 @@ final class InstalledPageRenderTests: PanelTestCase {
     var identifier: String? { string("accessibilityIdentifier") }
     var role: String? { string("accessibilityRole") }
     var label: String? { string("accessibilityLabel") }
+    /// The tooltip, which SwiftUI also gives assistive apps.
+    var help: String? { string("accessibilityHelp") }
     var value: Any? {
       object.responds(to: NSSelectorFromString("accessibilityValue"))
         ? object.value(forKey: "accessibilityValue") : nil
@@ -251,6 +314,26 @@ final class InstalledPageRenderTests: PanelTestCase {
 
   private func element(_ identifier: String, in view: NSView) -> Element? {
     accessibilityElements(in: view).first { $0.identifier == identifier }
+  }
+
+  func testTheFirstReadOfTheLibraryIsSaidOnceByTheGrid() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    panel.show()
+    let model = panel.controller.library
+    XCTAssertEqual(model.emptyState, .loading, "the library has not been read yet")
+    let hosted = HostedPanel(panel, size: Self.sizes[0])
+    try await hosted.settle(0.3)
+    XCTAssertEqual(model.emptyState, .loading, "still being read while the page is looked at")
+    XCTAssertNotNil(
+      element("installed-empty", in: hosted.hosting.view), "the grid says the library is being read")
+    XCTAssertNil(
+      element("installed-summary", in: hosted.hosting.view), "the bar under the grid does not say it again")
+    XCTAssertEqual(
+      AccessibilityElement.systemProgressIndicators(in: hosted.hosting.view), [],
+      "the grid's ring stops in a hidden window and with Reduce Motion; a system spinner would not")
+    assertFits(hosted, Self.sizes[0], "loading")
+    hosted.close()
   }
 
   func testTheActivePillSaysActiveInTheCornerAndMovesPastTheCheckOnlyWhileItShows() async throws {
@@ -424,5 +507,121 @@ final class InstalledPageRenderTests: PanelTestCase {
         XCTAssertLessThanOrEqual(importing.height, 520)
       }
     }
+  }
+
+  func testSweepTipExposesGotItButtonAndHeaderReflectsScopeAndMultiSelect() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    try await prepare(panel)
+    let controller = panel.controller
+    let model = controller.library
+    XCTAssertFalse(controller.dragSelectLearned)
+    model.toggleSelecting()
+    XCTAssertTrue(model.showsSweepTip)
+
+    let footerHosting = NSHostingView(
+      rootView: InstalledFooter()
+        .environment(controller)
+        .panelTheme(theme: controller.theme, locale: PanelLocale.shared)
+        .frame(width: 760))
+    let footerWindow = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 760, height: 120), styleMask: [.borderless],
+      backing: .buffered, defer: true)
+    footerWindow.isReleasedWhenClosed = false
+    footerWindow.contentView = footerHosting
+    defer {
+      footerWindow.contentView = nil
+      footerWindow.close()
+    }
+    footerHosting.layoutSubtreeIfNeeded()
+    try await Task.sleep(for: .milliseconds(250))
+    footerHosting.layoutSubtreeIfNeeded()
+
+    let interactiveRoles: Set<String> = [
+      NSAccessibility.Role.button.rawValue, NSAccessibility.Role.link.rawValue,
+    ]
+    let footerElements = AccessibilityElement.everything(in: footerHosting)
+    XCTAssertTrue(
+      footerElements.contains { interactiveRoles.contains($0.role) && $0.text == L("Got it") },
+      "SweepTip must keep Got it reachable as an interactive element for VoiceOver")
+
+    // Leave selection mode, then select via selectAllVisible (⌘A): header must show Done and
+    // leave in one click, and Favorites scope must not light up the Filter badge.
+    model.toggleSelecting()
+    model.show(.favorites)
+    model.selectAllVisible()
+
+    let headerHosting = NSHostingView(
+      rootView: InstalledHeaderRow()
+        .environment(controller)
+        .panelTheme(theme: controller.theme, locale: PanelLocale.shared)
+        .frame(width: 760))
+    let headerWindow = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 760, height: 60), styleMask: [.borderless],
+      backing: .buffered, defer: true)
+    headerWindow.isReleasedWhenClosed = false
+    headerWindow.contentView = headerHosting
+    defer {
+      headerWindow.contentView = nil
+      headerWindow.close()
+    }
+    headerHosting.layoutSubtreeIfNeeded()
+    try await Task.sleep(for: .milliseconds(250))
+    headerHosting.layoutSubtreeIfNeeded()
+
+    let headerElements = AccessibilityElement.everything(in: headerHosting)
+    let selectButton = try XCTUnwrap(headerElements.first { $0.identifier == "installed-select" })
+    XCTAssertEqual(selectButton.label, L("Done"), "Select button switches to Done when tiles are ticked via ⌘A")
+    let filterButton = try XCTUnwrap(headerElements.first { $0.identifier == "installed-filter" })
+    XCTAssertEqual(filterButton.value, L("Collapsed"), "Favorites view scope alone does not show a Filter badge")
+
+    model.toggleSelecting()
+    headerHosting.layoutSubtreeIfNeeded()
+    try await Task.sleep(for: .milliseconds(200))
+    headerHosting.layoutSubtreeIfNeeded()
+    let resetSelect = try XCTUnwrap(
+      AccessibilityElement.everything(in: headerHosting).first { $0.identifier == "installed-select" })
+    XCTAssertEqual(resetSelect.label, L("Select"), "one click on Done clears selection and returns to Select")
+  }
+
+  func testScopeCollectionsCapsuleAndActiveFilterChipsFitNarrowColumnAndFollowSidebar() async throws {
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    try await prepare(panel)
+    let controller = panel.controller
+    let model = controller.library
+    _ = try panel.collections.create(name: "Night", wallpaperIDs: ["item1"])
+
+    let shell = controller.shell
+    shell.windowWidthChanged(.compact)
+    shell.toggleInspector()
+    shell.setFiltersShown(false)
+
+    // Favorites scope alone must not show ActiveFilterChipsBar; Collections dropdown stays visible.
+    model.show(.favorites)
+    let size = Self.sizes[0]
+    let hosted = HostedPanel(panel, size: size)
+    defer { hosted.close() }
+    try await hosted.settle(0.4)
+    hosted.layout(at: size)
+    assertFits(hosted, size, "scope collections dropdown + favorites without chips")
+    XCTAssertNotNil(element("scope-collections", in: hosted.hosting.view))
+    XCTAssertNil(
+      element("installed-active-filters", in: hosted.hosting.view),
+      "Favorites view scope alone does not show active filter chips")
+
+    // Adding narrowing filters while Filters sidebar is collapsed shows ActiveFilterChipsBar.
+    model.setChip("Anime", .required)
+    model.setIncluded("Web", false)
+    try await hosted.settle(0.4)
+    hosted.layout(at: size)
+    assertFits(hosted, size, "installed active filter chips beside open inspector")
+    XCTAssertNotNil(element("installed-active-filters", in: hosted.hosting.view))
+    XCTAssertNotNil(element("installed-active-filters-clear", in: hosted.hosting.view))
+
+    // Opening the Filters sidebar hides ActiveFilterChipsBar.
+    shell.setFiltersShown(true)
+    try await hosted.settle(0.3)
+    XCTAssertNil(element("installed-active-filters", in: hosted.hosting.view))
   }
 }

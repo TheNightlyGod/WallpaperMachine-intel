@@ -76,11 +76,21 @@ final class WallpaperPreviewSession {
     }
 
     func open(_ selection: Selection) {
+        prepare(selection, muted: true, paused: false)
+    }
+
+    func filesWereReplaced(wallpaperID: String) {
+        guard var selection, selection.wallpaperID == wallpaperID else { return }
+        selection.textOverrides = [:]
+        prepare(selection, muted: muted, paused: userPaused)
+    }
+
+    private func prepare(_ selection: Selection, muted: Bool, paused: Bool) {
         release()
         self.selection = selection
         title = ""
-        muted = true
-        userPaused = false
+        self.muted = muted
+        userPaused = paused
         phase = .loading
         onChange?()
         let ticket = generation
@@ -171,7 +181,7 @@ final class WallpaperPreviewSession {
             surface = created
             created.onReady = { [weak self] in self?.didBecomeReady(ticket: ticket) }
             created.onFailure = { [weak self] message in self?.fail(message, ticket: ticket) }
-            try created.setMuted(muted)
+            try created.setMuted(true)
             onSurface?(created.view)
             armDeadline(ticket: ticket)
             operation = Task { [weak self, weak created] in
@@ -180,6 +190,7 @@ final class WallpaperPreviewSession {
                     try await created.start()
                     guard ticket == generation else { return }
                     try created.setPaused(!visible || userPaused)
+                    if !muted { try created.setMuted(false) }
                     operation = nil
                 } catch is CancellationError {
                     if ticket == generation { fail(String(localized: "Preview loading was cancelled. Try again."), ticket: ticket) }

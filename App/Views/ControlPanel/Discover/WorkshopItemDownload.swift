@@ -72,6 +72,8 @@ struct WorkshopItemDownload: Equatable {
     let action: Action
     if item.isCollection {
       action = .openCollection
+    } else if request?.isQueued ?? (job?.isQueued == true) {
+      action = .inProgress(label: L("Waiting to download"), isQueued: true)
     } else if let request {
       action = request.isPaused ? .resume : .continueSetup
     } else if let job, job.isPaused, !job.isPending {
@@ -80,11 +82,8 @@ struct WorkshopItemDownload: Equatable {
       if job.prompt != nil || job.challenge != nil {
         action = .finishSignIn
       } else {
-        let label =
-          job.isQueued
-          ? L("Waiting to download")
-          : percent.map { L("Downloading \($0)%") } ?? L("Downloading")
-        action = .inProgress(label: label, isQueued: job.isQueued)
+        let label = percent.map { L("Downloading \($0)%") } ?? L("Downloading")
+        action = .inProgress(label: label, isQueued: false)
       }
     } else {
       action = .download(
@@ -99,12 +98,7 @@ struct WorkshopItemDownload: Equatable {
         job.transferProgress, includePercent: false, locale: locale)
       statusLine = transfer.isEmpty ? job.status : "\(job.status) · \(transfer)"
     }
-    var appliesOnArrival = false
-    if let request {
-      appliesOnArrival = request.appliesOnArrival
-    } else if let job, job.isPending {
-      appliesOnArrival = job.appliesOnArrival
-    }
+    let appliesOnArrival = request?.appliesOnArrival ?? (job?.isPending == true && job?.appliesOnArrival == true)
     var failure: String?
     if !isInstalled, let job, !job.isPending, job.hasError { failure = job.errorMessage }
     return WorkshopItemDownload(

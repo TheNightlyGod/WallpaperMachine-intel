@@ -69,6 +69,19 @@ final class DiagnosticsRedactorTests: XCTestCase {
         XCTAssertEqual(redact("password=alice"), "password=<redacted>")
     }
 
+    func testOlderSteamManifestLogPathsDoNotExportTheirRequestCodes() {
+        let text = """
+            Steam content server cdn.test failed for depot/42/manifest/123/5/987654321 (Steam's content server answered HTTP 503 for /depot/42/manifest/123/5/987654321)
+            Steam's content server answered HTTP 404 for /depot/42/chunk/456
+            """
+        let output = redactor().redact(text)
+        XCTAssertFalse(output.contains("987654321"))
+        XCTAssertTrue(output.contains("cdn.test"))
+        XCTAssertTrue(output.contains("HTTP 503"))
+        XCTAssertTrue(output.contains("depot/42/manifest/123/5/"))
+        XCTAssertTrue(output.contains("depot/42/chunk/456"))
+    }
+
     func testBetaIdentifierValueIsRedacted() {
         let redact = redactor().redact
         XCTAssertEqual(

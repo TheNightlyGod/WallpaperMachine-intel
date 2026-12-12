@@ -44,11 +44,46 @@ struct InspectorOptions: Equatable {
   /// the colour adjustments off, the filter strength with no filter): its value is saved, so
   /// Restore all defaults has to know of it.
   var engineHiddenModified = false
+  /// Optional per-wallpaper internal render scale override (`0.25...1.0`), nil when using the
+  /// global setting.
+  var renderScaleOverride: Float? = nil
+  /// Optional per-wallpaper scene quality override, nil when using the global setting.
+  var sceneQualityOverride: BridgeSceneQuality? = nil
+  /// Global preferred render scale from Performance settings.
+  var globalRenderScale: Float = 1.0
+  /// Global scene quality from Performance settings.
+  var globalSceneQuality: BridgeSceneQuality = .wallpaperEngineDefault
 
   /// Whether Apply changes and Revert have anything to act on.
   var hasChanges: Bool { isDirty || hasUnsentChanges }
   var canRevert: Bool { !isLocked && hasChanges }
   var canApply: Bool { !isLocked && hasChanges && isSupported }
+
+  /// Scenes and web pages honour internal render scale; videos do not.
+  var offersRenderScaleOverride: Bool {
+    isSupported && (kind == .projectScene || kind == .webpage)
+  }
+
+  /// Only scene wallpapers carry MSAA, shadows, volumetrics, reflections and post-processing.
+  var offersSceneQualityOverride: Bool {
+    isSupported && kind == .projectScene
+  }
+
+  /// Whether this wallpaper offers per-wallpaper quality overrides.
+  var offersQualityOverrides: Bool {
+    offersRenderScaleOverride || offersSceneQualityOverride
+  }
+
+  /// Whether at least one per-wallpaper quality override is active.
+  var hasQualityOverride: Bool {
+    renderScaleOverride != nil || sceneQualityOverride != nil
+  }
+
+  /// Effective render scale chosen for this wallpaper before battery/thermal clamping.
+  var chosenRenderScale: Float { renderScaleOverride ?? globalRenderScale }
+
+  /// Effective scene quality chosen for this wallpaper.
+  var chosenSceneQuality: BridgeSceneQuality { sceneQualityOverride ?? globalSceneQuality }
 
   /// Restore all defaults stages every default except chosen files and folders, which keep their
   /// own Clear. A modified value behind a hiding rule counts, though its row is not listed.
@@ -78,8 +113,8 @@ struct InspectorOptions: Equatable {
 // MARK: - Displays
 
 extension InspectorOptions {
-  /// One display's playback of this wallpaper. Enabled, Scaling mode and Frame rate are saved at
-  /// once; the Scale factor is a draft that waits for Apply changes.
+  /// One display's playback of this wallpaper. Scaling mode, Frame rate and the position are saved
+  /// at once; Enabled and the Scale factor are drafts that wait for Apply changes.
   struct DisplayRow: Equatable, Identifiable {
     let id: String
     let title: String
@@ -95,6 +130,9 @@ extension InspectorOptions {
     let isDrawnByNativePlayer: Bool
     /// The frame-rate ceiling in force, and what sets it, when it is below the saved frame rate.
     let frameRateLimit: FrameRateCeiling?
+    /// Its Enabled switch or its Scale factor differs from what is saved and waits for Apply
+    /// changes. The bridge says so for the display as a whole, not for each of the two.
+    let hasStagedChanges: Bool
   }
 
   /// Where the wallpaper sits on a display: fractions from 0 (left, top) to 1 (right, bottom) of

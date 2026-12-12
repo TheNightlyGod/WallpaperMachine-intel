@@ -39,6 +39,8 @@ TEST_ARTIFACTS = ARTIFACTS / "tests"
 # Full tool logs from scripts/build.py; the terminal only shows their failures.
 BUILD_ARTIFACTS = ARTIFACTS / "build"
 RENDERER_ARTIFACTS = ARTIFACTS / "renderer"
+# One folder per scripts/check_code_health.py run, each with its report.json.
+CODE_HEALTH_ARTIFACTS = ARTIFACTS / "code-health"
 
 
 def app_bundle(configuration="Debug"):

@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// The window toolbar: the app's name leading, the page tabs in the middle, and trailing the
-/// activity pills, the target display menu, the downloads button and the inspector toggle, in that
-/// order. A pill, the downloads button and the inspector toggle are in the toolbar only while they
+/// activity pills, the target display menu, Library's Workshop updates, downloads and the inspector
+/// toggle, in that order. The activity and update items are in the toolbar only while they
 /// have something to show; the target display menu is hidden on
 /// Settings. The pages' search field is in the page, not here (`PageSearchBar`).
 struct PanelToolbarContent: ToolbarContent {
@@ -26,6 +26,9 @@ struct PanelToolbarContent: ToolbarContent {
     }
     if controller.shell.selection != .settings {
       ToolbarItem(placement: .primaryAction) { TargetDisplayPicker() }
+    }
+    if WorkshopUpdatesToolbarButton.isActive(in: controller) {
+      ToolbarItem(placement: .primaryAction) { WorkshopUpdatesToolbarButton() }
     }
     if DownloadsToolbarButton.isActive(in: controller) {
       ToolbarItem(placement: .primaryAction) { DownloadsToolbarButton() }

@@ -3,6 +3,7 @@
 #include <string_view>
 #include <cstdint>
 #include <array>
+#include <functional>
 #include <vector>
 #include <memory>
 #include <span>
@@ -44,7 +45,12 @@ struct WPMdl {
     };
 
     struct Mesh {
-        std::string mat_json_file; // material the mesh is drawn with
+        std::string              mat_json_file; // default material (skin 0)
+        std::vector<std::string> alternate_materials;
+        const std::string& MaterialForSkin(int32_t skin) const {
+            if (skin <= 0 || static_cast<size_t>(skin) > alternate_materials.size()) return mat_json_file;
+            return alternate_materials[static_cast<size_t>(skin) - 1];
+        }
         // Flag words as they are stored in the file.
         uint32_t flag_a { 0 };
         bool     has_flag_a2_one { false };
@@ -159,10 +165,11 @@ public:
     static void AddPuppetShaderInfo(WPShaderInfo& info, const WPMdl& mdl);
     static void AddPuppetMatInfo(wpscene::WPMaterial& mat, const WPMdl& mdl, std::size_t mesh = 0);
 
-    static void GenMeshFromMdl(SceneMesh::Submesh& submesh, const WPMdl::Mesh& src);
-    static void GenMaskSubmeshFromMdl(SceneMesh::Submesh& submesh, const WPMdl::Mesh& src,
-                                      std::span<const uint32_t> part_indices);
-    static void GenPuppetMesh(SceneMesh& mesh, const WPMdl& mdl, bool include_masks = true);
+    static void GenMeshFromMdl(SceneMesh::Submesh& submesh, const WPMdl::Mesh& src,
+                               std::array<float, 2> picture_uv = { 1.0f, 1.0f });
+    enum class MaskDraw { Omit, Include };
+    static void GenPuppetMesh(SceneMesh& mesh, const WPMdl& mdl, MaskDraw masks = MaskDraw::Include,
+                              const std::function<std::array<float, 2>(uint32_t)>& uv_for_slot = {});
     /// The masks that clip mask `mask`, nearest first: its parent, the parent's parent...
     static std::vector<uint32_t> MaskChain(const WPMdl::Mesh& src, std::size_t mask);
     /// A texture channel mesh as the `puppettexturechannels` shader reads it: the position, moved

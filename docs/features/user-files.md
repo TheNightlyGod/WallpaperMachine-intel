@@ -180,7 +180,8 @@ The store, bridge, watcher and purge are covered by `Tests/Unit/UserAssets/`
 `WebWallpaperPropertyPayloadTests`, the inspector side by `PanelPropertyFilesTests`,
 `PanelPropertyRowsTests` and `InspectorFlowTests` in `Tests/Unit/Panel/`, the bridge contract by
 `Renderer/Bridge/src/tests/file_properties.rs`, and the lock-screen
-republication by `LockScreenWallpaperServiceTests`; the inventory is under
-[UserAssets](../testing/coverage.md#userassets). No test drives the real open panel,
+republication by `LockScreenWallpaperServiceTests`, `LockScreenStagingTests` and
+`LockScreenUserAssetsTests`; the inventory is under
+UserAssets. No test drives the real open panel,
 so choosing a file through it and a page reading the staged file in a desktop window
 need an authorized manual run.

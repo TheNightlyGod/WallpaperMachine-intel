@@ -9,7 +9,7 @@ import XCTest
 final class PixivBrowserModelTests: MediaPanelTestCase {
   /// pixiv with a daily ranking of three works over ten pages (301 and 303 admitted by the default
   /// rating, 302 not), a tag search of two, and the pages and images the page asks for.
-  private func fixture() throws -> PixivFixtureTransport {
+  private func fixture(fullPages: Bool = false) throws -> PixivFixtureTransport {
     let image = try PanelTestCase.gif(frames: 1, brightness: 0.6)
     return PixivFixtureTransport(respondingToSession: { url, session in
       if url.host == "i.pximg.net" { return image }
@@ -32,6 +32,12 @@ final class PixivBrowserModelTests: MediaPanelTestCase {
         throw PixivFixtures.forbidden
       }
       let page = items.first { $0.name == "p" }?.value.flatMap(Int.init) ?? 1
+      if fullPages {
+        return PixivFixtures.ranking(
+          (1...50).map {
+            PixivFixtures.rankingEntry(.init(id: (page - 1) * 50 + $0), rank: (page - 1) * 50 + $0)
+          }, page: page, total: 500)
+      }
       return PixivFixtures.ranking(
         [
           PixivFixtures.rankingEntry(.init(id: 301, pages: 2), rank: 1),
@@ -276,7 +282,7 @@ final class PixivBrowserModelTests: MediaPanelTestCase {
   // MARK: Paging
 
   func testATypedPageNumberIsRoundedHeldToThePagesAndOnlyAnotherPageLoads() async throws {
-    let transport = try fixture()
+    let transport = try fixture(fullPages: true)
     try await withPanel(pixivTransport: transport) { panel in
       let model = panel.controller.pixivBrowser
       try await openRanking(panel)
@@ -335,6 +341,9 @@ final class PixivBrowserModelTests: MediaPanelTestCase {
       let model = controller.pixivBrowser
       try await openRanking(panel)
       let work = try XCTUnwrap(panel.pixiv.works.first { $0.id == "301" })
+      // The double click acts on a work nobody selected first. Command-Return on a focused tile
+      // calls it too, but that key path is checked by hand (manual-smoke.md), not here.
+      XCTAssertNil(controller.pixivSelection, "nothing is selected before the double click")
 
       await model.doubleClick(work)?.value
       XCTAssertNotNil(panel.pixiv.downloads.download(for: "pixiv-301-p0"))
@@ -491,5 +500,62 @@ final class PixivBrowserModelTests: MediaPanelTestCase {
       PixivHeaderRow.signInStyle(forWidth: 450), .short, "a label stays where there is room")
     XCTAssertEqual(PixivHeaderRow.signInStyle(forWidth: 280), .hidden)
     XCTAssertEqual(PixivHeaderRow.signInStyle(forWidth: 0), .hidden)
+  }
+
+  func testSearchTagCommitsImmediatelyAndActiveFilterChipsMatchActiveFilters() async throws {
+    let transport = try fixture()
+    try await withPanel(pixivTransport: transport) { panel in
+      let model = panel.controller.pixivBrowser
+      try await openRanking(panel)
+
+      await model.searchTag("  sky  ").value
+      try await settle(panel)
+      XCTAssertEqual(panel.pixiv.query.text, "sky")
+      XCTAssertTrue(model.isSearchingTag("sky"))
+      XCTAssertTrue(model.isSearchingTag("SKY"))
+      XCTAssertFalse(model.isSearchingTag("ocean"))
+      XCTAssertTrue(transport.requests.contains { $0.path == "/ajax/search/illustrations/sky" })
+
+      XCTAssertTrue(model.activeFilterChips.isEmpty)
+      await model.choose(orientation: .landscape).value
+      await model.choose(minimumSize: .quadHD).value
+      await model.set(.questionable, isOn: true).value
+      await model.set(.everyone, isOn: false).value
+      await model.set(hidesAIGenerated: true).value
+      try await settle(panel)
+
+      let chips = model.activeFilterChips
+      XCTAssertEqual(chips.count, model.filterCount)
+      XCTAssertEqual(
+        chips.map(\.id),
+        ["orientation", "size", "rating-everyone", "rating-questionable", "hide-ai"])
+      XCTAssertEqual(chips.first { $0.id == "rating-everyone" }?.tone, .excluded)
+      XCTAssertEqual(chips.first { $0.id == "rating-questionable" }?.tone, .included)
+
+      chips.first { $0.id == "orientation" }?.onRemove()
+      try await waitFor { model.query.orientation == .any }
+      XCTAssertEqual(model.activeFilterChips.count, model.filterCount)
+    }
+  }
+
+  func testCopyLinkAndViewOnPixivUseAllowedArtworkURLs() async throws {
+    try await withPanel(pixivTransport: try fixture()) { panel in
+      let model = panel.controller.pixivBrowser
+      var opened: [URL] = []
+      var copied: [URL] = []
+      model.openURL = {
+        opened.append($0)
+        return true
+      }
+      model.copyURL = { copied.append($0) }
+      try await openRanking(panel)
+      let work = try XCTUnwrap(panel.pixiv.works.first { $0.id == "301" })
+
+      model.viewOnPixiv(work)
+      model.copyLink(for: work)
+      let expected = URL(string: "https://www.pixiv.net/artworks/301")
+      XCTAssertEqual(opened, [try XCTUnwrap(expected)])
+      XCTAssertEqual(copied, [try XCTUnwrap(expected)])
+    }
   }
 }

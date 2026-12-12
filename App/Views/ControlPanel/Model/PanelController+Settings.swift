@@ -67,9 +67,18 @@ extension PanelController {
   /// pointer rests on one, instead of every tile on screen playing. Applies to the grid at once.
   func setLibraryPreviewsOnHover(_ onHover: Bool) async throws {
     try await change {
-      defaults.set(onHover, forKey: PanelPreferences.libraryPreviewsOnHoverKey)
+      PanelPreferences.setLibraryPreviewsOnHover(onHover, in: defaults)
       refreshSystemReadings()
       library.previewModeChanged()
+    }
+  }
+
+  /// `carouselAnimatedPreviews`: whether the wallpaper carousel's focused card plays its animated
+  /// preview or keeps the sharpest still there is. The carousel reads it each time it opens.
+  func setCarouselAnimatedPreviews(_ plays: Bool) async throws {
+    try await change {
+      PanelPreferences.setCarouselAnimatedPreviews(plays, in: defaults)
+      refreshSystemReadings()
     }
   }
 
@@ -153,6 +162,21 @@ extension PanelController {
     }
   }
 
+  /// `switchTransitionStyle`: how the previous wallpaper's held picture leaves once the new one
+  /// has drawn.
+  func setSwitchTransitionStyle(_ style: SwitchTransitionStyle) async throws {
+    try await change { playback.switchTransitionStyle = style }
+  }
+
+  /// `switchTransitionDuration`: how long the switch transition lasts, in seconds, inside
+  /// `PlaybackPreferences.switchTransitionDurationRange` (`0.15`–`2.0` s).
+  func setSwitchTransitionDuration(_ duration: TimeInterval) async throws {
+    guard duration.isFinite, PlaybackPreferences.switchTransitionDurationRange.contains(duration) else {
+      throw InvalidControlValue()
+    }
+    try await change { playback.switchTransitionDuration = duration }
+  }
+
   /// `lockScreenEnabled` (experimental). Enabling it is refused while a display follows desktop Spaces,
   /// because the lock screen cannot show a different wallpaper per Space.
   func setLockScreenEnabled(_ enabled: Bool) async throws {
@@ -163,7 +187,7 @@ extension PanelController {
       if enabled,
         store.settingsSnapshot.displays.contains(where: {
           $0.isIndependent
-            && automations.configuration(for: $0.displayId).mode == .spaces
+            && automations.configuration(for: $0.displayId).usesSpaces
         })
       {
         throw WallpaperActionError(
@@ -182,6 +206,47 @@ extension PanelController {
         throw WallpaperActionError(message: L("Screen saver integration is unavailable."))
       }
       lock.setScreenSaverEnabled(enabled)
+    }
+  }
+
+  func setNativeWallpaperSource(_ id: String?, for kind: LockScreenState.Kind) async throws {
+    try await setNativeWallpaperSource(
+      id.map { .wallpaper($0) } ?? .sameAsDesktop, for: kind, displayUUID: nil)
+  }
+
+  func setNativeWallpaperSource(
+    _ choice: LockScreenSourceChoice, for kind: LockScreenState.Kind, displayUUID: String? = nil
+  ) async throws {
+    try await change {
+      guard let lock = store.lockScreenWallpaper else {
+        throw WallpaperActionError(
+          message: kind == .lockScreen
+            ? L("Lock Screen integration is unavailable.") : L("Screen saver integration is unavailable."))
+      }
+      switch choice {
+      case .sameAsDesktop:
+        break
+      case .wallpaper(let id):
+        if !automationTargets.wallpapers.contains(where: { $0.target.id == id }) {
+          throw InvalidControlValue()
+        }
+      case .playlist(let id):
+        if playlists.plan(id: id) == nil {
+          throw InvalidControlValue()
+        }
+      }
+      lock.setSource(choice, lockScreen: kind == .lockScreen, displayUUID: displayUUID)
+    }
+  }
+
+  func setNativeWallpaperUsesPerDisplay(_ enabled: Bool, for kind: LockScreenState.Kind) async throws {
+    try await change {
+      guard let lock = store.lockScreenWallpaper else {
+        throw WallpaperActionError(
+          message: kind == .lockScreen
+            ? L("Lock Screen integration is unavailable.") : L("Screen saver integration is unavailable."))
+      }
+      lock.setUsesPerDisplay(enabled, lockScreen: kind == .lockScreen)
     }
   }
 
@@ -212,13 +277,19 @@ extension PanelController {
     try await change { playback.playsOnlyOnActiveDisplay = only }
   }
 
+  /// `hidesWindowsForScreenTime`.
+  func setHidesWindowsForScreenTime(_ hides: Bool) async throws {
+    try await change { playback.hidesWindowsForScreenTime = hides }
+  }
+
   /// `otherAudioAction`.
   func setOtherAudioAction(_ action: OtherAudioAction) async throws {
     try await change { playback.otherAudioAction = action }
   }
 
   /// `otherAudioVolume`: the share of its own volume, in whole percent from 0 to 100
-  /// (`PlaybackPreferences.otherAudioVolumeRange`), each wallpaper keeps under Reduce volume.
+  /// (`PlaybackPreferences.otherAudioVolumeRange`), each wallpaper keeps under Reduce volume, for
+  /// other-app sound and a covered desktop alike.
   func setOtherAudioVolume(_ percent: Int) async throws {
     guard PlaybackPreferences.otherAudioVolumeRange.contains(percent) else {
       throw InvalidControlValue()
@@ -486,9 +557,9 @@ extension PanelController {
     try await change { playback.removeRule(id: id) }
   }
 
-  /// The application to add a rule for: what the `chooseApplication` seam answers, else the panel's sheet
-  /// (applications only, starting in /Applications, packages not opened).
-  private func chooseApplicationURL() async -> URL? {
+  /// The application to add a rule or shortcut for: what the `chooseApplication` seam answers,
+  /// else the panel's sheet (applications only, starting in /Applications, packages not opened).
+  func chooseApplicationURL() async -> URL? {
     if let chooseApplication { return await chooseApplication() }
     let panel = NSOpenPanel()
     panel.title = L("Choose App")

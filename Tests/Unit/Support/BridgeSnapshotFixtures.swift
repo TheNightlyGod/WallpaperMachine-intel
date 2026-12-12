@@ -38,7 +38,9 @@ enum BridgeSnapshotFixtures {
     mediaIntegrationEnabled: Bool = true,
     muted: Bool = false,
     volume: Float = 1,
-    engineOptions: BridgeEngineOptions? = nil
+    engineOptions: BridgeEngineOptions? = nil,
+    renderScaleOverride: Float? = nil,
+    sceneQualityOverride: BridgeSceneQuality? = nil
   ) -> BridgeWallpaperOptionsSnapshot {
     BridgeWallpaperOptionsSnapshot(
       wallpaperId: wallpaperId,
@@ -52,7 +54,9 @@ enum BridgeSnapshotFixtures {
       mediaIntegrationEnabled: mediaIntegrationEnabled,
       muted: muted,
       volume: volume,
-      engineOptions: engineOptions)
+      engineOptions: engineOptions,
+      renderScaleOverride: renderScaleOverride,
+      sceneQualityOverride: sceneQualityOverride)
   }
 
   /// Wallpaper Engine's per-wallpaper option values, at their defaults unless named.
@@ -67,10 +71,11 @@ enum BridgeSnapshotFixtures {
   }
 
   /// The rows the bridge reports for a scene with every option at its default, the
-  /// mouse-parallax switch included when `parallax` is set.
+  /// mouse-parallax switch included when `parallax` is set. The options in `staged` wait for
+  /// Apply changes.
   static func engineOptions(
     parallax: Bool = false, imageFilters: [String] = ["lutx32_amber", "k23_b"],
-    values: [BridgeEngineOptionId: BridgePropertyValue] = [:]
+    values: [BridgeEngineOptionId: BridgePropertyValue] = [:], staged: Set<BridgeEngineOptionId> = []
   ) -> BridgeEngineOptions {
     let slider = BridgeSliderMetadata(min: 0, max: 100, step: 1, precision: 0)
     var rows: [(BridgeEngineOptionId, BridgePropertyValue, BridgeSliderMetadata?)] = [
@@ -101,7 +106,7 @@ enum BridgeSnapshotFixtures {
           }
         return BridgeEngineOptionRow(
           id: id, value: value, defaultValue: defaultValue, slider: slider,
-          modified: value != defaultValue, enabled: enabled)
+          modified: value != defaultValue, enabled: enabled, staged: staged.contains(id))
       },
       imageFilters: imageFilters)
   }
@@ -142,7 +147,11 @@ enum BridgeSnapshotFixtures {
     qualityThrottle: [BridgeQualityThrottleCause] = [],
     effectiveFrameRateCap: UInt32? = nil,
     renderScaleSupported: Bool = true,
-    mutedWallpaperCount: UInt32 = 0
+    mutedWallpaperCount: UInt32 = 0,
+    audioResponseSensitivity: Float = 1,
+    audioResponseNoiseFloorDb: Float = -48,
+    audioResponseSmoothing: Float = 0,
+    audioResponseTargetApp: String? = nil
   ) -> BridgeSettingsSnapshot {
     BridgeSettingsSnapshot(
       displays: displays,
@@ -176,6 +185,10 @@ enum BridgeSnapshotFixtures {
       qualityThrottle: qualityThrottle,
       effectiveFrameRateCap: effectiveFrameRateCap,
       renderScaleSupported: renderScaleSupported,
-      mutedWallpaperCount: mutedWallpaperCount)
+      mutedWallpaperCount: mutedWallpaperCount,
+      audioResponseSensitivity: audioResponseSensitivity,
+      audioResponseNoiseFloorDb: audioResponseNoiseFloorDb,
+      audioResponseSmoothing: audioResponseSmoothing,
+      audioResponseTargetApp: audioResponseTargetApp)
   }
 }

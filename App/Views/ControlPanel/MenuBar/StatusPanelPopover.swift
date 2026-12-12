@@ -1,4 +1,6 @@
 import AppKit
+import Combine
+import QuartzCore
 import SwiftUI
 
 /// The popover the menu bar icon opens: `StatusPanelView` under the icon, transient, so a click
@@ -12,7 +14,10 @@ import SwiftUI
 @MainActor
 final class StatusPanelPopover: NSObject, NSPopoverDelegate {
   private weak var source: (any StatusPanelSource)?
+  private let reduceMotion: @MainActor () -> Bool
+  private let makePopover: @MainActor () -> NSPopover
   private var popover: NSPopover?
+  private var displayOptionsChanges: AnyCancellable?
   private(set) var controller: StatusPanelController?
   private var lastDisplayID: String?
   private var lastStrip: [String] = []
@@ -20,9 +25,32 @@ final class StatusPanelPopover: NSObject, NSPopoverDelegate {
   private var closedAt: TimeInterval?
   /// How soon after a close a click on the icon is the one that closed it rather than a new one.
   private static let closingClick: TimeInterval = 0.3
+  private static let entranceKey = "statusPanelEntrance"
+  /// Space reserved for the popover arrow and breathing room below the menu bar and above the Dock.
+  nonisolated static let verticalMargin: CGFloat = 48
+  /// Floor so the popover remains usable even on an unexpectedly small visible frame.
+  nonisolated static let minimumMaxHeight: CGFloat = 320
+  /// Fallback maximum height when no screen visible frame is available.
+  nonisolated static let defaultMaxHeight: CGFloat = 720
 
-  init(source: any StatusPanelSource) {
+  init(
+    source: any StatusPanelSource,
+    reduceMotion: @escaping @MainActor () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
+    makePopover: @escaping @MainActor () -> NSPopover = { NSPopover() }
+  ) {
     self.source = source
+    self.reduceMotion = reduceMotion
+    self.makePopover = makePopover
+  }
+
+  /// Maximum content height for a popover anchored on a screen with `visibleFrame`.
+  ///
+  /// `NSHostingController.sizingOptions = [.preferredContentSize]` sizes the popover to its
+  /// content; passing this cap lets `StatusPanelView` size naturally when it fits and scroll its
+  /// body above the pinned footer on shorter screens without ever collapsing.
+  nonisolated static func maxContentHeight(for visibleFrame: NSRect?) -> CGFloat {
+    guard let visibleFrame, visibleFrame.height > 0 else { return defaultMaxHeight }
+    return max(minimumMaxHeight, (visibleFrame.height - verticalMargin).rounded(.down))
   }
 
   var isShown: Bool { popover?.isShown ?? false }
@@ -46,14 +74,18 @@ final class StatusPanelPopover: NSObject, NSPopoverDelegate {
 
   private func show(from button: NSView) -> Bool {
     guard let source, popover == nil else { return false }
+    let screen = button.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
     let controller = StatusPanelController(
       source: source, display: lastDisplayID, previousStrip: lastStrip,
+      coverDisplayScale: screen?.backingScaleFactor ?? 2,
       dismiss: { [weak self] in self?.close() })
-    let hosting = NSHostingController(rootView: StatusPanelRoot(controller: controller))
+    let maxHeight = Self.maxContentHeight(for: screen?.visibleFrame)
+    let hosting = NSHostingController(
+      rootView: StatusPanelRoot(controller: controller, maxHeight: maxHeight))
     hosting.sizingOptions = [.preferredContentSize]
-    let popover = NSPopover()
+    let popover = makePopover()
     popover.behavior = .transient
-    popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    popover.animates = !reduceMotion()
     popover.delegate = self
     popover.contentViewController = hosting
     self.controller = controller
@@ -63,11 +95,38 @@ final class StatusPanelPopover: NSObject, NSPopoverDelegate {
     return true
   }
 
+  func popoverWillShow(_ notification: Notification) {
+    displayOptionsChanges = NSWorkspace.shared.notificationCenter
+      .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in self?.displayOptionsChanged() }
+    guard let popover, popover.animates, let view = popover.contentViewController?.view else { return }
+    view.wantsLayer = true
+    guard let layer = view.layer else { return }
+    let spring = CASpringAnimation(perceptualDuration: 0.28, bounce: 0.12)
+    spring.keyPath = "transform.translation.y"
+    spring.fromValue = (layer.superlayer?.isGeometryFlipped ?? view.isFlipped) ? -8 : 8
+    spring.toValue = 0
+    spring.isAdditive = true
+    spring.duration = spring.settlingDuration
+    layer.add(spring, forKey: Self.entranceKey)
+  }
+
+  private func displayOptionsChanged() {
+    guard let popover else { return }
+    popover.animates = !reduceMotion()
+    if !popover.animates {
+      popover.contentViewController?.view.layer?.removeAnimation(forKey: Self.entranceKey)
+    }
+  }
+
   func popoverWillClose(_ notification: Notification) {
     closedAt = ProcessInfo.processInfo.systemUptime
+    popover?.contentViewController?.view.layer?.removeAnimation(forKey: Self.entranceKey)
   }
 
   func popoverDidClose(_ notification: Notification) {
+    displayOptionsChanges = nil
     if let controller {
       lastDisplayID = controller.displayID
       lastStrip = controller.stripIDs

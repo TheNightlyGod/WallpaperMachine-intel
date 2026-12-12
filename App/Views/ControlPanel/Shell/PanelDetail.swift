@@ -7,12 +7,13 @@ struct PanelDetail: View {
   @Environment(PanelController.self) private var controller
   @Environment(\.panelTheme) private var theme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.panelIsVisible) private var isVisible
 
   /// The slide of the Filters sidebar and the inspector, close to a system sidebar's own.
   private static let columnSlide = Animation.smooth(duration: 0.32)
 
-  private var columnAnimation: Animation {
-    reduceMotion ? .easeOut(duration: 0.15) : Self.columnSlide
+  private var columnAnimation: Animation? {
+    isVisible && !reduceMotion ? Self.columnSlide : nil
   }
 
   var body: some View {
@@ -33,9 +34,10 @@ struct PanelDetail: View {
           // It slides out from the window's leading edge.
           FilterSidebar(selection: selection)
             .transition(
-              reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
+              reduceMotion ? .identity : .move(edge: .leading).combined(with: .opacity))
         }
         page(for: selection)
+          .animation(nil, value: selection)
           // One search bar at the top of every page, kept in place across them.
           .safeAreaInset(edge: .top, spacing: 0) { PageSearchBar(selection: selection) }
           .safeAreaInset(edge: .top, spacing: 0) { PanelBanners() }
@@ -48,13 +50,12 @@ struct PanelDetail: View {
           // leading one.
           InspectorColumn { inspector(for: selection) }
             .transition(
-              reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+              reduceMotion ? .identity : .move(edge: .trailing).combined(with: .opacity))
         }
       }
       .animation(columnAnimation, value: shell.areFiltersShown)
       .animation(columnAnimation, value: shell.isInspectorShown)
     }
-    .background { theme.surface.background.color.ignoresSafeArea() }
     // Under the first-run guide the bare title bar names nothing: the guide is what is on show.
     // The title names the window (the Window menu, Mission Control) but is not drawn in the
     // title bar, where the tabs already say which page is on show.

@@ -144,31 +144,87 @@ final class ScriptedCMSocket: SteamCMSocket, SteamCMSocketOpening, @unchecked Se
 }
 
 final class FakeSteamContentFetcher: SteamContentFetching, @unchecked Sendable {
+    /// What a content server does in place of serving what it holds.
+    enum Fault {
+        /// Refuses (403) every request whose query is not the CDN token named for its path.
+        case demandsToken(@Sendable (_ path: String) -> String)
+        /// Fails its next `times` requests with `status`, as a server in passing trouble does.
+        case fails(status: Int = 503, times: Int)
+        /// Answers every request for a manifest or for a chunk, whichever is named, with these
+        /// bytes in place of the content.
+        case sends(Data, inPlaceOf: String)
+        /// Never answers; a request ends when its task is cancelled, as `URLSession` ends one.
+        case stalls
+
+        /// A web page in place of the content, as a network that tampers with plain HTTP sends.
+        static func sendsAPage(for kind: String) -> Fault {
+            .sends(Data("<html>Blocked</html>".utf8), inPlaceOf: kind)
+        }
+
+        /// The status the server refuses `url` with, or nil when it answers.
+        func refusal(of url: URL) -> Int? {
+            switch self {
+            case .demandsToken(let token):
+                return url.query(percentEncoded: true) == token(String(url.path.dropFirst())) ? nil : 403
+            case .fails(let status, _):
+                return status
+            case .sends, .stalls:
+                return nil
+            }
+        }
+    }
+
     private let lock = NSLock()
-    private let failingHost: String?
     private var files: [String: Data] = [:]
-    private var requested: [(host: String, path: String)] = []
+    private var requested: [URL] = []
+    private var behaviors: [String: Fault]
 
     /// Every request to `failingHost` fails the way an unhealthy content server would.
     init(failingHost: String? = nil) {
-        self.failingHost = failingHost
+        behaviors = failingHost.map { [$0: .fails(times: .max)] } ?? [:]
     }
 
     func serve(_ path: String, _ data: Data) { lock.withLock { files[path] = data } }
 
-    var requests: [String] { lock.withLock { requested.map(\.path) } }
+    /// The fault of each host that has one, by host name.
+    var faults: [String: Fault] {
+        get { lock.withLock { behaviors } }
+        set { lock.withLock { behaviors = newValue } }
+    }
 
-    var hosts: [String] { lock.withLock { requested.map(\.host) } }
+    /// Every address asked for, in order.
+    var urls: [URL] { lock.withLock { requested } }
+
+    var requests: [String] { urls.map { String($0.path.dropFirst()) } }
+
+    var hosts: [String] { urls.map { $0.host() ?? "" } }
 
     func fetch(_ url: URL) async throws -> Data {
-        let path = String(url.path.dropFirst())
-        let host = url.host() ?? ""
-        let data = lock.withLock { () -> Data? in
-            requested.append((host, path))
-            return host == failingHost ? nil : files[path]
+        let (fault, data) = record(url)
+        if case .stalls? = fault {
+            try? await Task.sleep(for: .seconds(3600))
+            throw URLError(.cancelled)
         }
-        guard let data else { throw SteamContentClient.Failure.http(status: host == failingHost ? 503 : 404, url: url) }
+        if let status = fault?.refusal(of: url) { throw SteamContentClient.Failure.http(status: status, url: url) }
+        guard let data else { throw SteamContentClient.Failure.http(status: 404, url: url) }
         return data
+    }
+
+    /// Notes the request and returns the fault its host answers with, if any, and the bytes
+    /// the host has for it.
+    private func record(_ url: URL) -> (Fault?, Data?) {
+        lock.withLock {
+            requested.append(url)
+            let host = url.host() ?? ""
+            let fault = behaviors[host]
+            if case .fails(let status, let times)? = fault {
+                behaviors[host] = times > 1 ? .fails(status: status, times: times - 1) : nil
+            }
+            if case .sends(let data, let kind)? = fault, url.pathComponents.contains(kind) {
+                return (fault, data)
+            }
+            return (fault, files[String(url.path.dropFirst())])
+        }
     }
 }
 
@@ -197,5 +253,56 @@ enum SteamTestToken {
 
     static func token(steamID: UInt64 = 76_561_198_000_000_001) -> SteamRefreshToken {
         try! SteamRefreshToken(jwt(steamID: steamID), accountName: "tester")
+    }
+}
+
+/// The depot the scripted Steam serves, with its key and its manifests in Steam's sectioned format.
+enum SteamTestDepot {
+    static let key = Data((0..<32).map { UInt8($0) })
+    static let iv = Data((100..<116).map { UInt8($0) })
+    static let appID: UInt32 = 431_960
+    static let manifestID: UInt64 = 6_161_419_052_622_875_408
+
+    /// A depot manifest. `chunks[i]` lists each chunk of file `i` with its offset, and
+    /// `paddedTo` makes the manifest that many bytes in all.
+    static func manifest(names: [String], encrypted: Bool, chunks: [[(Data, UInt64)]],
+                         sizes: [UInt64]? = nil, flags: [UInt32]? = nil, paddedTo total: Int? = nil) throws -> Data {
+        var payload = SteamProto.Writer()
+        for (index, name) in names.enumerated() {
+            var mapping = SteamProto.Writer()
+            let stored = encrypted
+                ? try SteamDepotCrypto.encrypt(Data(name.utf8) + Data([0]), key: key, iv: iv).base64EncodedString()
+                : name
+            mapping.string(1, stored)
+            mapping.varint(2, sizes?[index] ?? 0)
+            mapping.varint(3, UInt64(flags?[index] ?? 0))
+            for (data, offset) in chunks[index] {
+                var chunk = SteamProto.Writer()
+                chunk.bytes(1, SteamDepotCrypto.sha1(data))
+                chunk.varint(3, offset)
+                chunk.varint(4, UInt64(data.count))
+                chunk.varint(5, UInt64(data.count))
+                mapping.message(6, chunk)
+            }
+            payload.message(1, mapping)
+        }
+        var metadata = SteamProto.Writer()
+        metadata.varint(1, UInt64(appID))
+        metadata.varint(2, manifestID)
+        metadata.bool(4, encrypted)
+        var sections = [(SteamDepotManifest.payloadMagic, payload.data), (SteamDepotManifest.metadataMagic, metadata.data)]
+        if let total {
+            // Steam signs a manifest in a section of its own, which the app does not read.
+            let size = sections.reduce(4) { $0 + 8 + $1.1.count }
+            sections.append((SteamDepotManifest.signatureMagic, Data(count: total - size - 8)))
+        }
+        var data = Data()
+        for (magic, section) in sections {
+            withUnsafeBytes(of: magic.littleEndian) { data.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt32(section.count).littleEndian) { data.append(contentsOf: $0) }
+            data.append(section)
+        }
+        withUnsafeBytes(of: SteamDepotManifest.endMagic.littleEndian) { data.append(contentsOf: $0) }
+        return data
     }
 }

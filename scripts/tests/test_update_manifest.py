@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import platform
 import sys
 import tempfile
 import unittest
@@ -54,16 +55,18 @@ class UpdateManifestTests(unittest.TestCase):
 
     def test_verified_metadata_is_digest_bound_and_additive(self):
         metadata = self.root / "metadata.json"
+        arch = platform.machine()
+        wrong_arch = "arm64" if arch == "x86_64" else "x86_64"
         facts = {"version": "1.4.0", "image": self.image.name,
                  "size": self.image.stat().st_size, "sha256": hashlib.sha256(self.image.read_bytes()).hexdigest(),
-                 "bundle_identifier": "app.wallpapermachine", "minimum_system_version": "15.0", "architectures": ["arm64"]}
+                 "bundle_identifier": "app.wallpapermachine", "minimum_system_version": "15.0", "architectures": [arch]}
         metadata.write_text(json.dumps(facts))
         content = update_manifest.manifest("v1.4.0", "owner/app", self.notes, self.image, metadata=metadata)
         self.assertEqual(content["minimum_system_version"], "15.0")
-        self.assertEqual(content["architectures"], ["arm64"])
+        self.assertEqual(content["architectures"], [arch])
         self.assertEqual(content["tag_name"], "v1.4.0")
         for key, bad in [("sha256", "wrong"), ("version", "1.4.1"), ("minimum_system_version", "new"),
-                         ("architectures", ["x86_64"]), ("bundle_identifier", "foreign.app")]:
+                         ("architectures", [wrong_arch]), ("bundle_identifier", "foreign.app")]:
             with self.subTest(key=key):
                 metadata.write_text(json.dumps({**facts, key: bad}))
                 with self.assertRaises(update_manifest.ManifestError):

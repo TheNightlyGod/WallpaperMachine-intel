@@ -12,6 +12,12 @@ final class SettingsRecordingBridge: LayoutSnapshotBridge {
     var targetFps: UInt32
   }
 
+  struct AudioResponseTuningCall: Equatable {
+    var sensitivity: Float
+    var noiseFloorDb: Float
+    var smoothing: Float
+  }
+
   var batteryProfileCalls: [Profile] = []
   var sceneOptimizationCalls: [Bool] = []
   var sceneOnDemandCalls: [Bool] = []
@@ -21,6 +27,8 @@ final class SettingsRecordingBridge: LayoutSnapshotBridge {
   var sceneResolutionCalls: [String] = []
   var sceneQualityCalls: [BridgeSceneQuality] = []
   var verboseLoggingCalls: [Bool] = []
+  var audioResponseTuningCalls: [AudioResponseTuningCall] = []
+  var audioResponseTargetAppCalls: [String?] = []
   /// Counted off the main actor: the store reads these synchronously.
   let clearShaderCacheCalls = SettingsCallCounter()
   let clearLogsCalls = SettingsCallCounter()
@@ -84,6 +92,26 @@ final class SettingsRecordingBridge: LayoutSnapshotBridge {
 
   override func setVerboseLogging(enabled: Bool) async throws -> BridgeSnapshotBundle {
     try await record({ $0.verboseLoggingCalls.append(enabled) }) { $0.verboseLogging = enabled }
+  }
+
+  override func setAudioResponseTuning(
+    sensitivity: Float, noiseFloorDb: Float, smoothing: Float
+  ) async throws -> BridgeSnapshotBundle {
+    try await record({
+      $0.audioResponseTuningCalls.append(
+        AudioResponseTuningCall(
+          sensitivity: sensitivity, noiseFloorDb: noiseFloorDb, smoothing: smoothing))
+    }) {
+      $0.audioResponseSensitivity = sensitivity
+      $0.audioResponseNoiseFloorDb = noiseFloorDb
+      $0.audioResponseSmoothing = smoothing
+    }
+  }
+
+  override func setAudioResponseTargetApp(bundleId: String?) async throws -> BridgeSnapshotBundle {
+    try await record({ $0.audioResponseTargetAppCalls.append(bundleId) }) {
+      $0.audioResponseTargetApp = bundleId
+    }
   }
 
   override func clearShaderCache() async throws -> BridgeSettingsSnapshot {
@@ -171,14 +199,11 @@ final class SettingsCallCounter: @unchecked Sendable {
 }
 
 extension PanelFixture {
-  /// A controller over this fixture's stores with a stand-in updater and/or energy monitor, which
-  /// the fixture's own `buildController()` has no seam for. Not started.
-  func buildSettingsController(
-    updater: AppUpdateStore? = nil, energyUsage: EnergyUsageMonitor? = nil
-  ) -> PanelController {
+  /// A controller over this fixture's stores with a stand-in energy monitor. Not started.
+  func buildSettingsController(energyUsage: EnergyUsageMonitor) -> PanelController {
     let language = AppLanguageStore.english()
     return PanelController(
-      store: store, navigation: navigation, workshop: workshop, pixiv: pixiv, updater: updater,
+      store: store, navigation: navigation, workshop: workshop, pixiv: pixiv,
       presentation: presentation, theme: theme, defaults: defaults, dialogs: dialogs,
       energyUsage: energyUsage, appLanguage: language,
       playback: PlaybackPreferences(defaults: defaults), playlists: playlists,

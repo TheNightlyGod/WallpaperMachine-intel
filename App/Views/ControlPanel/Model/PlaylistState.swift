@@ -9,9 +9,9 @@ struct PlaylistState: Equatable, Sendable {
   let nextChange: Date?
   /// While a change that fell due waits for the video on screen to finish: when it is made anyway.
   var clipWaitLimit: Date? = nil
-  /// The playlist waits because the user removed this display's wallpaper, until a wallpaper is put
-  /// on it or the playlist is resumed.
-  let isHeld: Bool
+  /// Why the playlist waits, either for an explicit resume or for a cleared display to be filled.
+  let hold: PlaylistStore.Hold?
+  var isHeld: Bool { hold != nil }
   /// Wallpapers a rotation skips for a while because they failed to load, by id.
   let skipped: [SkippedWallpaper]
   /// How many wallpapers of the display's own list are still in the library, the count the
@@ -19,6 +19,8 @@ struct PlaylistState: Equatable, Sendable {
   let listedCount: Int
   /// The Wallpapers menu's selection.
   let source: PlaylistSourceChoice
+  /// How many installed playable wallpapers currently match the Smart Playlist query.
+  var smartCandidateCount: Int = 0
 
   struct SkippedWallpaper: Identifiable, Equatable, Sendable {
     let id: String
@@ -41,6 +43,7 @@ struct PlaylistState: Equatable, Sendable {
     case .favorites: L("Favorites")
     case .list: L("This display’s list (\(listedCount))")
     case .collection(let id): collections.first { $0.id == id }?.name ?? L("A collection that no longer exists")
+    case .smart: L("Smart playlist")
     case .missingCollection: L("A collection that no longer exists")
     }
   }

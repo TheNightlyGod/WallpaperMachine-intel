@@ -42,6 +42,10 @@ final class WallpaperSpaceReplicaWindow: NSWindow, WallpaperSpaceReplicaSurface 
         order(.below, relativeTo: window)
     }
 
+    func setHidden(_ hidden: Bool) {
+        if hidden { orderOut(nil) }
+    }
+
     override func close() {
         orderOut(nil)
         picture.contents = nil

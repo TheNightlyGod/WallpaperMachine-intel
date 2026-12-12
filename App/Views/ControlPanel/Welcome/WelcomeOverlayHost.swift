@@ -30,7 +30,7 @@ struct WelcomeOverlayHost: View {
     .onChange(of: isOpen, initial: true) { _, isOpen in
       if isOpen { model.open() } else { model.close() }
     }
-    // A closing window takes the held password with it.
+    // A closing window ends the guide's state.
     .onDisappear { model.close() }
     // The Start page's Import wallpapers waits for the window to show Installed. The page change
     // reaches the root's `onChange` in this update or an earlier one, where it closes the popovers
@@ -51,14 +51,15 @@ struct WelcomeOverlayHost: View {
   }
 }
 
-/// The one-time prompts, one at a time: after the first downloaded wallpaper, star the project or
-/// become a supporter; later, a GitHub star; for someone who finished the guide before it offered
-/// the switch, whether to send performance data; on a Mac playing a wallpaper on battery with
-/// nothing chosen to save it, how to save battery; for someone signed in to Steam who never met the
-/// import, importing their subscriptions; later still, MMFoundation's Discord. Links open only when
+/// The panel's prompts, one at a time: a day after the first downloaded wallpaper is applied, star
+/// the project or sponsor MMFoundation; later, a GitHub star; for someone who finished the guide
+/// before it offered the switch, whether to send performance data; on a Mac playing a wallpaper on
+/// battery with nothing chosen to save it, how to save battery; for someone signed in to Steam who
+/// never met the import, importing their subscriptions; later still, MMFoundation's Discord; and
+/// after a month of use, whether to sponsor MMFoundation on Open Collective. Links open only when
 /// chosen; nothing is starred, paid or joined by opening one, and no setting changes without a
-/// click on it. **Not now** (**Keep running** in the battery question), the close button and
-/// Escape all just leave.
+/// click on it. **Not now** (**Keep running** in the battery question; **Remind me later** in the
+/// sponsor prompt, alongside **Don’t ask again**), the close button and Escape all just leave.
 struct SupportPromptSheet: View {
   let presenter: SupportPromptPresenter
 
@@ -109,12 +110,20 @@ struct SupportPromptSheet: View {
           }
           .buttonStyle(.link)
           .disabled(presenter.isChoosing)
+        } else if prompt == .sponsor {
+          Button {
+            choose(.dontAskAgain)
+          } label: {
+            Text("Don’t ask again")
+          }
+          .buttonStyle(.welcomeQuiet)
+          .disabled(presenter.isChoosing)
         }
         Spacer(minLength: 0)
-        // The battery question's way out is a choice too: keep things as they are. Like Not now,
-        // it changes nothing and spends the question.
+        // The battery question's way out is a choice too: keep things as they are. In the sponsor
+        // prompt, leaving defers the reminder instead of dismissing it for good.
         Button(action: { presenter.dismiss() }) {
-          prompt == .battery ? Text("Keep running") : Text("Not now")
+          dismissLabel(prompt)
         }
         .buttonStyle(.welcomeCapsule)
         .keyboardShortcut(.cancelAction)
@@ -127,6 +136,14 @@ struct SupportPromptSheet: View {
     .onAppear { presenter.sheetDidAppear() }
   }
 
+  private func dismissLabel(_ prompt: SupportPromptStore.Prompt) -> Text {
+    switch prompt {
+    case .battery: Text("Keep running")
+    case .sponsor: Text("Remind me later")
+    default: Text("Not now")
+    }
+  }
+
   private func title(_ prompt: SupportPromptStore.Prompt) -> Text {
     switch prompt {
     case .support: Text("Feeling good?")
@@ -135,15 +152,15 @@ struct SupportPromptSheet: View {
     case .battery: Text("Save battery when your Mac is unplugged?")
     case .subscriptions: Text("Import your Steam subscriptions?")
     case .discord: Text("Join us on Discord?")
+    case .sponsor: Text("Support WallpaperMachine?")
     }
   }
 
   private func lead(_ prompt: SupportPromptStore.Prompt) -> Text {
     switch prompt {
     case .support:
-      Text(
-        "Your first downloaded wallpaper is up and running. Enjoying WallpaperMachine? You can help it grow."
-      )
+      // A day or more after the apply that earned it, so it does not speak of that apply.
+      Text("If you like the wallpapers you downloaded, you can help WallpaperMachine grow.")
     case .star: Text("A star on GitHub helps other Mac users find it.")
     case .telemetry:
       Text(
@@ -159,6 +176,10 @@ struct SupportPromptSheet: View {
     case .discord:
       Text(
         "MMFoundation, which makes WallpaperMachine, has a Discord server. Talk with the people who build it and with other users, ask questions and share ideas."
+      )
+    case .sponsor:
+      Text(
+        "WallpaperMachine is free and open source. If you’ve been enjoying it, consider sponsoring MMFoundation on Open Collective—every contribution and expense is public."
       )
     }
   }
@@ -219,6 +240,12 @@ struct SupportPromptSheet: View {
         symbol: "bubble.left.and.bubble.right", color: .indigo, title: Text("Join Discord"),
         note: Text("Opens the invite to MMFoundation’s server."), trailingSymbol: "arrow.up.right"
       ) { choose(.joinDiscord) }
+    case .sponsor:
+      WelcomeActionRow(
+        symbol: "heart", color: theme.surface.heart.color, title: Text("Sponsor on Open Collective"),
+        note: Text("Give to MMFoundation, which makes WallpaperMachine."),
+        trailingSymbol: "arrow.up.right"
+      ) { choose(.sponsor) }
     }
   }
 

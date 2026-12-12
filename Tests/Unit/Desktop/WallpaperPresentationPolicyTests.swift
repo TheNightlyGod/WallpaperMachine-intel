@@ -2,6 +2,13 @@ import AppKit
 import XCTest
 @testable import WallpaperMachine
 
+private struct PolicyWindow: WallpaperPresentationWindow {
+    let wallpaperDisplayID: UInt32?
+    var occlusionState: NSWindow.OcclusionState = []
+    var isVisible = true
+    var isOnActiveSpace = false
+}
+
 @MainActor
 private final class PolicyProbe {
     /// Global decisions delivered to the bridge.
@@ -11,6 +18,9 @@ private final class PolicyProbe {
     var surfaces: [WallpaperSurfaceVisibility] = [
         WallpaperSurfaceVisibility(displayID: 1, isVisible: true)
     ]
+    var windows: [PolicyWindow] = []
+    var windowReads = 0
+    var probeOcclusion: [UInt32: NSWindow.OcclusionState] = [:]
     var sessionLocked = false
     /// False while fast user switching has another session on the screens.
     var onConsole = true
@@ -80,6 +90,34 @@ final class WallpaperPresentationPolicyTests: XCTestCase {
                 completion(.success(()))
             }
         )
+    }
+
+    private func makeWindowPolicy(_ probe: PolicyProbe, spaces: WallpaperSpaceMonitor) -> WallpaperPresentationPolicy {
+        WallpaperPresentationPolicy(
+            workspaceCenter: workspaceCenter,
+            lockCenter: lockCenter,
+            windows: {
+                probe.windowReads += 1
+                return probe.windows
+            },
+            probeOcclusion: { probe.probeOcclusion[$0] },
+            spaceTopology: { spaces.displays },
+            sessionState: { .init(locked: false, onConsole: true) },
+            desktopCoveredAction: { probe.coveredAction },
+            coveredDisplays: { probe.covered },
+            nonDesktopDisplays: { spaces.nonDesktopDisplayIDs },
+            screenLayout: { [] },
+            occlusionSettleDelay: .zero,
+            applyGlobal: { _, completion in completion(.success(())) },
+            applyDisplay: { display, suspended, completion in
+                probe.appliedDisplays.append((display, suspended))
+                completion(.success(()))
+            }
+        )
+    }
+
+    private func desktop(_ id: String, active: Bool = true) -> WallpaperDisplaySpaces {
+        .init(displayUUID: id, spaces: [.init(id: id, number: 1)], current: active ? id : nil)
     }
 
     func testDisplaySleepSuspendsGloballyAndWakeResumes() {
@@ -262,6 +300,32 @@ final class WallpaperPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(probe.applied, [true, false])
     }
 
+    /// Displays asleep and a locked session are reported as they come and go, once each, so the
+    /// menu bar's energy figure stops while nobody can see it and comes back after.
+    func testAttendanceChangesAreReportedOnceEach() {
+        let probe = PolicyProbe()
+        let policy = makePolicy(probe)
+        var seen: [Bool] = []
+        policy.onAttendanceChanged = { seen.append(policy.isUnattended) }
+        policy.start()
+        defer { policy.stop() }
+        XCTAssertTrue(seen.isEmpty, "someone at the Mac is the starting point")
+
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        policy.evaluate()
+        XCTAssertEqual(seen, [true])
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        XCTAssertEqual(seen, [true, false])
+
+        probe.sessionLocked = true
+        lockCenter.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        policy.evaluate()
+        XCTAssertEqual(seen, [true, false, true])
+        probe.sessionLocked = false
+        lockCenter.post(name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        XCTAssertEqual(seen, [true, false, true, false])
+    }
+
     /// The unlock is reported once, after the decision it causes was made, however many
     /// evaluations follow.
     func testUnlockIsReportedOnceWhenTheLockClears() {
@@ -377,6 +441,144 @@ final class WallpaperPresentationPolicyTests: XCTestCase {
         XCTAssertTrue(probe.appliedDisplays.isEmpty, "Mission Control passes must never reach the engine")
         XCTAssertFalse(policy.isSuspended)
         XCTAssertTrue(policy.suspendedDisplayIDs.isEmpty)
+    }
+
+    func testSpaceArrivalRechecksWhenTheActiveSpaceBitLagsOcclusion() async {
+        var topology = ["1": desktop("a", active: false), "2": desktop("b")]
+        let spaces = WallpaperSpaceMonitor(provider: { topology }, workspaceCenter: workspaceCenter,
+            displayConfiguration: { .init(displays: []) })
+        spaces.start()
+        defer { spaces.stop() }
+        let probe = PolicyProbe()
+        probe.coveredAction = .reduceVolume
+        probe.windows = [.init(wallpaperDisplayID: 1), .init(wallpaperDisplayID: 2, occlusionState: .visible)]
+        probe.probeOcclusion = [1: .visible]
+        let policy = makeWindowPolicy(probe, spaces: spaces)
+        let resumed = expectation(description: "The bounded Space recheck resumes the exposed display")
+        policy.onResumed = { resumed.fulfill() }
+        policy.start()
+        defer { policy.stop() }
+        XCTAssertEqual(probe.displayDecisions(for: 1), [true])
+
+        // The topology arrives first. Both occlusion bits stay as they were, and the active
+        // Space bit changes silently, so the Space notification is the only event.
+        topology["1"] = desktop("a")
+        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        XCTAssertEqual(probe.displayDecisions(for: 1), [true])
+        probe.windows[0].isOnActiveSpace = true
+        await fulfillment(of: [resumed], timeout: 2)
+        XCTAssertEqual(probe.displayDecisions(for: 1), [true, false])
+        XCTAssertEqual(probe.displayDecisions(for: 2), [])
+
+        probe.probeOcclusion[1] = []
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+        XCTAssertEqual(probe.displayDecisions(for: 1), [true, false, true])
+    }
+
+    func testSpaceRechecksResumeAWindowThatTemporarilyHasNoScreen() async throws {
+        var topology = ["1": desktop("a", active: false)]
+        let spaces = WallpaperSpaceMonitor(provider: { topology }, workspaceCenter: workspaceCenter,
+            displayConfiguration: { .init(displays: []) })
+        spaces.start()
+        defer { spaces.stop() }
+        let probe = PolicyProbe()
+        probe.windows = [.init(wallpaperDisplayID: 1)]
+        let policy = makeWindowPolicy(probe, spaces: spaces)
+        policy.start()
+        defer { policy.stop() }
+        XCTAssertEqual(probe.displayDecisions(for: 1), [true])
+
+        probe.windows = [.init(wallpaperDisplayID: nil)]
+        topology["1"] = desktop("a")
+        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(200))
+        probe.windows = [.init(wallpaperDisplayID: 1, occlusionState: .visible)]
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertEqual(probe.displayDecisions(for: 1), [true, false])
+    }
+
+    func testSpaceRechecksKeepCoveredAndUnorderedWindowsSuspended() async throws {
+        var topology = ["1": desktop("a", active: false), "2": desktop("b", active: false)]
+        let spaces = WallpaperSpaceMonitor(provider: { topology }, workspaceCenter: workspaceCenter,
+            displayConfiguration: { .init(displays: []) })
+        spaces.start()
+        defer { spaces.stop() }
+        let probe = PolicyProbe()
+        probe.coveredAction = .reduceVolume
+        probe.windows = [
+            .init(wallpaperDisplayID: 1, isOnActiveSpace: true),
+            .init(wallpaperDisplayID: 2, isVisible: false, isOnActiveSpace: true),
+        ]
+        probe.probeOcclusion = [1: [], 2: .visible]
+        let policy = makeWindowPolicy(probe, spaces: spaces)
+        policy.start()
+        defer { policy.stop() }
+
+        topology = ["1": desktop("a"), "2": desktop("b")]
+        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        let readsAfterArrival = probe.windowReads
+        try await Task.sleep(for: .milliseconds(650))
+        XCTAssertEqual(probe.windowReads - readsAfterArrival, 2)
+        XCTAssertEqual(probe.displayDecisions(for: 1), [true])
+        XCTAssertEqual(probe.displayDecisions(for: 2), [true])
+    }
+
+    func testSpaceRechecksWithoutProbesRequirePositiveWallpaperOcclusion() async throws {
+        var topology = ["1": desktop("a", active: false), "2": desktop("b", active: false)]
+        let spaces = WallpaperSpaceMonitor(provider: { topology }, workspaceCenter: workspaceCenter,
+            displayConfiguration: { .init(displays: []) })
+        spaces.start()
+        defer { spaces.stop() }
+        let probe = PolicyProbe()
+        probe.coveredAction = .keepRunning
+        probe.windows = [
+            .init(wallpaperDisplayID: 1, isOnActiveSpace: true),
+            .init(wallpaperDisplayID: 2),
+        ]
+        let policy = makeWindowPolicy(probe, spaces: spaces)
+        let resumed = expectation(description: "The recheck notices positive wallpaper occlusion without a probe")
+        policy.onResumed = { resumed.fulfill() }
+        policy.start()
+        defer { policy.stop() }
+
+        topology = ["1": desktop("a"), "2": desktop("b")]
+        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        XCTAssertEqual(probe.displayDecisions(for: 1), [true])
+        XCTAssertEqual(probe.displayDecisions(for: 2), [true])
+        // A positive occlusion bit suffices even if isOnActiveSpace is still false.
+        probe.windows[1].occlusionState = .visible
+        await fulfillment(of: [resumed], timeout: 2)
+        XCTAssertEqual(probe.displayDecisions(for: 1), [true])
+        XCTAssertEqual(probe.displayDecisions(for: 2), [true, false])
+    }
+
+    func testSpaceRechecksAreCancelledByNewSpaceOrStop() async throws {
+        var topology = ["1": desktop("a", active: false)]
+        let spaces = WallpaperSpaceMonitor(provider: { topology }, workspaceCenter: workspaceCenter,
+            displayConfiguration: { .init(displays: []) })
+        spaces.start()
+        defer { spaces.stop() }
+        let probe = PolicyProbe()
+        probe.windows = [.init(wallpaperDisplayID: 1)]
+        let policy = makeWindowPolicy(probe, spaces: spaces)
+        policy.start()
+        defer { policy.stop() }
+
+        topology["1"] = desktop("a")
+        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        topology["1"] = desktop("a", active: false)
+        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        let readsAfterReplacement = probe.windowReads
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(probe.windowReads, readsAfterReplacement)
+
+        topology["1"] = desktop("a")
+        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        policy.stop()
+        policy.start()
+        let readsAfterRestart = probe.windowReads
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(probe.windowReads, readsAfterRestart)
     }
 
     // MARK: - Full-screen Spaces
@@ -1455,5 +1657,130 @@ final class WallpaperPresentationPolicyTests: XCTestCase {
 
         XCTAssertEqual(probe.applied.last, false, "teardown still resumes the engine")
         XCTAssertEqual(resumes, 0, "but it is not the wallpaper presenting again for a wake to be checked")
+    }
+
+    // MARK: Desktop window withdrawal (unattended & Screen Time)
+
+    func testUnattendedStatesAlwaysWithdrawDesktopWindowsAndRestoreOnReturn() {
+        let probe = PolicyProbe()
+        var hiddenCalls: [Bool] = []
+        let policy = WallpaperPresentationPolicy(
+            workspaceCenter: workspaceCenter,
+            lockCenter: lockCenter,
+            windowCenter: windowCenter,
+            surfaces: { probe.surfaces },
+            sessionState: { .init(locked: probe.sessionLocked, onConsole: probe.onConsole) },
+            displaySleepAction: { .pause },
+            occlusionSettleDelay: .zero,
+            applyGlobal: { presentation, completion in
+                probe.applied.append(presentation != .running)
+                completion(.success(()))
+            },
+            applyDesktopWindowsHidden: { hiddenCalls.append($0) },
+            applyDisplay: { display, suspended, completion in
+                probe.appliedDisplays.append((display, suspended))
+                completion(.success(()))
+            })
+        policy.start()
+        defer { policy.stop() }
+
+        XCTAssertFalse(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [])
+
+        // Display sleep with `.pause` still withdraws desktop windows.
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        XCTAssertTrue(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [true])
+
+        // Surface occlusion caused by our own withdrawal must not mark displays suspended.
+        probe.setVisible(false, display: 1)
+        policy.evaluate()
+        XCTAssertTrue(policy.suspendedDisplayIDs.isEmpty)
+        XCTAssertTrue(probe.appliedDisplays.isEmpty)
+
+        // Wake restores windows; restored surface is visible again.
+        probe.setVisible(true, display: 1)
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        XCTAssertFalse(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [true, false])
+        XCTAssertTrue(probe.appliedDisplays.isEmpty)
+
+        // System willSleep withdraws windows; didWake restores them.
+        workspaceCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        XCTAssertTrue(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [true, false, true])
+        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertFalse(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [true, false, true, false])
+
+        // Lock screen withdraws windows; unlock restores them.
+        probe.sessionLocked = true
+        lockCenter.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        XCTAssertTrue(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [true, false, true, false, true])
+        probe.sessionLocked = false
+        lockCenter.post(name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        XCTAssertFalse(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [true, false, true, false, true, false])
+
+        // Fast user switching off console withdraws windows; returning restores them.
+        probe.onConsole = false
+        workspaceCenter.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        XCTAssertTrue(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [true, false, true, false, true, false, true])
+        probe.onConsole = true
+        workspaceCenter.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        XCTAssertFalse(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [true, false, true, false, true, false, true, false])
+    }
+
+    func testDisplayPowerProbeReconcilesInitialSleepScreenChangeAndWake() {
+        let probe = PolicyProbe()
+        var displaysAsleep = true
+        var hiddenCalls: [Bool] = []
+        let policy = WallpaperPresentationPolicy(
+            workspaceCenter: workspaceCenter,
+            lockCenter: lockCenter,
+            windowCenter: windowCenter,
+            surfaces: { probe.surfaces },
+            sessionState: { .init(locked: probe.sessionLocked, onConsole: probe.onConsole) },
+            displaysAsleepProbe: { displaysAsleep },
+            displaySleepAction: { .stop },
+            occlusionSettleDelay: .zero,
+            applyGlobal: { presentation, completion in
+                probe.applied.append(presentation != .running)
+                completion(.success(()))
+            },
+            applyDesktopWindowsHidden: { hiddenCalls.append($0) },
+            applyDisplay: { _, _, completion in completion(.success(())) })
+        policy.start()
+
+        // Already asleep at start: windows are immediately withdrawn and presentation unloaded.
+        XCTAssertTrue(policy.desktopWindowsHidden)
+        XCTAssertEqual(policy.globalPresentation, .unloaded)
+        XCTAssertEqual(hiddenCalls, [true])
+
+        // System wakes while displays are still asleep according to probe: stay hidden.
+        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertTrue(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [true])
+
+        // Once displays report awake, screenParametersChanged restores windows.
+        displaysAsleep = false
+        windowCenter.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        XCTAssertFalse(policy.desktopWindowsHidden)
+        XCTAssertEqual(policy.globalPresentation, .running)
+        XCTAssertEqual(hiddenCalls, [true, false])
+
+        // Missed display-sleep notification caught via screenParametersChanged withdraws windows.
+        displaysAsleep = true
+        windowCenter.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        XCTAssertTrue(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [true, false, true])
+
+        // Teardown restores hidden desktop windows cleanly.
+        policy.stop()
+        XCTAssertFalse(policy.desktopWindowsHidden)
+        XCTAssertEqual(hiddenCalls, [true, false, true, false])
     }
 }

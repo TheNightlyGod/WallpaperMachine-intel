@@ -50,7 +50,8 @@ enum class Vec3SettingSemantic
 // to when it is one of that animation layer's own (`animationlayers[i]`): its
 // script's `thisObject` is that animation layer. -1 for a setting of the layer.
 // `effect_reference` is the reference of the effect (`SceneRuntimeContext::RegisterEffectObject`)
-// whose visibility this setting is, which is its script's `thisObject`.
+// whose visibility or shader constant this setting is (or `"particle:"` for a particle
+// `instanceoverride` field), which becomes its script's `thisObject`.
 std::unique_ptr<DynamicValue> ResolveBoolSetting(
     SceneRuntimeContext& context,
     const nlohmann::json& value,
@@ -61,12 +62,14 @@ std::unique_ptr<DynamicValue> ResolveBoolSetting(
 // same way as the bool above. `animation_layer_index` is -1 for a setting of the layer itself.
 std::unique_ptr<DynamicValue>
 ResolveFloatSetting(SceneRuntimeContext& context, const nlohmann::json& value,
-                    std::string_view current_layer_name = {}, int animation_layer_index = -1);
+                    std::string_view current_layer_name = {}, int animation_layer_index = -1,
+                    std::string effect_reference = {});
 std::unique_ptr<DynamicValue>
 ResolveVec3Setting(SceneRuntimeContext& context, const nlohmann::json& value,
                    std::string_view current_layer_name = {},
                    Vec3SettingSemantic semantic = Vec3SettingSemantic::Generic,
-                   std::shared_ptr<ScalarAnimationPlayback> own_animation = {});
+                   std::shared_ptr<ScalarAnimationPlayback> own_animation = {},
+                   std::string effect_reference = {});
 // Resolves a setting at the component count the shader declares. Handing a two-
 // or four-component constant to a property script as a string loses the vector:
 // the script reads `.x` off that string and hands back NaN.
@@ -75,11 +78,13 @@ std::unique_ptr<DynamicValue> ResolveVectorSetting(
     const nlohmann::json& value,
     std::size_t components,
     std::string_view current_layer_name = {},
-    std::shared_ptr<ScalarAnimationPlayback> own_animation = {});
+    std::shared_ptr<ScalarAnimationPlayback> own_animation = {},
+    std::string effect_reference = {});
 std::unique_ptr<DynamicValue> ResolveStringSetting(
     SceneRuntimeContext& context,
     const nlohmann::json& value,
-    std::string_view current_layer_name = {});
+    std::string_view current_layer_name = {},
+    std::string effect_reference = {});
 std::vector<CameraPath> ParseCameraPaths(const nlohmann::json& json);
 std::vector<GlobalCameraPath> ParseGlobalCameraPaths(const nlohmann::json& json);
 

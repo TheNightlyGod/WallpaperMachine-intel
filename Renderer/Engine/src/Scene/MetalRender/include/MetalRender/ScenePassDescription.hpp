@@ -9,6 +9,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace wallpaper
@@ -91,6 +92,8 @@ struct ScenePassDescription
     bool uses_scene_clear_color { false };
 
     // ---- Copy
+    /// The graph's private snapshot for a draw that samples its own output.
+    bool draw_snapshot { false };
     std::string source_key;
     /// Size of the copy's source. Carried because a copy between two targets of
     /// different size is a resample, not a blit, and the executor cannot tell
@@ -180,6 +183,15 @@ struct MetalPipelineKey
 /// the sample-count bits 1, 2, 4 and 8; single-sample is always the fallback.
 [[nodiscard]] uint32_t SelectSceneSampleCount(uint32_t requested, uint32_t supported_mask);
 
+/// Whether a draw with no geometry may take the hidden-draw path. That path still applies
+/// explicit colour clears and generates mipmaps. A depth clear, a multisample resolve or
+/// discarding the old contents also changes the attachments and must run.
+[[nodiscard]] inline bool CanSkipEmptyDraw(const ScenePassDescription& draw, bool depth_attached)
+{
+    return !depth_attached && !draw.depth_only && draw.samples == 1 &&
+           draw.load_action != MetalLoadAction::DontCare;
+}
+
 /// Four corners and the two triangles over them, in the order a draw issues them: the
 /// geometry of a draw that may write every texel of its target (an effect pass's card).
 struct MetalQuad
@@ -230,6 +242,23 @@ struct MetalQuad
     const std::vector<ScenePassDescription>& descriptions, const std::vector<std::size_t>& order,
     const std::function<bool(std::size_t)>& considered);
 
+struct SceneOpening
+{
+    std::size_t writer;
+    std::vector<std::size_t> readers;
+};
+
+/// In fixed execution order, find draws that sample the scene after one textureless
+/// writer cleared it, before any other writer can change it.
+[[nodiscard]] std::optional<SceneOpening> SceneOpeningReaders(
+    const std::vector<ScenePassDescription>& passes, const std::string& output);
+
+/// Inclusive ranges of consecutive draws alternating between two private targets. Both start
+/// cleared. Only the final version of the last target is read outside the range, so one cache
+/// entry for it can skip or replay all the draws together. Passes must stay in this order.
+[[nodiscard]] std::vector<std::pair<std::size_t, std::size_t>> PrivateEffectChains(
+    const std::vector<ScenePassDescription>& descriptions, const std::function<bool(std::size_t)>& eligible);
+
 /// Marks `shares_depth_attachment` on every draw that does not depth-test and comes, in the
 /// descriptions' order, between two draws into the same single-sample target that do. A render
 /// pass has one depth attachment or none, so a draw without one between two with one ends the
@@ -242,6 +271,17 @@ struct MetalQuad
 /// carries the attachment. A scene `sorted_by_depth`
 /// (transparent sorting) changes its objects' order at run time, so none of its draws is marked.
 void ShareDepthAttachments(std::vector<ScenePassDescription>& descriptions, bool sorted_by_depth = false);
+
+/// A normalized lookup uses just one unmodified texel with this sampler.
+[[nodiscard]] bool FramebufferPointSampler(const TextureSample& sampler);
+
+/// The two triangles tile the opposite halves of a planar, axis-aligned rectangle.
+[[nodiscard]] bool IsRectangleSplitOnDiagonal(const MetalQuad& quad);
+
+/// Whether that rectangle retains separate screen axes, positive constant W and an
+/// unclipped, well-conditioned raster footprint under the current position transform.
+[[nodiscard]] bool QuadKeepsScreenCoordinates(const MetalQuad& quad, const std::array<float, 16>& matrix,
+                                              uint32_t width, uint32_t height);
 
 /// Whether drawing `quad` with its corners at clip position `matrix * vec4(corner, 1.0)`
 /// (`matrix` column-major, as the shader's `float4x4` reads it) covers the centre of every texel
@@ -272,8 +312,16 @@ struct MetalPipelineKeyHash
 /// break a read-while-write are named by the graph builder. They are
 /// registered in `Scene::renderTargets` from their source when the copy is
 /// described, so every pass finds its images at the sizes the graph implies.
+struct ScenePassBuildOptions
+{
+    std::string* error { nullptr };
+    bool         tile_reads { false };
+};
+
 bool BuildScenePassDescriptions(Scene& scene, const rg::RenderGraph& graph,
-                                std::vector<ScenePassDescription>& out, std::string* error);
+                                std::vector<ScenePassDescription>& out, ScenePassBuildOptions options);
+bool BuildScenePassDescriptions(Scene& scene, const rg::RenderGraph& graph,
+                                std::vector<ScenePassDescription>& out, std::string* error = nullptr);
 
 } // namespace metal
 } // namespace wallpaper

@@ -13,16 +13,59 @@ and each saved wallpaper links back to the work on pixiv.
 
 ## Browsing
 
-With the page's search bar empty the page shows a ranking; typing tags searches
-pixiv instead, and the menu in the page's header follows: rankings while the field is
-empty, search orders once it is not. Typing searches after a short pause, and Return
-or **Refresh** asks again at once from the first page.
+The pixiv page offers three top-level feeds in its header (**Explore**, **Bookmarks**, and
+**Following**), plus an in-app **Author** view with a bounded **Back** navigation stack (`⌘[`).
+
+In **Explore**, an empty search bar browses a ranking; typing tags searches pixiv instead, and
+pasting a pixiv artwork URL (`https://www.pixiv.net/artworks/<id>`, `/en/artworks/<id>`,
+`member_illust.php?...&illust_id=<id>`, `pixiv.net/i/<id>`) or entering a bare numeric
+illustration ID (6 or more digits) jumps directly to that illustration via `/ajax/illust/<id>` and
+selects it immediately in the inspector (`PixivLink`). The header menu follows the current feed:
+rankings when Explore's search bar is empty, search orders while searching tags, and **Public
+bookmarks** / **Private bookmarks** while browsing Bookmarks. Typing searches after a short pause,
+pasting a pixiv URL jumps at once, and Return or **Refresh** asks again afresh from the first page.
 
 | Listing | What pixiv is asked | Page |
 | --- | --- | --- |
 | Daily, Weekly, Monthly, Rookie ranking | `ranking.php?mode=<ranking>&content=illust&format=json` | 50 works |
 | Daily R-18, Weekly R-18 ranking | the same with `mode=daily_r18` / `weekly_r18`, only while signed in with Mature ticked | 50 works |
 | Tag search, Newest first / Oldest first | `/ajax/search/illustrations/<tags>` with `s_mode=s_tag`, `type=illust` and `order=date_d` / `date` | 60 works |
+| Direct URL / illustration ID jump | `/ajax/illust/<id>` | 1 work |
+| Artist works (in-app author page) | `/ajax/user/<authorID>/profile/all` + `/ajax/user/<authorID>/profile/illusts` | 48 works |
+| Bookmarks (signed in) | `/ajax/user/<userID>/illusts/bookmarks?tag=&offset=<offset>&limit=48&rest=<show\|hide>` | 48 works |
+| Following (signed in) | `/ajax/follow_latest/illust?p=<page>&mode=all` | 60 works |
+
+### In-app author browsing & Back stack
+
+Clicking the artist's name in the inspector or choosing **More by this author** in a tile's context
+menu pushes the current browse snapshot (scope, query, filters, page, selection, scroll offset, and
+cached source pages) onto a bounded `Back` navigation stack (up to 16 entries) and opens the
+artist's illustrations in-app, showing their name, works count, and an external **View on pixiv**
+link. Clicking **Back** in the header (or pressing `⌘[`) pops and restores the previous view without
+re-fetching when the session and cached pages are still current. Switching to a top-level feed
+(**Explore**, **Bookmarks**, or **Following**) clears the Back stack.
+
+### Signed-in Bookmarks & Following feeds
+
+**Bookmarks** (defaulting to public bookmarks, with a Public/Private switcher) and **Following**
+reuse the existing pixiv sign-in session (`PixivStore.signedInUserID`, resolved from the confirmed
+account ID or the held session cookie). While signed out, switching to Bookmarks or Following sends
+no unauthenticated requests and shows an empty state with a direct **Sign in to Pixiv** button.
+Signing in loads the feed automatically; logging out clears signed-in results at once.
+
+### Japanese-tag search translation
+
+Because pixiv tags are predominantly Japanese, `PixivSearchTranslator` (dedicated to pixiv and
+separate from Steam Workshop's English-target `WorkshopSearchTranslator`) translates non-Japanese
+tag searches into Japanese (`ja`) on this Mac using macOS's on-device `Translation` framework
+whenever the required language pack is already installed. Queries that are empty, already contain
+Japanese Kana (Hiragana/Katakana) or read as Japanese, or parse as a pixiv URL / bare illustration
+ID are sent as typed without invoking translation.
+
+When a search is translated, a banner under the header displays **Searching Pixiv in Japanese for
+“…”** alongside a **Search as typed** override (remembered until the search text changes) and a
+persisted toggle (`WallpaperMachine.translatesPixivSearches`, enabled by default when the app
+language is not Japanese, and also available in the Filters sidebar).
 
 Only the rankings that accept `content=illust` are offered, so every entry is a
 single still illustration. pixiv answers a popularity order with the newest works
@@ -48,13 +91,24 @@ A work is rated Mature when pixiv restricts it to adults (`xRestrict` 1, or any
 entry of an R-18 ranking), Questionable when pixiv's own site blurs it as
 sensitive or grades it suggestive (sanity level 4 or more, or a `sexual` grade
 above 0), and Everyone otherwise. R-18G (`xRestrict` 2, or `grotesque` in an
-R-18 ranking) is its own rating, which no box offers and no query admits.
+R-18 ranking) is its own rating, which no box offers and no query admits. While
+the Filters sidebar is collapsed and filters differ from the defaults, an active
+filter chips strip under the header lets you remove individual active filters or
+clear them together without reopening the sidebar.
 
-Pages are cached per listing (`PixivStore`), so paging back and changing a
-filter only the app applies cost no request; the page after the one on show is
-fetched ahead of time. The summary line names the listing and how many works on
-the page the filters hide, and a page whose works are all hidden offers **Clear
-filters** and **Next page**. JSON requests are spaced at least 350 ms apart and
+Source pages are cached per listing (`PixivStore`). Filters apply before matching
+works are divided into display pages (50 for rankings, 60 for search), preserving
+pixiv's order and removing duplicate works across source pages. Changing filters
+returns to page 1 and reuses cached source pages. Rankings scan their source pages
+to show the exact matching result and page counts. Search scans on demand until
+the requested page is full and another match is known, or the listing ends; its
+summary says **At least N results** and omits the final page count until then.
+Only the final page can be short, and **No matching illustrations** appears only
+after the listing is exhausted (or every age rating is unticked), offering **Clear
+filters** rather than a link to another empty page. Failed scans report an error
+and can be retried without discarding successful source fetches. Thumbnail caching
+is requested for displayed matches, not every filtered-out source work.
+JSON requests are spaced at least 350 ms apart and
 carry WebKit's user agent form naming the app instead of Safari
 (`Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)
 WallpaperMachine/<version>`): pixiv's Cloudflare front answers a signed-in request whose user
@@ -93,13 +147,27 @@ R-18 ranking denials have the account-specific handling described below.
 ## Saving a page
 
 Selecting a tile fetches the work's page list; the inspector shows the page
-whole, the artist's name (a link to their pixiv page), a page stepper for works with
-several, **Download** (or **Download page N**) and **View on pixiv**; a saved page
-offers **Apply wallpaper** (or **Reapply wallpaper**) as its primary button and **Show
-in library**. Double-clicking a tile downloads the page the inspector shows, and
-applies it once it is in the library. Downloads run two at a time in the order asked
+whole, the artist's name (opening their illustrations in-app, alongside a **View
+artist on pixiv** external link), a page stepper and horizontal
+page thumbnail strip for works with several pages (clickable to jump directly to any
+page, marking pages already in the library with the Library tab's grid symbol, the
+mark its tile wears too), **Download** (or **Download page N**), **Download all
+pages (N)** / **Download missing pages (N)** for multi-page works (skipping saved
+and already-pending pages, and asking for confirmation before queueing more than 10
+missing pages), **View on pixiv**, and
+the work's clickable tags (clicking a tag immediately runs a pixiv tag search for it); a saved page
+offers **Apply wallpaper** (or **Reapply wallpaper**) as its primary button, the Installed
+inspector's own, whose help names the target display while two or more displays can show
+their own wallpaper ([Selection versus apply](control-panel.md#selection-versus-apply)), and
+**Show in library**. Right-clicking a tile opens a context menu with its primary
+download/apply action, multi-page batch download when applicable, **View on pixiv**,
+**Copy link** and the artist's profile link. Double-clicking a tile, or `Command`-`Return` on a focused one, downloads
+the page the inspector shows (the first page of a work it does not show), and applies it once it
+is in the library. While a page downloads, **Pause download** and an icon-only **Cancel** take
+the place of Download, drawn like the Steam Workshop inspector's plain buttons, and the
+inspector's links and type follow the other inspectors'. Downloads run two at a time in the order asked
 for, each with progress on its tile and in the toolbar's downloads button and shared
-Downloads popover; while one runs, a toolbar pill leads back to this page. They can be paused, resumed, cancelled or retried. Queue order and original-image checkpoints survive quitting and
+Downloads popover; while one runs, a toolbar pill leads back to this page. They can be paused, resumed, cancelled, retried, or moved to the front of the waiting line with **Download next** (`PixivDownloadQueue.prioritize`), and they participate in the popover header's **Resume all**, **Pause all**, and **Cancel queued** batch controls. Queue order and original-image checkpoints survive quitting and
 relaunch in the app's `Downloads/Pixiv` directory; restored jobs wait for an
 explicit **Resume download**. No pixiv session cookie is stored with the queue.
 
@@ -135,8 +203,9 @@ with blurred backdrop. The labels stay English in the manifest like any
 wallpaper's, and the panel translates exactly these for `pixiv-` and `image-` wallpapers (see
 [localization](../localization.md)). The project is written to a staging folder
 beside the library and moved in whole, so the library never lists a half-written
-wallpaper; a copy already in the library is kept with its saved options, and
-staging a crash left behind is removed at the next launch. After the move the
+wallpaper; a copy already in the library is kept with its saved options. At
+launch, cleanup removes old staging folders named `.WallpaperMachine-pixiv-<UUID>`
+but leaves renamed copies such as a folder with an added `-backup` suffix. After the move the
 library reloads, waiting for any wallpaper being applied to finish first.
 
 ## Signing in and R-18 works
@@ -148,7 +217,10 @@ runs in a private website data store that disappears with the window; the app
 reads exactly one thing from it, the `PHPSESSID` cookie pixiv sets on
 `.pixiv.net` once someone has signed in, and only in its signed-in shape
 (account id, underscore, token). The password, and anything else typed into the
-page, stays between the page and pixiv. Closing the window cancels. When the page
+page, stays between the page and pixiv. Closing the window cancels. The page may go
+to any HTTPS site, as signing in with Google, Apple or another provider needs, and
+nothing else (`WebSignInSite.allows`); Steam's sign-in keeps its page on Steam's own
+hosts. When the page
 does not load (a cancelled or replaced navigation aside), WebKit would leave the window
 blank, so the window covers it with **Couldn’t open the sign-in page**, the reason and
 **Retry**, which loads the site's sign-in address again; the next page that loads clears
@@ -187,7 +259,10 @@ A session pixiv no longer recognises is dropped, here and in the keychain, with
 a note to sign in again; a failure to reach pixiv keeps it. **Log out** forgets
 the session in the app and the keychain, reloads what an anonymous visitor
 sees and deselects an R-18 work; pixiv itself keeps the session until it expires
-or is ended on pixiv. If the keychain refuses the session, the sign-in lasts
+or is ended on pixiv. A saved session the keychain will not delete, as for one
+another build saved, is emptied instead (`KeychainGenericPassword.remove`); only
+when the keychain refuses that too does **Log out** say it could not log out, still
+signed in. If the keychain refuses the session, the sign-in lasts
 until the app quits and the popover says so. Some third-party sign-in providers
 refuse to run inside another app's web view; signing in with a pixiv ID or email
 and password always works.
@@ -197,18 +272,22 @@ and password always works.
 | Part | Where |
 | --- | --- |
 | Models, ratings, queries, failures | `App/Services/Pixiv/PixivModels.swift` |
+| Artwork URL / ID parser | `App/Services/Pixiv/PixivLink.swift` |
+| Japanese-tag search translator | `App/Services/Pixiv/PixivSearchTranslator.swift` |
 | Requests and decoding | `App/Services/Pixiv/PixivService.swift`, `PixivTransport.swift` |
-| Browse state, account | `App/Services/Pixiv/PixivStore.swift`, `PixivSessionStore.swift` |
+| Browse state, Back stack, account | `App/Services/Pixiv/PixivStore.swift`, `PixivSessionStore.swift` |
 | Downloads and packaging | `App/Services/Pixiv/PixivDownloadQueue.swift`, `PixivWallpaperPackager.swift` |
 | Panel actions and state | `App/Views/ControlPanel/Model/PanelController+Pixiv.swift`; `App/Views/ControlPanel/Pixiv/PixivBrowseState.swift`, `PixivTile.swift`, `PixivQuery+Panel.swift` |
 | Sign-in window | `App/Views/ControlPanel/WebSignInWindow.swift` |
-| Page, inspector and toolbar pill | `App/Views/ControlPanel/Pixiv/` |
+| Page, translation bar, inspector and toolbar pill | `App/Views/ControlPanel/Pixiv/` |
 
 ## Verification
 
-`Tests/Unit/Pixiv/` covers decoding against pixiv's answer shapes, addresses, ratings and
+`Tests/Unit/Pixiv/` covers `PixivLink` URL/ID parsing, decoding against pixiv's answer shapes
+(rankings, search, detail, author profiles/works, bookmarks, following), addresses, ratings and
 query sanitising, request pacing, the session reaching only `www.pixiv.net`, sign-in, log
-out and expiry against an in-memory keychain, the download queue and packaging.
+out and expiry against an in-memory keychain, Back navigation stack preservation, Japanese-tag
+search translation (`PixivSearchTranslator`), the download queue and packaging.
 `PanelPixivActionsTests`, `PixivPanelStateTests`, `PixivBrowserModelTests`,
 `PixivListSummaryTests` and `PixivBrowserRenderTests` (Panel) drive the page's actions,
 model and views with a fixture pixiv and a closure in place of the sign-in window. Nothing in

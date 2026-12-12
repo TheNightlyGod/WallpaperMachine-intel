@@ -12,23 +12,49 @@ struct BridgeSteamContentDecompressor: SteamContentDecompressing {
     }
 }
 
-/// Plain HTTP GETs against Steam's CDN. Injected so tests never reach the network.
+/// GETs against Steam's CDN. Injected so tests never reach the network.
 protocol SteamContentFetching: Sendable {
     func fetch(_ url: URL) async throws -> Data
 }
 
+/// Steam's CDN as the app reaches it: HTTPS through `URLSession`, and a server that offers
+/// none through `SteamPlainHTTP`.
 struct URLSessionSteamContentFetcher: SteamContentFetching {
-    private let session: URLSession
+    static let redirectLimit = 5
 
-    init(session: URLSession = .shared) {
+    private let session: URLSession
+    private let plain: SteamPlainHTTP
+
+    init(session: URLSession = .shared, plain: SteamPlainHTTP = SteamPlainHTTP()) {
         self.session = session
+        self.plain = plain
     }
 
     func fetch(_ url: URL) async throws -> Data {
-        let (data, response) = try await session.data(from: url)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else { throw SteamContentClient.Failure.http(status: status, url: url) }
-        return data
+        var url = url
+        // `URLSession` follows an HTTPS server's redirects itself; a plain server's are followed here.
+        for _ in 0...Self.redirectLimit {
+            guard url.scheme?.lowercased() == "http" else {
+                let (data, response) = try await session.data(from: url)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard status == 200 else { throw SteamContentClient.Failure.http(status: status, url: url) }
+                return data
+            }
+            let response = try await plain.get(url)
+            if response.status == 200 { return response.body }
+            // A redirect may change the host and the port and nothing else. Steam's partner CDNs
+            // redirect to an edge node with the path and the query as they came; a redirect that
+            // could change those too would let whoever answers for a plain server choose what the
+            // app asks of an address they also choose.
+            guard [301, 302, 303, 307, 308].contains(response.status), let location = response.headers["location"],
+                  let next = URL(string: location, relativeTo: url)?.absoluteURL, next.scheme?.lowercased() == "http",
+                  next.path(percentEncoded: true) == url.path(percentEncoded: true),
+                  next.query(percentEncoded: true) == url.query(percentEncoded: true) else {
+                throw SteamContentClient.Failure.http(status: response.status, url: url)
+            }
+            url = next
+        }
+        throw URLError(.httpTooManyRedirects)
     }
 }
 
@@ -66,7 +92,7 @@ actor SteamContentClient {
             case .itemUnavailable(let id, let eresult): "Workshop item \(id) is not available (EResult \(eresult))"
             case .notDepotContent(let id): "Workshop item \(id) has no Steam depot content"
             case .noContentServers: "Steam listed no content server"
-            case .http(let status, let url): "Steam's content server answered HTTP \(status) for \(url.path)"
+            case .http(_, let url): SteamContentClient.requestFailure(at: url, error: self)
             case .unsafePath(let path): "Steam listed a file outside the download folder: \(path)"
             case .chunkMismatch(let id): "A downloaded piece did not match Steam's checksum (\(id))"
             }
@@ -81,23 +107,40 @@ actor SteamContentClient {
         let base: URL
     }
 
+    /// A manifest or a chunk is asked of up to `serversPerRound` content servers, `rounds` times
+    /// over with `roundPause` in between, before the download fails.
+    static let serversPerRound = 3
+    static let rounds = 2
+    static let roundPause: Duration = .seconds(2)
+
+    /// What Steam answered when asked for the CDN token of a depot on a host.
+    private struct CDNToken {
+        /// The query a request carries; nil where Steam issues none.
+        let query: String?
+        let expires: Date
+    }
+
     private let connection: SteamCMConnection
     private let api: any SteamWebAPI
     private let fetcher: any SteamContentFetching
     private let decompressor: any SteamContentDecompressing
     private let parallelChunks: Int
     private let freeSpace: @Sendable (URL) -> Int64?
+    private let sleep: @Sendable (Duration) async throws -> Void
     private var depotKeys: [UInt32: Data] = [:]
     private var servers: [ContentServer] = []
+    private var cdnTokens: [String: CDNToken] = [:]
 
     init(connection: SteamCMConnection,
          api: any SteamWebAPI = URLSessionSteamWebAPI(),
          fetcher: any SteamContentFetching = URLSessionSteamContentFetcher(),
          decompressor: any SteamContentDecompressing = BridgeSteamContentDecompressor(),
          parallelChunks: Int = 6,
-         freeSpace: @escaping @Sendable (URL) -> Int64? = WorkshopDownloader.systemFreeSpace) {
+         freeSpace: @escaping @Sendable (URL) -> Int64? = WorkshopDownloader.systemFreeSpace,
+         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.connection = connection
         self.freeSpace = freeSpace
+        self.sleep = sleep
         self.api = api
         self.fetcher = fetcher
         self.decompressor = decompressor
@@ -179,6 +222,15 @@ actor SteamContentClient {
         return key
     }
 
+    /// The most a manifest may unpack to. A manifest spends about 150 bytes on a file and 45 on
+    /// a chunk, so one of roughly 50,000 files or of 180 GB of content stays under this, far
+    /// beyond any Workshop item. It is no higher because parsing takes many times a manifest's
+    /// size, keeping a value for every field and a `File` for every entry: the costliest
+    /// manifests found, 8 MiB of empty entries (two bytes each, 4 million files) and 8 MiB of
+    /// entries with one empty chunk each, measured 673 and 675 MiB. That is the order of the
+    /// decoder's own cap of 512 MiB, which a hostile server can make the decoder fill anyway.
+    static let manifestLimit = 8 << 20
+
     func manifest(app: UInt32, depot: UInt32, manifestID: UInt64, branch: String = "public") async throws -> SteamDepotManifest {
         // The key comes first although only encrypted names and the chunks need it: Steam gives
         // it only to an account that owns the app, so a refusal says so before anything else.
@@ -189,15 +241,22 @@ actor SteamContentClient {
         request.varint(3, manifestID)
         request.string(4, branch)
         let code = try await connection.serviceMethod("ContentServerDirectory.GetManifestRequestCode#1", request.data)
-        guard let requestCode = code.varint(1) else {
+        // Steam answers a manifest it does not grant with a zero code, which no server takes.
+        guard let requestCode = code.varint(1), requestCode != 0 else {
             throw SteamCMConnection.Failure.requestFailed("the manifest request code", eresult: 2)
         }
-        let packed = try await fetchFromAnyServer("depot/\(depot)/manifest/\(manifestID)/5/\(requestCode)")
-        var manifest = try SteamDepotManifest(try decompressor.decompress(packed))
-        if manifest.filenamesEncrypted {
-            try manifest.decryptFilenames(key: key)
+        return try await fetchFromAnyServer("depot/\(depot)/manifest/\(manifestID)/5/\(requestCode)", app: app,
+                                            depot: depot) { [decompressor] packed in
+            let unpacked = try decompressor.decompress(packed)
+            guard unpacked.count <= Self.manifestLimit else {
+                throw SteamProto.DecodingError(reason: "manifest of \(unpacked.count) bytes")
+            }
+            var manifest = try SteamDepotManifest(unpacked)
+            if manifest.filenamesEncrypted {
+                try manifest.decryptFilenames(key: key)
+            }
+            return manifest
         }
-        return manifest
     }
 
     /// Writes every file of `manifest` under `directory`, fetching up to `parallelChunks`
@@ -244,7 +303,7 @@ actor SteamContentClient {
             func addNext() async {
                 guard let piece = next.next() else { return }
                 group.addTask { [self] in
-                    (piece.file, piece.chunk, try await chunk(piece.chunk, depot: depot, key: key))
+                    (piece.file, piece.chunk, try await chunk(piece.chunk, app: app, depot: depot, key: key))
                 }
             }
             for _ in 0..<parallelChunks { await addNext() }
@@ -260,11 +319,11 @@ actor SteamContentClient {
         }
     }
 
-    /// Fetches one chunk and returns its verified, unpacked bytes. Nonisolated, so chunks are
-    /// decrypted and unpacked in parallel rather than one at a time on the actor.
-    nonisolated func chunk(_ chunk: SteamDepotManifest.Chunk, depot: UInt32, key: Data) async throws -> Data {
-        let packed = try await fetchFromAnyServer("depot/\(depot)/chunk/\(chunk.hexID)")
-        return try Self.unpack(packed, chunk: chunk, key: key, decompressor: decompressor)
+    /// Fetches one chunk and returns its verified, unpacked bytes.
+    nonisolated func chunk(_ chunk: SteamDepotManifest.Chunk, app: UInt32, depot: UInt32, key: Data) async throws -> Data {
+        try await fetchFromAnyServer("depot/\(depot)/chunk/\(chunk.hexID)", app: app, depot: depot) { [decompressor] packed in
+            try Self.unpack(packed, chunk: chunk, key: key, decompressor: decompressor)
+        }
     }
 
     /// Decrypts, unpacks and verifies one chunk.
@@ -289,27 +348,102 @@ actor SteamContentClient {
 
     // MARK: - Content servers
 
-    /// Tries each content server in turn (up to three), so one bad server does not fail the download.
-    private func fetchFromAnyServer(_ path: String) async throws -> Data {
-        let servers = try await contentServers()
+    static func requestFailure(at url: URL, error: any Error) -> String {
+        let kind = url.pathComponents.contains("manifest") ? "manifest" : "chunk"
+        let reason: String
+        if case Failure.http(let status, _) = error {
+            reason = "HTTP \(status)"
+        } else {
+            let failure = error as NSError
+            reason = "\(failure.domain) \(failure.code)"
+        }
+        return "Steam content server \(url.host() ?? "?") failed to deliver the \(kind) (\(reason))"
+    }
+
+    /// Asks one content server after another for `path` until one delivers what `accept` takes:
+    /// up to `serversPerRound` of them, and as many again after a pause, so that neither a bad
+    /// server nor a moment of trouble fails the download. A server that fails, or whose answer
+    /// does not check out, goes to the back of the list for every request that follows.
+    /// Nonisolated, so chunks are decrypted and unpacked in parallel rather than one at a time
+    /// on the actor.
+    private nonisolated func fetchFromAnyServer<Content: Sendable>(
+        _ path: String, app: UInt32, depot: UInt32, accept: @Sendable (Data) throws -> Content
+    ) async throws -> Content {
         var lastError: any Error = Failure.noContentServers
-        for (index, server) in servers.prefix(3).enumerated() {
-            do {
-                let data = try await fetcher.fetch(server.base.appending(path: path))
-                // A server that answered after others failed goes first for the requests that follow.
-                if index > 0, let current = self.servers.firstIndex(of: server), current > 0 {
-                    self.servers.insert(self.servers.remove(at: current), at: 0)
+        for round in 0..<Self.rounds {
+            if round > 0 { try await sleep(Self.roundPause) }
+            var asked: [ContentServer] = []
+            while asked.count < Self.serversPerRound, let server = try await contentServer(notIn: asked) {
+                asked.append(server)
+                let url = server.base.appending(path: path)
+                do {
+                    return try accept(try await fetch(url, app: app, depot: depot))
+                } catch {
+                    // A paused or cancelled download asks no further server.
+                    if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                    lastError = error
+                    await moveToBack(server)
+                    AppLog.debug(Self.requestFailure(at: url, error: error))
                 }
-                return data
-            } catch {
-                lastError = error
-                if error is CancellationError { throw error }
-                AppLog.debug("Steam content server \(server.base.host() ?? "?") failed for \(path) (\(error.localizedDescription))")
             }
         }
-        // Rotate so the next request starts with a different server.
-        if self.servers.count > 1 { self.servers.append(self.servers.removeFirst()) }
         throw lastError
+    }
+
+    /// The first listed server that is not among `asked`.
+    private func contentServer(notIn asked: [ContentServer]) async throws -> ContentServer? {
+        try await contentServers().first { !asked.contains($0) }
+    }
+
+    private func moveToBack(_ server: ContentServer) {
+        guard let index = servers.firstIndex(of: server) else { return }
+        servers.append(servers.remove(at: index))
+    }
+
+    /// Fetches `url` from its content server, with the CDN token Steam issued for the depot
+    /// there. A server that answers 403 to a request without one is asked again with a token:
+    /// Steam's partner CDNs in mainland China refuse requests that carry none.
+    private func fetch(_ url: URL, app: UInt32, depot: UInt32) async throws -> Data {
+        func get(_ token: String?) async throws -> Data {
+            do {
+                return try await fetcher.fetch(Self.address(url, token: token))
+            } catch Failure.http(let status, _) {
+                // Failures are logged and shown, so theirs is the address without its token.
+                throw Failure.http(status: status, url: url)
+            }
+        }
+        let host = url.host() ?? ""
+        let held = cdnTokens["\(depot) \(host)"].flatMap { $0.expires > Date() ? $0 : nil }
+        do {
+            return try await get(held?.query)
+        } catch Failure.http(status: 403, url: _) where held == nil {
+            guard let token = try await cdnToken(app: app, depot: depot, host: host) else {
+                throw Failure.http(status: 403, url: url)
+            }
+            return try await get(token)
+        }
+    }
+
+    /// Asks Steam for the CDN token of a depot on a host and keeps the answer until it expires;
+    /// nil where Steam issues none, which is everywhere but those CDNs.
+    private func cdnToken(app: UInt32, depot: UInt32, host: String) async throws -> String? {
+        var request = SteamProto.Writer()
+        request.varint(1, UInt64(depot))
+        request.string(2, host)
+        request.varint(3, UInt64(app))
+        let response = try await connection.serviceMethod("ContentServerDirectory.GetCDNAuthToken#1", request.data)
+        // Steam's own clients append the token to the address as it is, with or without its "?".
+        let text = response.string(1) ?? ""
+        let query = text.hasPrefix("?") ? String(text.dropFirst()) : text
+        let expires = response.varint(2).flatMap { $0 > 0 ? Date(timeIntervalSince1970: TimeInterval($0)) : nil }
+        cdnTokens["\(depot) \(host)"] = CDNToken(query: query.isEmpty ? nil : query, expires: expires ?? .distantFuture)
+        return query.isEmpty ? nil : query
+    }
+
+    /// `url` with a CDN token as its query.
+    static func address(_ url: URL, token: String?) -> URL {
+        guard let token, let tokened = URL(string: url.absoluteString + "?" + token) else { return url }
+        return tokened
     }
 
     private func contentServers() async throws -> [ContentServer] {
@@ -333,9 +467,11 @@ actor SteamContentClient {
             let response: Response
         }
         return try JSONDecoder().decode(Directory.self, from: data).response.servers.compactMap { server in
-            // Content travels over HTTPS only; a server that cannot serve it is skipped.
-            guard server.type == "CDN" || server.type == "SteamCache", server.https_support != "unavailable" else { return nil }
-            return URL(string: "https://\(server.host)/").map(ContentServer.init)
+            guard server.type == "CDN" || server.type == "SteamCache" else { return nil }
+            // HTTPS wherever a server offers it. Steam's partner CDNs in mainland China offer
+            // none, and the directory lists nothing else to an address there.
+            let scheme = server.https_support == "unavailable" ? "http" : "https"
+            return URL(string: "\(scheme)://\(server.host)/").map(ContentServer.init)
         }
     }
 }

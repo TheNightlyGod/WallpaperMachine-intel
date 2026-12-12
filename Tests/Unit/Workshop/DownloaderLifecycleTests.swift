@@ -35,7 +35,7 @@ final class DownloaderLifecycleTests: DownloaderTestCase {
                 try files.setAttributes([.modificationDate: date], ofItemAtPath: path)
             }
         }
-        func staging(_ name: String, stillWriting: Bool) throws -> URL {
+        func staging(_ name: String = UUID().uuidString, stillWriting: Bool) throws -> URL {
             let url = root.appendingPathComponent(WorkshopDownloader.stagingPrefix + name, isDirectory: true)
             let content = url.appendingPathComponent("steamapps/workshop/content/431960", isDirectory: true)
             try files.createDirectory(at: content, withIntermediateDirectories: true)
@@ -48,10 +48,11 @@ final class DownloaderLifecycleTests: DownloaderTestCase {
             return url
         }
 
-        let abandoned = try staging("abandoned", stillWriting: false)
-        let claimed = try staging("claimed", stillWriting: false)
-        let occupied = try staging("occupied", stillWriting: false)
-        let writing = try staging("writing", stillWriting: true)
+        let abandoned = try staging(stillWriting: false)
+        let claimed = try staging(stillWriting: false)
+        let occupied = try staging(stillWriting: false)
+        let writing = try staging(stillWriting: true)
+        let backup = try staging(UUID().uuidString + "-backup", stillWriting: false)
         let unrelated = root.appendingPathComponent("SteamSession", isDirectory: true)
         try files.createDirectory(at: unrelated, withIntermediateDirectories: false)
 
@@ -82,6 +83,8 @@ final class DownloaderLifecycleTests: DownloaderTestCase {
         XCTAssertTrue(files.fileExists(atPath: occupied.path), "A claim inherited by a surviving child must survive")
         XCTAssertTrue(files.fileExists(atPath: writing.path), "A stale directory timestamp must not condemn a live download")
         XCTAssertTrue(files.fileExists(atPath: unrelated.path), "Only staging directories are swept")
+        XCTAssertEqual(try Data(contentsOf: backup.appendingPathComponent("steamapps/workshop/content/431960/item")),
+                       Data("payload".utf8))
     }
 
     func testStagingSweepKeepsWhatItCannotInspect() throws {
@@ -89,8 +92,8 @@ final class DownloaderLifecycleTests: DownloaderTestCase {
         let root = files.temporaryDirectory.appendingPathComponent("mwe-staging-faults-\(UUID().uuidString)")
         defer { try? files.removeItem(at: root) }
         try files.createDirectory(at: root, withIntermediateDirectories: true)
-        func staging(_ name: String) throws -> URL {
-            let url = root.appendingPathComponent(WorkshopDownloader.stagingPrefix + name, isDirectory: true)
+        func staging() throws -> URL {
+            let url = root.appendingPathComponent(WorkshopDownloader.stagingPrefix + UUID().uuidString, isDirectory: true)
             try files.createDirectory(at: url.appendingPathComponent("steamapps"), withIntermediateDirectories: true)
             try Data("payload".utf8).write(to: url.appendingPathComponent("steamapps/item"))
             var paths = [url.path]
@@ -104,19 +107,19 @@ final class DownloaderLifecycleTests: DownloaderTestCase {
         }
 
         // Otherwise reclaimable: quiet, unclaimed, and nothing working inside it.
-        let unreadableTree = try staging("unreadable-tree")
+        let unreadableTree = try staging()
         let locked = unreadableTree.appendingPathComponent("steamapps/locked", isDirectory: true)
         try files.createDirectory(at: locked, withIntermediateDirectories: false)
         try files.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
         defer { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
 
-        let unreadableClaim = try staging("unreadable-claim")
+        let unreadableClaim = try staging()
         let owner = unreadableClaim.appendingPathComponent("owner")
         try Data().write(to: owner)
         try files.setAttributes([.posixPermissions: 0], ofItemAtPath: owner.path)
         defer { try? files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: owner.path) }
 
-        let quiet = try staging("quiet")
+        let quiet = try staging()
         WorkshopDownloader.removeAbandonedStaging(in: root, quietFor: 60)
         XCTAssertTrue(files.fileExists(atPath: unreadableTree.path), "A tree that cannot be walked is not known to be idle")
         XCTAssertTrue(files.fileExists(atPath: unreadableClaim.path), "A claim that cannot be read is not known to be released")
@@ -194,152 +197,6 @@ final class DownloaderLifecycleTests: DownloaderTestCase {
         try String(
           contentsOf: root.appendingPathComponent("Library/123456/movie.mp4"), encoding: .utf8),
         "downloaded-content")
-    } catch {
-      await downloader.shutdown()
-      throw error
-    }
-  }
-
-  /// A sign-in-only session checks the license without downloading, answers Steam's own
-  /// prompts, saves the accepted sign-in for later downloads, and leaves nothing behind.
-  func testSignInOnlySessionSavesTheSignInAndDownloadsNothing() async throws {
-    let root = try makeRuntime(
-      """
-      for argument in "$@"; do
-        case "$argument" in +workshop_download_item|+app_update) exit 70 ;; esac
-      done
-      printf '%s\\n' "$*" > ../arguments.txt
-      printf 'password: '
-      IFS= read -r password
-      [ "$password" = 'local-password' ] || exit 71
-      printf '\\nLogging in user localtest to Steam Public...OK\\nWaiting for user info...OK\\n'
-      mkdir -p config
-      printf 'token:localtest' > config/config.vdf
-      chmod 644 config/config.vdf
-      """)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let downloader = WorkshopDownloader(
-      sessionDirectory: root.appendingPathComponent("SteamSession"),
-      runtimeProvider: ShellRuntimeProvider(), networkMonitor: FixtureNetworkMonitor())
-    var signedIn = 0
-    downloader.signIn(
-      username: "LocalTest", executable: root.appendingPathComponent("runtime/steamcmd"),
-      root: root, rememberSession: true
-    ) { signedIn += 1 }
-    do {
-      XCTAssertTrue(downloader.isSigningInOnly)
-      XCTAssertFalse(downloader.isInstallingAssets)
-      try await waitUntil { downloader.prompt == .password || !downloader.isRunning }
-      XCTAssertEqual(downloader.prompt, .password, downloader.errorMessage ?? "")
-      downloader.submitSecret("local-password")
-      try await waitUntil { !downloader.isRunning }
-      XCTAssertNil(downloader.errorMessage)
-      XCTAssertEqual(signedIn, 1)
-      XCTAssertEqual(downloader.phase, .finishing)
-      XCTAssertNil(downloader.downloadedID, "Nothing is downloaded")
-      XCTAssertEqual(downloader.savedAccount, "localtest", "The accepted sign-in is saved for later downloads")
-      let arguments = try String(contentsOf: root.appendingPathComponent("arguments.txt"), encoding: .utf8)
-      XCTAssertTrue(arguments.contains("+login localtest +licenses_for_app 431960 +quit"), "The authenticated session checks ownership without downloading: \(arguments)")
-      try assertNoStaging(in: root)
-      try assertPrivateSession(in: root)
-    } catch {
-      await downloader.shutdown()
-      throw error
-    }
-  }
-
-  func testSignInChecksOwnershipWithoutTreatingUnknownOutputAsMissingPurchase() async throws {
-    let cases: [(String, WorkshopDownloader.WallpaperEngineOwnership)] = [
-      ("License packageID 12345:\\n - State : Active( flags 512 )\\n - Apps : 431960, (1 in total)\\n", .owned),
-      ("No active license found for appID 431960.", .notOwned),
-      ("", .unknown),
-      ("Unknown command: licenses_for_app\\n", .unknown),
-      ("No active license found for appID 4319600.\\n", .unknown),
-      ("License packageID 12345:\\n - State : Inactive( flags 0 )\\n - Apps : 431960, (1 in total)\\n", .unknown),
-      ("License packageID 12345:\\n - State : Active (flags 0x200)\\n - Apps : 4319600, (1 in total)\\n", .unknown),
-      ("License packageID 12345:\\n - State : Active( flags 512 )\\n - Apps : 123, (1 in total)\\nLicense packageID 67890:\\n - Apps : 431960, (1 in total)\\n", .unknown),
-    ]
-    for (output, expected) in cases {
-      let root = try makeRuntime("""
-        for argument in "$@"; do
-          case "$argument" in +workshop_download_item|+app_update) exit 70 ;; esac
-        done
-        printf 'Waiting for user info...OK\\n'
-        printf '\(output)'
-        """)
-      defer { try? FileManager.default.removeItem(at: root) }
-      let downloader = WorkshopDownloader(
-        sessionDirectory: root.appendingPathComponent("SteamSession"),
-        runtimeProvider: ShellRuntimeProvider(), networkMonitor: FixtureNetworkMonitor())
-      downloader.signIn(username: "localtest", executable: root.appendingPathComponent("runtime/steamcmd"),
-                        root: root, rememberSession: false)
-      do {
-        try await waitUntil { !downloader.isRunning }
-        XCTAssertNil(downloader.errorMessage, "Ownership does not invalidate a successful sign-in")
-        XCTAssertEqual(downloader.wallpaperEngineOwnership, expected, output)
-        try assertNoStaging(in: root)
-      } catch {
-        await downloader.shutdown()
-        throw error
-      }
-    }
-  }
-
-  func testOwnershipWaitsForCompleteAppIDAndResetsForTheNextSignIn() async throws {
-    let root = try makeRuntime("""
-      printf 'Waiting for user info...OK\\nLicense packageID 12345:\\n - State : Active( flags 512 )\\n - Apps : 431960'
-      touch ../partial-license
-      while [ ! -f ../finish-license ]; do sleep 0.02; done
-      printf '0, (1 in total)\\nLicense packageID 67890:\\n - State : Active( flags 512 )\\n - Apps : 431960, (1 in total)\\n'
-      """)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let downloader = WorkshopDownloader(
-      sessionDirectory: root.appendingPathComponent("SteamSession"),
-      runtimeProvider: ShellRuntimeProvider(), networkMonitor: FixtureNetworkMonitor())
-    let executable = root.appendingPathComponent("runtime/steamcmd")
-    downloader.signIn(username: "localtest", executable: executable, root: root, rememberSession: false)
-    do {
-      try await waitUntil { FileManager.default.fileExists(atPath: root.appendingPathComponent("partial-license").path) && !downloader.isAuthenticating }
-      XCTAssertEqual(downloader.wallpaperEngineOwnership, .unknown)
-      try Data().write(to: root.appendingPathComponent("finish-license"))
-      try await waitUntil { !downloader.isRunning }
-      XCTAssertEqual(downloader.wallpaperEngineOwnership, .owned)
-      try Data("#!/bin/sh\nprintf 'Waiting for user info...OK\\nNo active license found for appID 431960.\\n'\n".utf8).write(to: executable)
-      downloader.signIn(username: "anotheraccount", executable: executable, root: root, rememberSession: false)
-      XCTAssertEqual(downloader.wallpaperEngineOwnership, .unknown, "The previous account's ownership must not carry over")
-      try await waitUntil { !downloader.isRunning }
-      XCTAssertNil(downloader.errorMessage)
-      XCTAssertEqual(downloader.wallpaperEngineOwnership, .notOwned)
-    } catch {
-      await downloader.shutdown()
-      throw error
-    }
-  }
-
-  /// Steam closing the session before it confirms the sign-in is a sign-in failure the user can
-  /// retry, never a success.
-  func testSignInOnlySessionThatEndsUnconfirmedFails() async throws {
-    let root = try makeRuntime(
-      """
-      printf 'password: '
-      IFS= read -r password
-      printf '\\nLogging in user localtest to Steam Public...\\n'
-      """)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let downloader = WorkshopDownloader(
-      sessionDirectory: root.appendingPathComponent("SteamSession"),
-      runtimeProvider: ShellRuntimeProvider(), networkMonitor: FixtureNetworkMonitor())
-    downloader.signIn(
-      username: "localtest", executable: root.appendingPathComponent("runtime/steamcmd"),
-      root: root, rememberSession: true)
-    do {
-      try await waitUntil { downloader.prompt == .password || !downloader.isRunning }
-      downloader.submitSecret("local-password")
-      try await waitUntil { !downloader.isRunning }
-      XCTAssertNotNil(downloader.errorMessage)
-      XCTAssertTrue(downloader.canRetryAuthentication)
-      XCTAssertNil(downloader.savedAccount)
-      try assertNoStaging(in: root)
     } catch {
       await downloader.shutdown()
       throw error
@@ -1054,37 +911,6 @@ final class DownloaderLifecycleTests: DownloaderTestCase {
     }
   }
 
-  func testDepotLinesNameTheirSizeAndFolder() throws {
-    XCTAssertEqual(WorkshopDownloader.depotSize(in: "downloading depot 431961 (788 mb) ..."), 788 * mebibyte)
-    XCTAssertEqual(
-      WorkshopDownloader.depotSize(in: "downloading depot 431961 (241 files, 1.5 gb) ..."), 3 * 512 * mebibyte)
-    XCTAssertNil(WorkshopDownloader.depotSize(in: "downloading depot 431961 ..."))
-
-    let staging = URL(fileURLWithPath: "/tmp/run/staging", isDirectory: true)
-    let content = URL(fileURLWithPath: "/Volumes/Library/run", isDirectory: true)
-    let windowsStyle = WorkshopDownloader.depotFolders(
-      reported: #"/tmp/run/staging/sub\steamapps\content\app_431960\depot_431961"#,
-      staging: staging, content: content)
-    XCTAssertEqual(
-      windowsStyle.first?.resolvingSymlinksInPath().path,
-      URL(fileURLWithPath: "/tmp/run/staging/sub/steamapps/content/app_431960/depot_431961")
-        .resolvingSymlinksInPath().path,
-      "The folder SteamCMD names comes first, whichever separators it prints")
-    // What SteamCMD for macOS prints: the real path of its folder, then backslashes.
-    let printed = WorkshopDownloader.depotFolders(
-      reported: #"/private/tmp/run/staging\steamapps\content\app_431960\depot_431961"#,
-      staging: staging, content: content)
-    XCTAssertEqual(printed.count, 4, "The reported folder is one of the expected ones, listed once")
-    XCTAssertEqual(
-      printed.first?.resolvingSymlinksInPath().path,
-      staging.appendingPathComponent("steamapps/content/app_431960/depot_431961").resolvingSymlinksInPath().path)
-    for outside in ["/Users/someone/Desktop", "/tmp/run/staging/../elsewhere", "/tmp/run/staging"] {
-      let folders = WorkshopDownloader.depotFolders(reported: outside, staging: staging, content: content)
-      XCTAssertEqual(folders.count, 4, "\(outside) is not inside this run's own folders")
-      XCTAssertTrue(folders.allSatisfy { $0.path.hasSuffix("steamapps/content/app_431960/depot_431961") })
-    }
-  }
-
   func testGuardFailureAfterMobileApprovalStopsWithoutRequestingAnotherCode() async throws {
     let root = try makeRuntime(
       """
@@ -1700,23 +1526,6 @@ final class DownloaderLifecycleTests: DownloaderTestCase {
       "A depot download cannot resume, so the old partial app is not brought back")
     XCTAssertFalse(FileManager.default.fileExists(atPath: checkpoint.path), "Nor is it kept for later")
     XCTAssertNotNil(downloader.errorMessage, "Steam never confirmed the depot")
-    try assertNoStaging(in: root)
-  }
-
-  func testSignInOnlyNeverChecksFreeSpace() async throws {
-    let root = try makeRuntime("printf 'Waiting for user info...OK\\n'")
-    defer { try? FileManager.default.removeItem(at: root) }
-    let disk = FreeSpaceProbe(0)
-    let downloader = WorkshopDownloader(
-      sessionDirectory: root.appendingPathComponent("SteamSession"),
-      runtimeProvider: ShellRuntimeProvider(), networkMonitor: FixtureNetworkMonitor(),
-      freeSpace: disk.measure)
-    downloader.signIn(
-      username: "localtest", executable: root.appendingPathComponent("runtime/steamcmd"),
-      root: root, rememberSession: false)
-    try await waitForStop(downloader)
-    XCTAssertNil(downloader.errorMessage, "Signing in writes nothing worth a disk check")
-    XCTAssertTrue(disk.questions.isEmpty)
     try assertNoStaging(in: root)
   }
 

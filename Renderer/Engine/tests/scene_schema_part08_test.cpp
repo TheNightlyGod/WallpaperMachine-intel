@@ -8,6 +8,7 @@
 
 #include "Fs/MemBinaryStream.h"
 #include "Runtime/RuntimeImageSource.hpp"
+#include "Scene/SpecTexs.hpp"
 #include "Text/TextGlyphMesh.hpp"
 #include "Text/TextLayer.hpp"
 #include "Utils/Logging.h"
@@ -22,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace
@@ -199,6 +201,26 @@ TEST(CreateLayerFromModel, ACopyableModelOfTheSameShapeIsMadeAsAControl)
     EXPECT_TRUE(run.rt().scriptErrors().empty());
     const auto names = run.RootNames();
     EXPECT_TRUE(std::any_of(names.begin(), names.end(), [](const std::string& name) { return name.rfind("__generated_layer_", 0) == 0; }));
+}
+
+TEST(CreateLayerFromModel, ARegisteredBinaryModelDrawsItsOwnSubmeshesAndEnablesSceneDepth)
+{
+    Played run(Json::array(), LeafModelAssets());
+    ASSERT_TRUE(run.ok());
+    const auto key = run.rt().CreateLayerFromTemplate("planet.mdl", "");
+    ASSERT_FALSE(key.empty());
+    auto* node = run.Root(key);
+    ASSERT_NE(node, nullptr);
+    ASSERT_NE(node->Mesh(), nullptr);
+    EXPECT_EQ(node->Mesh()->Submeshes().size(), 2u);
+    EXPECT_EQ(node->Mesh()->MaterialSlots().size(), 2u);
+    auto* target = run.scene().FindRenderTarget(SpecTex_Default);
+    ASSERT_NE(target, nullptr);
+    EXPECT_TRUE(target->withDepth);
+    EXPECT_EQ(run.rt().ModelFlag(key, "castshadow"), true);
+    EXPECT_TRUE(run.rt().DestroyLayer(key));
+    EXPECT_EQ(run.Root(key), nullptr);
+    EXPECT_FALSE(run.rt().ModelFlag(key, "castshadow").has_value());
 }
 
 // R-8.02 / B-8.02
@@ -791,6 +813,64 @@ function throws(fn, what) {
     throw new Error('check failed: no exception for ' + what);
 }
 )JS";
+
+class ScriptedModelMsaa : public testing::TestWithParam<std::tuple<bool, bool>> {};
+
+TEST_P(ScriptedModelMsaa, ExistingAndNewMaterialsUseTheSameSceneSampleMode)
+{
+    const auto [authored_model, model_data] = GetParam();
+    const std::string source = model_data
+        ? "thisScene.createModelData({shapes: [{vertexBuffer: tri(0), vertexFormat: FORMAT, material: 'mat.json'}]})"
+        : "'planet.mdl'";
+    const auto script = kModelHelpers + "function make(name) { thisScene.createLayer(" + source +
+        ").name = name; }\n"
+        "export function init(value) { make('first'); make('second'); return value; }\n";
+    Json objects = Json::array({ ScriptOwner(1, script) });
+    if (authored_model) objects.push_back({ { "id", 2 }, { "model", "planet.mdl" }, { "visible", false } });
+    auto files = BasicAssets();
+    Add(files, LeafModelAssets());
+    files["/shaders/genericimage.frag"] = R"(
+#if BACKBUFFER_MS
+uniform vec4 g_MultisampleMarker;
+void main() { gl_FragColor = g_MultisampleMarker; }
+#else
+uniform vec4 g_SingleSampleMarker;
+void main() { gl_FragColor = g_SingleSampleMarker; }
+#endif
+)";
+    ParseRig rig(std::move(files));
+    SceneParseRequest request;
+    request.scene_id = "scripted-model-msaa";
+    request.project_properties = &rig.properties();
+    request.quality.msaa = 4;
+    int selections = 0;
+    request.select_msaa_samples = [&](uint32_t) { ++selections; return 2u; };
+    auto scene = WPSceneParser().Parse(request, Document(objects).dump(), rig.vfs(), rig.sound());
+    ASSERT_NE(scene, nullptr);
+    ASSERT_NE(scene->runtime, nullptr);
+    scene->runtime->Tick(1.0 / 60.0);
+    ASSERT_TRUE(scene->runtime->scriptErrors().empty());
+    const auto* target = scene->FindRenderTarget(SpecTex_Default);
+    ASSERT_NE(target, nullptr);
+    EXPECT_TRUE(target->withDepth);
+    EXPECT_EQ(target->sample_count, authored_model ? 2u : 1u);
+    EXPECT_EQ(selections, authored_model ? 1 : 0);
+    for (const char* name : { "owner", "first", "second" }) {
+        SCOPED_TRACE(name);
+        auto* node = FindRootChild(*scene, scene->runtime->ResolveLayerName(name));
+        ASSERT_NE(node, nullptr);
+        ASSERT_NE(node->Mesh(), nullptr);
+        ASSERT_NE(node->Mesh()->Material(), nullptr);
+        const auto& shader = node->Mesh()->Material()->customShader.shader;
+        ASSERT_NE(shader, nullptr);
+        ASSERT_TRUE(shader->rust_reflection_json.has_value());
+        const auto& reflection = *shader->rust_reflection_json;
+        EXPECT_EQ(reflection.find("g_MultisampleMarker") != std::string::npos, target->sample_count > 1);
+        EXPECT_EQ(reflection.find("g_SingleSampleMarker") != std::string::npos, target->sample_count == 1);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(BinaryAndModelData, ScriptedModelMsaa, testing::Combine(testing::Bool(), testing::Bool()));
 
 TEST(ScriptMadeModel, TheVertexFormatFlagsAreWallpaperEnginesWords)
 {

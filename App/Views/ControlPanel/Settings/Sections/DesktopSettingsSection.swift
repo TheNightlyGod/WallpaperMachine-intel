@@ -50,10 +50,27 @@ struct DesktopSettingsSection: View {
     note:
       "While you edit a wallpaper’s properties, your displays follow each change before you press Apply changes, and Revert puts the saved look back. Pictures, options that switch an effect on or off, and a video’s Wallpaper Engine options still wait for Apply changes. The lock screen and the Mission Control picture keep the saved look until you apply."
   )
+  static let switchTransitionStyle = SettingsItem(
+    id: "desktop.switch-transition-style", section: .desktop, group: desktop,
+    title: "Wallpaper transition",
+    note: "How the previous wallpaper leaves once the next one is ready. Reduce Motion always switches immediately.",
+    keywords: ["Fade", "Slide", "Zoom fade", "Wipe"])
+  static let switchTransitionDuration = SettingsItem(
+    id: "desktop.switch-transition-duration", section: .desktop, group: desktop,
+    title: "Transition duration")
 
   static let lockScreenSwitch = SettingsItem(
     id: "desktop.lock-screen", section: .desktop, group: lockScreen, title: "Animate lock screen",
     note: "Experimental")
+  static let lockScreenSource = SettingsItem(
+    id: "desktop.lock-screen-source", section: .desktop, group: lockScreen,
+    title: "Lock screen wallpaper",
+    note: "Choose a library wallpaper or saved playlist for the lock screen, or follow the desktop; each display needs an applied desktop wallpaper. Bound playlists rotate at low priority after unlock.",
+    keywords: ["Same as desktop", "Saved playlists"])
+  static let lockScreenPerDisplay = SettingsItem(
+    id: "desktop.lock-screen-per-display", section: .desktop, group: lockScreen,
+    title: "Different lock screen per display",
+    note: "Pick an independent wallpaper or saved playlist for each connected display instead of sharing one choice across all displays.")
   static let lockScreenStatus = SettingsItem(
     id: "desktop.lock-screen-status", section: .desktop, group: lockScreen,
     title: "Lock screen status", keywords: ["Retry"])
@@ -64,6 +81,15 @@ struct DesktopSettingsSection: View {
   static let screenSaverSwitch = SettingsItem(
     id: "desktop.screen-saver", section: .desktop, group: screenSaver,
     title: "Use wallpaper as screen saver", note: "Experimental")
+  static let screenSaverSource = SettingsItem(
+    id: "desktop.screen-saver-source", section: .desktop, group: screenSaver,
+    title: "Screen saver wallpaper",
+    note: "Choose a library wallpaper or saved playlist for the screen saver, independently of the lock screen and desktop. Bound playlists rotate at low priority after the screen saver stops.",
+    keywords: ["Same as desktop", "Saved playlists"])
+  static let screenSaverPerDisplay = SettingsItem(
+    id: "desktop.screen-saver-per-display", section: .desktop, group: screenSaver,
+    title: "Different screen saver per display",
+    note: "Pick an independent wallpaper or saved playlist for each connected display instead of sharing one choice across all displays.")
   static let screenSaverStatus = SettingsItem(
     id: "desktop.screen-saver-status", section: .desktop, group: screenSaver,
     title: "Screen saver status", keywords: ["Retry"])
@@ -73,12 +99,40 @@ struct DesktopSettingsSection: View {
 
   static let items = [
     desktopWallpapers, writeDesktopPicture, refreshMissionControl, keepWindowsOnClick, hideDesktopIcons,
-    hideNotch, livePropertyEdits,
-    lockScreenSwitch, lockScreenStatus, lockScreenContext, screenSaverSwitch, screenSaverStatus,
+    hideNotch, livePropertyEdits, switchTransitionStyle, switchTransitionDuration,
+    lockScreenSwitch, lockScreenSource, lockScreenPerDisplay, lockScreenStatus, lockScreenContext,
+    screenSaverSwitch, screenSaverSource, screenSaverPerDisplay, screenSaverStatus,
     screenSaverContext,
   ]
 
+  /// Transition duration is offered only when an animated transition style is selected.
+  @MainActor
+  static func unofferedItems(_ controller: PanelController) -> Set<String> {
+    controller.desktopSettings.showsSwitchTransitionDuration ? [] : [switchTransitionDuration.id]
+  }
+
+  /// 0.15 s to 2.00 s in 0.05 s steps (3…40).
+  static let transitionDurationSteps = 3...40
+
+  static func transitionDurationStep(for seconds: TimeInterval) -> Int {
+    let raw = Int((seconds * 20).rounded())
+    return min(max(raw, transitionDurationSteps.lowerBound), transitionDurationSteps.upperBound)
+  }
+
+  static func transitionDurationSeconds(for step: Int) -> TimeInterval {
+    Double(step) / 20
+  }
+
+  @MainActor
+  static func transitionDurationReadout(_ seconds: TimeInterval, locale: Locale? = nil) -> String {
+    let locale = locale ?? PanelLocale.shared.locale
+    let number = seconds.formatted(
+      .number.rounded(rule: .toNearestOrAwayFromZero).precision(.fractionLength(2)).grouping(.never).locale(locale))
+    return L("\(number) s")
+  }
+
   @Environment(PanelController.self) private var controller
+  @Environment(\.panelTheme) private var theme
 
   var body: some View {
     let desktop = controller.desktopSettings
@@ -98,9 +152,30 @@ struct DesktopSettingsSection: View {
         SettingsRow(Self.hideDesktopIcons) { SettingsSwitchControl(key: .hideDesktopIcons) }
         SettingsRow(Self.hideNotch) { SettingsSwitchControl(key: .hideNotch) }
         SettingsRow(Self.livePropertyEdits) { SettingsSwitchControl(key: .livePropertyEdits) }
+        SettingsRow(Self.switchTransitionStyle) {
+          SettingsMenuControl(
+            key: "switchTransitionStyle", saved: desktop.switchTransitionStyle,
+            options: SwitchTransitionStyle.allCases.map { SettingsMenuOption(value: $0, title: $0.title) }
+          ) { try await controller.setSwitchTransitionStyle($0) }
+        }
+        if desktop.showsSwitchTransitionDuration {
+          SettingsRow(Self.switchTransitionDuration) {
+            SettingsSliderControl(
+              key: "switchTransitionDuration",
+              saved: Self.transitionDurationStep(for: desktop.switchTransitionDuration),
+              range: Self.transitionDurationSteps,
+              readout: { Self.transitionDurationReadout(Self.transitionDurationSeconds(for: $0)) }
+            ) { try await controller.setSwitchTransitionDuration(Self.transitionDurationSeconds(for: $0)) }
+          }
+        }
       }
       SettingsGroup(Self.lockScreen, in: .desktop) {
         SettingsRow(Self.lockScreenSwitch) { SettingsSwitchControl(key: .lockScreenEnabled) }
+        SettingsRow(Self.lockScreenSource) { NativeWallpaperSourceControl(kind: .lockScreen) }
+        perDisplayToggleRow(Self.lockScreenPerDisplay, kind: .lockScreen, state: controller.lockScreenState)
+        if controller.nativeWallpaperUsesPerDisplay(.lockScreen), search.shows(Self.lockScreenPerDisplay) {
+          perDisplaySourceRows(kind: .lockScreen)
+        }
         statusRow(Self.lockScreenStatus, controller.lockScreenState)
         if search.shows(Self.lockScreenStatus), let error = controller.lockScreenState.error {
           SettingsErrorLine(message: error)
@@ -108,7 +183,7 @@ struct DesktopSettingsSection: View {
         SettingsDisclosure(Self.lockScreenContext) {
           SettingsProse {
             Text(
-              "Lock screen animation uses private macOS APIs and may stop working after a macOS update. While it is on, the app takes over only the Desktop wallpaper selection on displays with an applied wallpaper, and reloads the macOS wallpaper service. The screen saver is a separate choice below. Turning this off restores the Desktop choices; quitting restores all choices the app changed and keeps other wallpaper changes."
+              "Lock screen animation uses the native Desktop wallpaper provider and private macOS APIs. While unlocked, it still shows each display’s desktop wallpaper; your lock screen choice does not replace it. Enabling this takes over the Desktop selection on displays with an applied wallpaper and reloads the macOS wallpaper service. Turning it off restores the previous Desktop choices. Quitting restores all choices the app changed and keeps other wallpaper changes. A macOS update may stop this experimental feature from working."
             )
             Text(
               "It keeps separate copies of wallpaper files, which uses extra disk space, and may not render on every macOS version. Pause and battery settings still apply."
@@ -118,6 +193,11 @@ struct DesktopSettingsSection: View {
       }
       SettingsGroup(Self.screenSaver, in: .desktop) {
         SettingsRow(Self.screenSaverSwitch) { SettingsSwitchControl(key: .screenSaverEnabled) }
+        SettingsRow(Self.screenSaverSource) { NativeWallpaperSourceControl(kind: .screenSaver) }
+        perDisplayToggleRow(Self.screenSaverPerDisplay, kind: .screenSaver, state: controller.screenSaverState)
+        if controller.nativeWallpaperUsesPerDisplay(.screenSaver), search.shows(Self.screenSaverPerDisplay) {
+          perDisplaySourceRows(kind: .screenSaver)
+        }
         statusRow(Self.screenSaverStatus, controller.screenSaverState)
         if search.shows(Self.screenSaverStatus), let error = controller.screenSaverState.error {
           SettingsErrorLine(message: error)
@@ -125,7 +205,7 @@ struct DesktopSettingsSection: View {
         SettingsDisclosure(Self.screenSaverContext) {
           SettingsProse {
             Text(
-              "Requires macOS 26 or later. Uses each display’s applied wallpaper as its screen saver, including scenes, videos, web wallpapers and still images. This experimental feature uses private macOS APIs and may stop working after an update."
+              "Requires macOS 26 or later. Same as desktop follows each display’s applied wallpaper; a library choice uses that wallpaper for the screen saver instead. Scenes, videos, web wallpapers and still images are supported. This experimental feature uses private macOS APIs and may stop working after an update."
             )
             Text(
               "The screen saver choice is independent of lock screen animation. It changes only the Idle wallpaper selection and reloads the macOS wallpaper service. Turning it off restores the previous screen saver without changing the Desktop selection, and keeps screen saver changes made elsewhere. Pause and battery settings still apply."
@@ -161,6 +241,55 @@ struct DesktopSettingsSection: View {
         }
         .help(L("Open \(settings.text(SettingsSection.displays.title))"))
         SettingsSwitchControl(key: .desktopWallpapers)
+      }
+    }
+  }
+
+  private func perDisplayToggleRow(
+    _ item: SettingsItem, kind: LockScreenState.Kind, state: LockScreenState
+  ) -> some View {
+    let detail = kind == .lockScreen ? "lockScreen" : "screenSaver"
+    return SettingsRow(item) {
+      Toggle(
+        noLabel,
+        isOn: Binding(
+          get: { controller.nativeWallpaperUsesPerDisplay(kind) },
+          set: { enabled in
+            controller.launch(PanelActionCoordinator.key("nativeWallpaperPerDisplay", detail: detail)) {
+              try await controller.setNativeWallpaperUsesPerDisplay(enabled, for: kind)
+            }
+          })
+      )
+      .toggleStyle(.switch)
+      .labelsHidden()
+      .disabled(!state.isSwitchEnabled || controller.settings.isLocked())
+    }
+  }
+
+  @ViewBuilder
+  private func perDisplaySourceRows(kind: LockScreenState.Kind) -> some View {
+    let displays = controller.nativeWallpaperDisplaySources(kind)
+    if displays.isEmpty {
+      Text("Connect a display to assign individual wallpapers.")
+        .font(.panel(.footnote))
+        .foregroundStyle(theme.surface.muted.color)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    } else {
+      ForEach(displays) { display in
+        HStack(spacing: 12) {
+          Text(verbatim: display.title)
+            .font(.panel(.body))
+            .foregroundStyle(theme.surface.text.color)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          NativeWallpaperSourceControl(
+            kind: kind, displayUUID: display.id, displayTitle: display.title)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
       }
     }
   }

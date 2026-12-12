@@ -2,5 +2,4 @@
 # builds and CI on one compiler and CI's renderer cache valid until the pin moves.
 # Raise it on purpose, in a change of its own (docs/build.md).
 [toolchain]
-[toolchain]
 channel = "stable"

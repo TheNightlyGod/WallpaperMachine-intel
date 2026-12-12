@@ -13,7 +13,10 @@ extension PanelController {
         isOn: settings.launchAtLoginEnabled, isAvailable: settings.launchAtLoginAvailable,
         needsApproval: settings.launchAtLoginNeedsApproval),
       hidesAfterActivating: hidesAfterActivating,
-      playsLibraryPreviewsOnHover: PanelPreferences.playsLibraryPreviewsOnHover(in: defaults))
+      playsLibraryPreviewsOnHover: PanelPreferences.playsLibraryPreviewsOnHover(in: defaults),
+      playsCarouselAnimatedPreviews: PanelPreferences.playsCarouselAnimatedPreviews(in: defaults),
+      showsMenuBarIcon: MenuBarIconVisibility.isShown(in: defaults),
+      showsEnergyInMenuBar: MenuBarEnergyPreference.isOn(in: defaults))
   }
 
   var desktopSettings: DesktopSettings {
@@ -26,7 +29,9 @@ extension PanelController {
       keepsWindowsOnWallpaperClick: !DesktopClickRevealPreference.isEnabled,
       hidesDesktopIcons: !FinderDesktopIcons().areShown,
       hidesNotch: NotchMaskController.isEnabled(defaults: defaults),
-      livePropertyEdits: LivePropertyEditing.isEnabled(defaults: defaults))
+      livePropertyEdits: LivePropertyEditing.isEnabled(defaults: defaults),
+      switchTransitionStyle: playback.switchTransitionStyle,
+      switchTransitionDuration: playback.switchTransitionDuration)
   }
 
   /// The Animate lock screen row and its quick tile.
@@ -51,6 +56,8 @@ extension PanelController {
       mutedWallpaperCount: Int(settings.mutedWallpaperCount),
       desktopCoveredAction: playback.desktopCoveredAction,
       playsOnlyOnActiveDisplay: playback.playsOnlyOnActiveDisplay,
+      hidesWindowsForScreenTime: playback.hidesWindowsForScreenTime,
+      writesDesktopPicture: playback.writesDesktopPicture,
       otherAudioAction: playback.otherAudioAction, otherAudioVolume: playback.otherAudioVolume,
       otherAppInFrontAction: playback.otherAppInFrontAction, displaySleepAction: playback.displaySleepAction,
       batteryMode: settings.batteryMode, onBatteryPower: settings.onBatteryPower,
@@ -123,12 +130,23 @@ extension PanelController {
 
   var storageState: StorageState {
     _ = systemReadingsRevision
+    _ = revisions.libraryMetrics
     let settings = store.settingsSnapshot
+    let libraryIDs = store.librarySnapshot.wallpapers.map(\.id)
+    let libraryBytes = libraryMetrics.totalBytes(for: libraryIDs, revision: store.libraryRefreshRevision)
+    let disk = storageDiskMetrics
+    let metrics = StorageMetrics(
+      libraryBytes: libraryBytes,
+      userAssetsBytes: disk.userAssetsBytes,
+      volumeFreeBytes: disk.volumeFreeBytes,
+      isMeasuring: disk.isMeasuring || (libraryBytes == nil && disk.hasMeasured),
+      hasMeasuredDisk: disk.hasMeasured)
     return StorageState(
       shaderCacheBytes: settings.storage.shaderCacheSizeBytes,
       logBytes: settings.storage.logs.activeFileSizeBytes, userAssetsPath: settings.userAssetsPath,
       userAssetsReleasedBytes: userAssetsReleasedBytes, verboseLogging: settings.verboseLogging,
-      inspectsWebWallpapers: WebWallpaperInspection.isEnabled(defaults: defaults))
+      inspectsWebWallpapers: WebWallpaperInspection.isEnabled(defaults: defaults),
+      metrics: metrics)
   }
 
   var aboutInfo: AboutInfo {
@@ -151,20 +169,5 @@ extension PanelController {
       isBusy: backup.busy, hasPendingRestore: backup.pendingRestore,
       preview: backup.preview.map(BackupPresentation.Preview.init), status: backup.status,
       error: backup.error)
-  }
-
-  /// The About › Updates card for the updater's state. `locale` words the time a rate limit ends.
-  func updatePresentation(locale: Locale = .current) -> UpdatePresentation {
-    var presentation = UpdatePresentation(
-      state: updater.state, notes: updater.releaseNotes, rateLimitedUntil: updater.rateLimitedUntil,
-      locale: locale)
-    presentation.isBusy = presentation.isBusy || updater.isChecking || updater.isRestoring
-    if updater.isVerifyingDownload { presentation.statusText = L("Verifying update…") }
-    if updater.hasDownloadedUpdate && !updater.state.isBusy {
-      presentation.action = updater.canInstallInPlace ? .installUpdate : nil
-      presentation.actionLabel = updater.canInstallInPlace ? L("Restart and Install") : ""
-      presentation.showsReveal = true
-    }
-    return presentation
   }
 }

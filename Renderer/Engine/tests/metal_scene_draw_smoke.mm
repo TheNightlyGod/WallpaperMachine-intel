@@ -3063,7 +3063,7 @@ varying vec3 v_ScreenPos;
 void main() {
     vec4 color = v_TexCoord.x > 0.75 ? vec4(1.0, 0.0, 0.0, 1.0)
                : (v_TexCoord.x > 0.25 ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(0.0, 0.0, 1.0, 1.0));
-    color.a *= texSample2D(g_Texture0, v_TexCoord).a;
+    color *= texSample2D(g_Texture0, v_TexCoord);
 #if CLIPPINGTARGET
     vec2 screenUV = (v_ScreenPos.xy / v_ScreenPos.z) * 0.5 + 0.5;
     color.a *= texSample2D(g_Texture8, screenUV).r;
@@ -3147,11 +3147,137 @@ TEST_F(MetalSceneDraw, EachPuppetMaskStartsFromAClearedTarget)
     const auto picture = DrawWithRenderer(*loaded.scene, 384, 256, 2, 1.0 / 60.0);
     ASSERT_TRUE(picture.error.empty()) << picture.error;
     ASSERT_EQ(picture.rgb.size(), 384u * 256u * 3u);
-    // a = 128/255 over the blue base: green 128 / blue 127, then red 128 over that.
+    // WE 2.8.0.42 (probe M12) draws each mask right after its source part: piece 2 (blue),
+    // mask 0 + piece 0 (green at 128/255), piece 3 (opaque blue, covering piece 0 where they
+    // overlap), then mask 1 (cleared) + piece 1 (red at 128/255).
     const struct { uint32_t x; std::array<int, 3> rgb; const char* where; } cells[] = {
         { 96, { 0, 128, 127 }, "mask 0 only: green at half, no red" },
-        { 192, { 128, 64, 63 }, "both masks: green, then red, each at half" },
+        { 192, { 128, 0, 127 }, "overlap: piece 3 covers piece 0 before red draws at half over piece 3" },
         { 288, { 128, 0, 127 }, "mask 1 only: red at half, no green" },
+    };
+    for (const auto& cell : cells) {
+        const auto got = CardColourAt(picture, cell.x);
+        for (std::size_t c = 0; c < 3; ++c) EXPECT_NEAR(got[c], cell.rgb[c], 1) << cell.where << " channel " << c;
+    }
+}
+
+TEST_F(MetalSceneDraw, APuppetEffectPreservesClippingWhenDrawingTheProcessedPicture)
+{
+    const auto dir = root_ / "puppet-effect-mask";
+    const auto project = WriteMaskedPuppetFixture(
+        dir, { { -128, 64, 0.125f }, { -80, 128, 0.875f }, { 0, 32, 0.5f } },
+        { { { 1 }, { 0 } } });
+    std::filesystem::create_directories(dir / "effects");
+    std::ofstream(dir / "effects/dim.json") <<
+        R"({"name":"dim","passes":[{"material":"materials/dim.json"}]})";
+    std::ofstream(dir / "materials/dim.json") <<
+        R"({"passes":[{"shader":"dim","blending":"normal","cullmode":"nocull",)"
+        R"("depthtest":"disabled","depthwrite":"disabled","textures":[null]}]})";
+    std::ofstream(dir / "shaders/dim.vert") << kStandInVertexShader;
+    std::ofstream(dir / "shaders/dim.frag") << R"(
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * vec4(0.5, 0.5, 0.5, 1.0);
+}
+)";
+    auto layout = nlohmann::json::parse(std::ifstream(dir / "layout.json"));
+    layout["objects"][0]["effects"] = nlohmann::json::array({
+        { { "file", "effects/dim.json" }, { "visible", true } } });
+    std::ofstream(dir / "layout.json") << layout;
+
+    LoadedScene loaded;
+    std::string error;
+    ASSERT_TRUE(LoadScene(project, dir / "cache", loaded, error)) << error;
+    const auto picture = DrawWithRenderer(*loaded.scene, 384, 256, 2, 1.0 / 60.0);
+    ASSERT_TRUE(picture.error.empty()) << picture.error;
+    ASSERT_EQ(picture.rgb.size(), 384u * 256u * 3u);
+    const struct { uint32_t x; std::array<int, 3> rgb; const char* where; } cells[] = {
+        { 80, { 0, 0, 128 }, "only the dimmed blue base" },
+        { 144, { 64, 0, 64 }, "half-masked, dimmed red over the blue base" },
+        { 208, { 0, 128, 0 }, "the later opaque green piece covers the masked red piece" },
+        { 288, { 0, 0, 0 }, "the red piece extends here but its mask does not" },
+    };
+    for (const auto& cell : cells) {
+        const auto got = CardColourAt(picture, cell.x);
+        for (std::size_t c = 0; c < 3; ++c) EXPECT_NEAR(got[c], cell.rgb[c], 1) << cell.where << " channel " << c;
+    }
+}
+
+TEST_F(MetalSceneDraw, AClippedPuppetPartDrawsAfterItsMaskSourceAndBeforeLaterPartsBothDirectlyAndWithEffects)
+{
+    // A clipped part whose part index precedes its mask source (e.g. iris before sclera, with
+    // lashes after sclera) draws after its mask source and before later unclipped parts, both
+    // directly and through an effect chain (WE 2.8.0.42 probe Q1 / direct vs effect parity).
+    for (const bool with_effect : { false, true }) {
+        SCOPED_TRACE(with_effect ? "with_effect" : "direct");
+        const auto dir = root_ / (with_effect ? "puppet-clipped-before-source-effect"
+                                              : "puppet-clipped-before-source-direct");
+        // Piece 0: red (clipped by piece 1), Piece 1: blue (mask source), Piece 2: green (later foreground).
+        const auto project = WriteMaskedPuppetFixture(
+            dir, { { -128, 128, 0.875f }, { -128, 64, 0.125f }, { 0, 32, 0.5f } },
+            { { { 0 }, { 1 } } });
+        if (with_effect) {
+            std::filesystem::create_directories(dir / "effects");
+            std::ofstream(dir / "effects/dim.json") <<
+                R"({"name":"dim","passes":[{"material":"materials/dim.json"}]})";
+            std::ofstream(dir / "materials/dim.json") <<
+                R"({"passes":[{"shader":"dim","blending":"normal","cullmode":"nocull",)"
+                R"("depthtest":"disabled","depthwrite":"disabled","textures":[null]}]})";
+            std::ofstream(dir / "shaders/dim.vert") << kStandInVertexShader;
+            std::ofstream(dir / "shaders/dim.frag") << R"(
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = texSample2D(g_Texture0, v_TexCoord) * vec4(0.5, 0.5, 0.5, 1.0);
+}
+)";
+            auto layout = nlohmann::json::parse(std::ifstream(dir / "layout.json"));
+            layout["objects"][0]["effects"] = nlohmann::json::array({
+                { { "file", "effects/dim.json" }, { "visible", true } } });
+            std::ofstream(dir / "layout.json") << layout;
+        }
+        LoadedScene loaded;
+        std::string error;
+        ASSERT_TRUE(LoadScene(project, dir / "cache", loaded, error)) << error;
+        const auto picture = DrawWithRenderer(*loaded.scene, 384, 256, 2, 1.0 / 60.0);
+        ASSERT_TRUE(picture.error.empty()) << picture.error;
+        ASSERT_EQ(picture.rgb.size(), 384u * 256u * 3u);
+        const std::array<int, 3> masked_red = with_effect ? std::array<int, 3> { 64, 0, 64 }
+                                                          : std::array<int, 3> { 128, 0, 127 };
+        const std::array<int, 3> foreground = with_effect ? std::array<int, 3> { 0, 128, 0 }
+                                                          : std::array<int, 3> { 0, 255, 0 };
+        const struct { uint32_t x; std::array<int, 3> rgb; const char* where; } cells[] = {
+            { 144, masked_red, "clipped red draws over its later blue mask source" },
+            { 208, foreground, "later opaque green foreground covers the masked red piece" },
+            { 288, { 0, 0, 0 }, "outside the mask source, the red piece is clipped away" },
+        };
+        for (const auto& cell : cells) {
+            const auto got = CardColourAt(picture, cell.x);
+            for (std::size_t c = 0; c < 3; ++c) EXPECT_NEAR(got[c], cell.rgb[c], 1) << cell.where << " channel " << c;
+        }
+    }
+}
+
+TEST_F(MetalSceneDraw, AClippedPuppetPartDrawsAtItsMaskAnchorBeforeInterveningUnclippedParts)
+{
+    // WE 2.8.0.42 probe Q3: piece 0 blue (mask source), piece 1 green (unclipped), piece 2 red
+    // (clipped by piece 0). Because piece 2 anchors at piece 0, draw order is 0 -> 2 -> 1, so
+    // piece 1 covers the clipped piece 2 where they overlap.
+    const auto dir = root_ / "puppet-clipped-anchored-before-unclipped";
+    const auto project = WriteMaskedPuppetFixture(
+        dir, { { -128, 64, 0.125f }, { -64, 128, 0.5f }, { -128, 128, 0.875f } },
+        { { { 2 }, { 0 } } });
+    LoadedScene loaded;
+    std::string error;
+    ASSERT_TRUE(LoadScene(project, dir / "cache", loaded, error)) << error;
+    const auto picture = DrawWithRenderer(*loaded.scene, 384, 256, 2, 1.0 / 60.0);
+    ASSERT_TRUE(picture.error.empty()) << picture.error;
+    ASSERT_EQ(picture.rgb.size(), 384u * 256u * 3u);
+    const struct { uint32_t x; std::array<int, 3> rgb; const char* where; } cells[] = {
+        { 96, { 128, 0, 127 }, "piece 0 and clipped piece 2 only: red at half over blue" },
+        { 192, { 0, 255, 0 }, "intervening unclipped piece 1 covers clipped piece 2" },
+        { 288, { 0, 255, 0 }, "piece 1 outside mask source" },
     };
     for (const auto& cell : cells) {
         const auto got = CardColourAt(picture, cell.x);
@@ -6080,7 +6206,7 @@ std::shared_ptr<SceneMesh> MakeMdlQuadMesh(std::shared_ptr<SceneMaterial> materi
     mdl.meshes.push_back(std::move(quad));
 
     auto mesh = std::make_shared<SceneMesh>();
-    WPMdlParser::GenPuppetMesh(*mesh, mdl, false);
+    WPMdlParser::GenPuppetMesh(*mesh, mdl, WPMdlParser::MaskDraw::Omit);
     mesh->MaterialSlots().push_back(std::move(material));
     return mesh;
 }
@@ -8906,6 +9032,12 @@ TEST_F(MetalSceneDraw, AVideoLayerKeepsConvertingWhileTheSettingIsOff)
             ASSERT_TRUE(SettleVariantTranslation(*loaded.scene, &variant_error)) << variant_error;
             EXPECT_TRUE(DrawUntilVideoPath(render, *loaded.scene, SceneVideoPath::Nv12Direct))
                 << "a running scene never picked the setting up";
+            SetMetalVideoPlaneSamplingEnabled(false);
+            ASSERT_TRUE(render.drawFrame(*loaded.scene)) << render.lastError();
+            EXPECT_EQ(render.VideoPath(), SceneVideoPath::Nv12Converted);
+            SetMetalVideoPlaneSamplingEnabled(true);
+            ASSERT_TRUE(render.drawFrame(*loaded.scene)) << render.lastError();
+            EXPECT_EQ(render.VideoPath(), SceneVideoPath::Nv12Direct);
         }
 
         render.destroy();
@@ -11092,6 +11224,51 @@ TEST_F(MetalSceneDraw, AnEffectsUvOffsetIsAFractionOfTheCard)
                 EXPECT_NEAR(boxes[false].bottom, boxes[true].bottom, 1);
             }
         }
+    }
+}
+
+TEST_F(MetalSceneDraw, ATallOrWideTextLayerBeyond4096TexelsDrawsItsEndsThroughAnEffect)
+{
+    // A text layer authored at a large point size and scaled down (such as 5572x544 or
+    // 706x10659) can exceed 4096 card texels on an axis. Its effect buffers match the card
+    // up to the GPU's 16384 texture limit, as Wallpaper Engine does, so glyphs near either
+    // end of the card are not clipped off.
+    for (const bool vertical : { false, true }) {
+        SCOPED_TRACE(vertical ? "vertical" : "horizontal");
+        const std::string text =
+            vertical ? "M\\n\\n\\n\\n\\n\\n\\nM" : ("M" + std::string(28, ' ') + "M");
+        const std::string style =
+            vertical
+                ? R"(,"pointsize":160,"scale":[0.03,0.03,1],"horizontalalign":"center","verticalalign":"center","padding":32)"
+                : R"(,"pointsize":160,"scale":[0.05,0.05,1],"horizontalalign":"center","verticalalign":"center","padding":32)";
+        std::map<bool, LitBox> boxes;
+        for (const bool with_effect : { false, true }) {
+            const std::string name = std::string("text-over-4096-") + (vertical ? "v-" : "h-") +
+                                     (with_effect ? "effect" : "plain");
+            const auto project = WriteTextFixture(root_ / name, text, with_effect, {}, style);
+            LoadedScene loaded;
+            std::string error;
+            ASSERT_TRUE(LoadScene(project, root_ / (name + "-cache"), loaded, error)) << error;
+            ASSERT_NE(loaded.scene->runtime, nullptr);
+            const auto layout = loaded.scene->runtime->NodeTextLayout("caption");
+            ASSERT_TRUE(layout.has_value());
+            if (vertical) {
+                ASSERT_GT(layout->card.y(), 4096.0f);
+                ASSERT_LT(layout->card.y(), 16384.0f);
+            } else {
+                ASSERT_GT(layout->card.x(), 4096.0f);
+                ASSERT_LT(layout->card.x(), 16384.0f);
+            }
+            const auto picture = DrawWithRenderer(*loaded.scene, 384, 256, 3, 1.0 / 60.0);
+            ASSERT_TRUE(picture.error.empty()) << picture.error;
+            boxes[with_effect] = LitBoxOf(picture);
+            ASSERT_TRUE(boxes[with_effect].any())
+                << (with_effect ? "effect clipped both ends of the text" : "plain baseline missing");
+        }
+        EXPECT_NEAR(boxes[true].left, boxes[false].left, 2);
+        EXPECT_NEAR(boxes[true].right, boxes[false].right, 2);
+        EXPECT_NEAR(boxes[true].top, boxes[false].top, 2);
+        EXPECT_NEAR(boxes[true].bottom, boxes[false].bottom, 2);
     }
 }
 
@@ -16752,6 +16929,7 @@ WallpaperScalingMode CompareScalingFromEnvironment(
         { "fit", WallpaperScalingMode::FIT },
         { "fill", WallpaperScalingMode::FILL },
         { "fit_blurred", WallpaperScalingMode::FIT_BLURRED },
+        { "fill_blurred", WallpaperScalingMode::FILL_BLURRED },
     };
     const auto found = modes.find(text);
     if (found == modes.end()) {
@@ -18570,12 +18748,16 @@ TEST_F(MetalSceneDraw, InterleavedFeedbackCopiesPreserveEachReadersImage)
     const std::string ac = "_rt_interleaved_a_copy";
     const std::string b = "_rt_effect_pingpong_interleaved_b";
     const std::string bc = "_rt_interleaved_b_copy";
-    std::array<std::vector<std::vector<uint8_t>>, 2> reference;
+    const std::string previous = "_rt_previous_scene_reader";
+    std::array<std::vector<std::vector<uint8_t>>, 3> reference;
     for (const bool optimise : { false, true }) {
         SCOPED_TRACE(optimise ? "texture trades" : "copy blits");
         wallpaper::render::SetSceneOptimizationEnabled(optimise);
         const std::string name = optimise ? "interleaved-on" : "interleaved-off";
         const auto project = WriteFeedbackFixture(root_ / name);
+        std::ofstream(root_ / name / "shaders/metal_probe.frag")
+            << "uniform float g_Time;\nvarying vec2 v_TexCoord;\n"
+               "void main(){gl_FragColor=vec4(v_TexCoord.x,frac(v_TexCoord.y+g_Time),0.25,1.0);}";
         LoadedScene loaded;
         std::string error;
         ASSERT_TRUE(LoadScene(project, root_ / (name + "-cache"), loaded, error)) << error;
@@ -18593,6 +18775,13 @@ TEST_F(MetalSceneDraw, InterleavedFeedbackCopiesPreserveEachReadersImage)
         ASSERT_NE(broad_lens, nullptr);
         broad_lens->SetScale(linalg::Vector3f { 2.0f, 2.0f, 1.0f });
         loaded.scene->renderTargets[b] = SceneRenderTarget { .width = 384, .height = 256 };
+
+        // As for a layer with a texture link, the compile plan records read-before-write
+        // inputs in execution order so the independent reader can catch up.
+        loaded.scene->layer_texture_sources.insert(1);
+        loaded.scene->renderTargets[previous] = loaded.scene->renderTargets[b];
+        loaded.scene->renderTargets[b].carriesPreviousFrame = true;
+        loaded.scene->renderTargets[b].allowReuse = true;
 
         @autoreleasepool {
             CAMetalLayer* layer   = [CAMetalLayer layer];
@@ -18618,6 +18807,9 @@ TEST_F(MetalSceneDraw, InterleavedFeedbackCopiesPreserveEachReadersImage)
             // Both final draws leave coloured pixels outside their small quad
             // untouched, so losing either opening copy changes the image.
             rg::RenderGraph graph;
+            // This independent target reads the previous frame. The reuse table now
+            // tracks B's signature even though B is redrawn every frame.
+            AddDraw(graph, lens, previous, { b });
             AddDraw(graph, tile, a, {});
             AddCopy(graph, a, ac);
             AddDraw(graph, broad_lens, b, { ac });
@@ -18634,7 +18826,7 @@ TEST_F(MetalSceneDraw, InterleavedFeedbackCopiesPreserveEachReadersImage)
                 const auto counts = render.LastFrameEncodeCountsForTests();
                 EXPECT_EQ(counts.blit_passes, optimise ? 0u : 2u);
                 std::size_t target_index = 0;
-                for (const auto& key : { a, b }) {
+                for (const auto& key : { a, b, previous }) {
                     SCOPED_TRACE(key + " frame " + std::to_string(frame));
                     uint32_t width = 0, height = 0;
                     std::vector<uint8_t> pixels;
@@ -19701,6 +19893,26 @@ TEST_F(MetalSceneDraw, AnEffectChainThatOverwritesItsBuffersOpensThemWithAClearA
     EXPECT_EQ(on.counts.render_passes, off.counts.render_passes) << "the elision changed how passes share render passes";
 }
 
+TEST_F(MetalSceneDraw, AReusedColorDescriptorFollowsTheTargetAndLoadActionOfEachPass)
+{
+    RestoreAttachmentSwitches restore;
+    const auto root = root_ / "color-descriptor";
+    ChainEffect partial { .before_write = "if (v_TexCoord.x < 0.3) discard;" };
+    const auto project = WriteEffectChainFixture(root, {ChainEffect {}, partial, ChainEffect {}, partial});
+    const bool previous = MetalRender::SetColorDescriptorReuseForTests(false);
+    const auto off = DrawWithAttachmentSwitches(project, root / "cache", true, true, 3);
+    MetalRender::SetColorDescriptorReuseForTests(true);
+    const auto on = DrawWithAttachmentSwitches(project, root / "cache", true, true, 3);
+    MetalRender::SetColorDescriptorReuseForTests(previous);
+    ASSERT_EQ(on.frames.size(), 3u);
+    ASSERT_FALSE(on.frames.front().empty());
+    EXPECT_NE(on.frames.front(), on.frames.back());
+    EXPECT_EQ(off.frames, on.frames);
+    EXPECT_GT(on.counts.render_passes, 2u);
+    EXPECT_GT(on.counts.loaded_passes, 0u);
+    EXPECT_EQ(off.counts.loaded_passes, on.counts.loaded_passes);
+}
+
 TEST_F(MetalSceneDraw, AnEffectPassThatMayLeaveTexelsAloneKeepsLoadingItsBuffer)
 {
     // The second effect of the chain cannot be proven to write every texel, or to write every
@@ -20258,7 +20470,8 @@ struct CopyTradeRun
 CopyTradeRun DrawWithCopyTrades(const std::filesystem::path& project, const std::filesystem::path& cache,
                                 bool trades, int frames, const WeUserOptions& options = {},
                                 const std::function<void(Scene&)>&      adjust = {},
-                                const std::function<bool(int, Scene&)>& before = {})
+                                const std::function<bool(int, Scene&)>& before = {},
+                                bool read_radiance = false)
 {
     MetalRender::SetCopyTradesForTests(trades);
     CopyTradeRun run;
@@ -20298,7 +20511,17 @@ CopyTradeRun DrawWithCopyTrades(const std::filesystem::path& project, const std:
             }
             EXPECT_FALSE(scene.runtime != nullptr && scene.runtime->ConsumeSceneGraphMutationFlag())
                 << "frame " << frame << " asked for a new graph";
-            run.frames.push_back(ReadOutput(render, scene));
+            if (read_radiance) {
+                std::vector<float> colour;
+                std::vector<uint8_t> rgba;
+                uint32_t width, height;
+                EXPECT_TRUE(render.ReadRenderTargetForTests(scene.ResolveRenderTargetName(SpecTex_Default),
+                                                             rgba, width, height, &colour));
+                const auto* bytes = reinterpret_cast<const uint8_t*>(colour.data());
+                run.frames.emplace_back(bytes, bytes + colour.size() * sizeof(float));
+            } else {
+                run.frames.push_back(ReadOutput(render, scene));
+            }
             run.counts.push_back(render.LastFrameEncodeCountsForTests());
         }
         render.destroy();
@@ -20634,6 +20857,8 @@ InvisibleWorkRun DrawWithInvisibleWorkSwitches(const std::filesystem::path& proj
         }
         render.UpdateCameraFillMode(scene, FillMode::ASPECTFIT);
         for (int frame = 0; frame < frames; ++frame) {
+            scene.targetFps = 60;
+            if (scene.paritileSys != nullptr) scene.paritileSys->Emitt();
             if (scene.runtime != nullptr) {
                 scene.runtime->Tick(1.0 / 60.0);
                 scene.runtime->PumpTextLayerCache();
@@ -20641,6 +20866,7 @@ InvisibleWorkRun DrawWithInvisibleWorkSwitches(const std::filesystem::path& proj
                 (void)tests::ApplyRuntimeSceneChanges(render, scene, graph, false, &change_error);
                 EXPECT_TRUE(change_error.empty()) << change_error;
             }
+            if (scene.paritileSys != nullptr) scene.paritileSys->RebuildVisibleMeshes();
             if (frame == rebuild_at) {
                 EXPECT_TRUE(render.clearLastRenderGraphForRebuild());
                 graph = sceneToRenderGraph(scene);
@@ -21004,5 +21230,298 @@ TEST_F(MetalSceneDraw, ACopyOfTheSceneForAHiddenLensIsLeftOutUntilTheLensIsShown
                     << "the hidden lens's copy was still made";
             }
         }
+    }
+}
+
+TEST_F(MetalSceneDraw, FramebufferFetchPreservesTheCopiedPixelAndFallsBackForOverdraw)
+{
+    const auto directory = root_ / "fetch";
+    const auto project = WriteFeedbackFixture(directory);
+    std::ofstream(directory / "shaders/metal_probe.frag")
+        << "uniform float g_Time;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor = vec4(v_TexCoord.x, frac(v_TexCoord.y + g_Time), 0.25, 1.0);}";
+    auto material = nlohmann::json::parse(std::ifstream(directory / "materials/lens.json"));
+    auto layout = nlohmann::json::parse(std::ifstream(directory / "layout.json"));
+    layout["general"]["bloom"] = false;
+    struct Restore {
+        bool was = MetalRender::SetProgrammableBlendingForTests(false);
+        ~Restore() { MetalRender::SetProgrammableBlendingForTests(was); }
+    } restore;
+    for (const std::string mode : {"opaque", "translucent", "additive", "offset", "overdraw", "msaa", "hdr",
+                                   "normalized", "wrong extent", "anisotropic", "quad", "projected quad", "fractional quad", "large projected quad", "large linear quad", "projected HDR", "rotated quad", "overlapping pair"}) {
+        SCOPED_TRACE(mode);
+        layout["general"]["orthogonalprojection"]["width"] =
+            mode == "normalized" || mode == "anisotropic" ? 512 : 384;
+        auto frame_layout = layout;
+        if (mode == "large projected quad" || mode == "large linear quad") {
+            frame_layout["general"]["orthogonalprojection"] = {{"width", 3998}, {"height", 2250}};
+            auto& objects = frame_layout["objects"];
+            objects[0]["origin"] = {1999, 1125, 0};
+            objects[0]["scale"] = {16, 12, 1};
+            // Exercise tiny rectangles near the far edge as well as a larger pair.
+            // A one-texel interpolation error shows through the threshold in the reader.
+            for (int i = 1; i <= 8; ++i) {
+                auto lens = objects[1];
+                lens["id"] = 10 + i;
+                lens["origin"] = {3994.43 - i * 32.377, 2245.77 - i * 15.191, 0};
+                lens["scale"] = {0.02 + i * 0.001, 0.04 + i * 0.002, 1};
+                objects.push_back(std::move(lens));
+            }
+            for (int i : {1, 2}) {
+                objects[i]["origin"] = {2881.25, 1417.4375, 0};
+                objects[i]["scale"] = {4.375, 5.125, 1};
+            }
+        }
+        std::ofstream(directory / "layout.json") << frame_layout;
+        material["passes"][0]["blending"] = mode == "additive" || mode == "translucent" ? mode : "normal";
+        std::ofstream(directory / "materials/lens.json") << material;
+        const bool sampled = mode == "normalized" || mode == "wrong extent" || mode == "anisotropic";
+        const char* read = sampled
+            ? "texSample2D(g_Texture0, gl_FragCoord.xy / vec2(512.0,256.0))"
+            : mode == "offset" ? "texLoad2D(g_Texture0, gl_FragCoord.xy + vec2(1.0,0.0),vec2(1.0,1.0))"
+                               : "texLoad2D(g_Texture0, gl_FragCoord.xy,vec2(1.0,1.0))";
+        const bool projected = mode == "projected quad" || mode == "fractional quad" || mode == "rotated quad" ||
+                               mode == "large projected quad" || mode == "large linear quad" || mode == "projected HDR";
+        if (projected) {
+            // Alternate 0 and 1 next to every texel. Threshold the sampled channel to
+            // reveal even a small contribution from a neighbouring texel.
+            std::ofstream(directory / "shaders/metal_probe.frag")
+                << "uniform float g_Time;\nvarying vec2 v_TexCoord;\nvoid main(){"
+                   "float check=mod(floor(gl_FragCoord.x)+floor(gl_FragCoord.y),2.0);"
+                   "gl_FragColor=vec4(check,mod(floor(gl_FragCoord.x),256.0)/255.0,frac(g_Time+v_TexCoord.y),1.0);}";
+        }
+        if (projected) read = "texSample2D(g_Texture0, (v_Project.xy/v_Project.z)*0.5+0.5)";
+        std::ofstream(directory / "shaders/feedback_lens.vert")
+            << "uniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nattribute vec2 a_TexCoord;\n"
+               "varying vec2 v_TexCoord;\nvarying vec3 v_Project;\nvoid main(){"
+               "gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);v_TexCoord=a_TexCoord;"
+               "v_Project=gl_Position.xyw;v_Project.y=-v_Project.y;}";
+        std::ofstream(directory / "shaders/feedback_lens.frag")
+            << "varying vec3 v_Project;\n"
+            << "uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main() {vec4 c = "
+            << read << "; if (v_TexCoord.y < 0.2) discard; gl_FragColor = vec4("
+            << (projected ? "(c.r>0.000001?1.0:0.0)" : "1.0-c.r") << (projected ? ", (c.g==floor(c.g*255.0+0.5)/255.0?1.0:0.0)" : ", c.g")
+            << ", 1.0-c.b, 0.5);}";
+        const auto adjust = [&](Scene& scene) {
+            auto& target = scene.renderTargets[scene.ResolveRenderTargetName(SpecTex_Default)];
+            if (mode == "large projected quad" || mode == "large linear quad") {
+                target.width = target.authored_width = 3998;
+                target.height = target.authored_height = 2250;
+            }
+            if (projected) target.sample.magFilter = target.sample.minFilter =
+                mode == "large linear quad" ? TextureFilter::LINEAR : TextureFilter::NEAREST;
+            if (sampled) {
+                target.sample.magFilter = target.sample.minFilter = TextureFilter::NEAREST;
+                if (mode != "wrong extent") target.width = target.authored_width = 512;
+            }
+            if (mode == "anisotropic") target.sample.maxAnisotropy = 4;
+            if (mode == "msaa") target.sample_count = 4;
+            if (mode == "hdr" || mode == "projected HDR") target.format = TextureFormat::RGBA16F;
+            for (const auto& child : scene.sceneGraph->GetChildren()) {
+                if (child->Name() != "lens" && child->Name() != "second lens") continue;
+                auto* node = FirstDrawableNode(child.get());
+                ASSERT_NE(node, nullptr);
+                auto& ranges = node->Mesh()->DrawRanges();
+                static const std::unordered_set<std::string_view> subpixel_modes {
+                    "fractional quad", "rotated quad", "large projected quad", "large linear quad",
+                };
+                if (subpixel_modes.contains(mode)) {
+                    node->SetTranslate(node->Translate()+linalg::Vector3f{0.374f,0.499f,0});
+                    if (mode == "rotated quad") node->SetRotation(linalg::Vector3f{0,0,0.3f});
+                }
+                if (mode == "quad" || projected) continue;
+                if (mode == "overlapping pair") {
+                    const std::array<uint16_t, 6> duplicate {0,1,2,0,1,2};
+                    node->Mesh()->GetIndexArray(0).AssignHalf(0, duplicate);
+                    continue;
+                }
+                ranges = {{0,3}};
+                if (mode == "overdraw") ranges.push_back({0,3});
+            }
+        };
+        MetalRender::SetProgrammableBlendingForTests(false);
+        const auto off = DrawWithCopyTrades(project, directory / "reference", true, 2, {}, adjust, {}, mode == "hdr" || mode == "projected HDR");
+        MetalRender::SetProgrammableBlendingForTests(true);
+        const auto on = DrawWithCopyTrades(project, directory / "candidate", true, 2, {}, adjust, {}, mode == "hdr" || mode == "projected HDR");
+        ExpectSameFrames(off, on, 2);
+        ASSERT_EQ(on.counts.size(), 2u);
+        static const std::unordered_set<std::string_view> fallback_modes {
+            "offset", "overdraw", "msaa", "wrong extent", "anisotropic",
+            "overlapping pair", "rotated quad", "large linear quad",
+        };
+        if (fallback_modes.contains(mode)) {
+            EXPECT_EQ(off.counts.back().scene_output_passes, on.counts.back().scene_output_passes);
+        } else {
+            EXPECT_GT(off.counts.back().scene_output_passes, on.counts.back().scene_output_passes);
+            EXPECT_EQ(on.counts.back().traded_copies, 0u);
+        }
+    }
+}
+
+TEST_F(MetalSceneDraw, FullscreenFramebufferFetchPreservesBackgroundAcrossSplitPasses)
+{
+    const auto directory = root_ / "fetch_split";
+    const auto project = WriteFeedbackFixture(directory);
+    std::ofstream(directory / "shaders/metal_probe.frag")
+        << "uniform float g_Time;\nvarying vec2 v_TexCoord;\n"
+           "void main(){gl_FragColor = vec4(v_TexCoord.x, frac(v_TexCoord.y + g_Time), 0.25, 1.0);}";
+    std::ofstream(directory / "models/lens.json")
+        << R"({"width":2,"height":2,"material":"materials/lens.json"})";
+    auto layout = nlohmann::json::parse(std::ifstream(directory / "layout.json"));
+    layout["general"]["bloom"] = false;
+    layout["objects"].erase(layout["objects"].size() - 1);
+    std::ofstream(directory / "layout.json") << layout;
+    auto material = nlohmann::json::parse(std::ifstream(directory / "materials/lens.json"));
+    material["passes"][0]["blending"]     = "normal";
+    material["passes"][0]["alphawriting"] = "enabled";
+    std::ofstream(directory / "materials/lens.json") << material;
+    std::ofstream(directory / "shaders/feedback_lens.vert")
+        << "attribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\n"
+           "void main() { gl_Position = vec4(a_Position, 1.0); v_TexCoord = a_TexCoord; }";
+    std::ofstream(directory / "shaders/feedback_lens.frag")
+        << "uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\n"
+           "void main() { vec4 c = texLoad2D(g_Texture0, gl_FragCoord.xy, vec2(1.0, 1.0)); "
+           "gl_FragColor = vec4(1.0 - c.r, c.g, 1.0 - c.b, 1.0); }";
+
+    struct Restore {
+        bool blending = MetalRender::SetProgrammableBlendingForTests(false);
+        ~Restore()
+        {
+            MetalRender::SetProgrammableBlendingForTests(blending);
+            MetalRender::SetGpuLabelsForTests(0);
+        }
+    } restore;
+    MetalRender::SetGpuLabelsForTests(2);
+    const auto off = DrawWithCopyTrades(project, directory / "reference", true, 2);
+    MetalRender::SetProgrammableBlendingForTests(true);
+    const auto on = DrawWithCopyTrades(project, directory / "candidate", true, 2);
+    ExpectSameFrames(off, on, 2);
+    ASSERT_EQ(on.counts.size(), 2u);
+    EXPECT_EQ(on.counts.back().traded_copies, 0u);
+    EXPECT_EQ(on.counts.back().blit_passes, 0u);
+}
+
+TEST_F(MetalSceneDraw, AnEmptyParticleLensNeedsNoSceneSnapshotUntilItEmits)
+{
+    const auto project = WriteParticleKindFixture(root_, R"([{"name":"sprite"}])", 4);
+    auto material = nlohmann::json::parse(std::ifstream(root_ / "materials/tile.json"));
+    material["passes"][0]["textures"] = {"_rt_FullFrameBuffer"};
+    std::ofstream(root_ / "materials/tile.json") << material;
+    std::ofstream(root_ / "shaders/metal_probe.vert") << R"(
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec4 a_TexCoordVec4;
+void main() {
+    vec3 offset = vec3((a_TexCoordVec4.xy - vec2(0.5, 0.5)) * vec2(48.0, -48.0), 0.0);
+    gl_Position = mul(vec4(a_Position + offset, 1.0), g_ModelViewProjectionMatrix);
+}
+)";
+    std::ofstream(root_ / "shaders/metal_probe.frag") << R"(
+uniform sampler2D g_Texture0;
+void main() { gl_FragColor = vec4(1.0 - texSample2D(g_Texture0, vec2(0.5, 0.5)).rgb, 1.0); }
+)";
+    auto particle = nlohmann::json::parse(std::ifstream(root_ / "particles/kind.json"));
+    particle["emitter"][0]["rate"] = 0;
+    particle["emitter"][0]["distancemax"] = 0;
+    std::ofstream(root_ / "particles/kind.json") << particle;
+    auto layout = nlohmann::json::parse(std::ifstream(root_ / "layout.json"));
+    layout["general"]["bloom"] = false;
+    layout["objects"][0]["origin"] = {
+        {"value", {192, 128, 0}},
+        {"script", "let n=0; export function update(value) { if (++n===3) thisLayer.emitParticles(1); "
+                   "if (n===5) thisLayer.stop(); return value; }"}
+    };
+    std::ofstream(root_ / "layout.json") << layout;
+    constexpr int frames = 6;
+    RestoreInvisibleWorkSwitches restore;
+    const bool previous = MetalRender::SetSkipEmptyDrawsForTests(false);
+    Random::seed(1);
+    const auto off = DrawWithInvisibleWorkSwitches(project, root_ / "off", true, true, frames);
+    MetalRender::SetSkipEmptyDrawsForTests(true);
+    Random::seed(1);
+    const auto on = DrawWithInvisibleWorkSwitches(project, root_ / "on", true, true, frames);
+    MetalRender::SetSkipEmptyDrawsForTests(previous);
+    ExpectSameFrames(off, on, frames);
+    ASSERT_EQ(on.counts.size(), frames);
+    EXPECT_TRUE(std::any_of(on.frames.begin(), on.frames.end(), [&](const auto& picture) { return picture != on.frames[0]; }));
+
+    EXPECT_EQ(on.frames[0], on.frames[5]);
+    for (int i = 0; i < frames; ++i) {
+        const bool empty = on.frames[i] == on.frames[0];
+        EXPECT_EQ(off.counts[i].noop_draws, 0u);
+        EXPECT_EQ(off.counts[i].skipped_copies, 0u);
+        EXPECT_EQ(on.counts[i].skipped_copies, empty ? 1u : 0u) << "frame " << i;
+        EXPECT_EQ(on.counts[i].noop_draws, empty ? 1u : 0u) << "frame " << i;
+    }
+}
+
+TEST_F(MetalSceneDraw, APrivatePingPongChainReusesItsFinalImageAndRedrawsWhenItsInputMoves)
+{
+    const auto project = WriteStillChainFixture(root_, false, kStillCard, kStillEffect);
+    auto layout = nlohmann::json::parse(std::ifstream(root_ / "layout.json"));
+    auto& effects = layout["objects"][0]["effects"];
+    auto first = effects[0];
+    effects.insert(effects.begin(), first);
+    layout["general"]["bloom"] = false;
+    std::ofstream(root_ / "layout.json") << layout;
+    for (bool moving : {false, true}) {
+        const auto regular = RunStillChain(project, root_ / "drawn", false, false, moving, 5);
+        const auto cached = RunStillChain(project, root_ / "cached", true, false, moving, 5);
+        ASSERT_EQ(regular.frames.size(), 5u);
+        ASSERT_EQ(cached.frames.size(), 5u);
+        ASSERT_EQ(regular.frames.front().size(), 384u * 256u * 4u);
+        const std::size_t center = (128u * 384u + 192u) * 4u;
+        const int center_rgb = int(regular.frames.front()[center]) + int(regular.frames.front()[center + 1]) +
+                               int(regular.frames.front()[center + 2]);
+        EXPECT_GT(center_rgb, 0) << "expected rendered card pixels in the reference frame";
+        EXPECT_EQ(regular.frames, cached.frames);
+        if (moving) {
+            EXPECT_NE(cached.frames.front(), cached.frames.back());
+            EXPECT_EQ(ReusedAfterTheFirstFrame(cached), 0u);
+        } else {
+            EXPECT_GE(ReusedAfterTheFirstFrame(cached), 12u);
+        }
+    }
+}
+
+TEST_F(MetalSceneDraw, AnEarlyLayerCompositeTracksTheOpeningDrawAcrossAnAnimatedOverlay)
+{
+    const auto project = WriteFeedbackFixture(root_);
+    auto layout = nlohmann::json::parse(std::ifstream(root_ / "layout.json"));
+    layout["general"]["bloom"] = false;
+    layout["objects"][0]["visible"] = {{"value", true}, {"script",
+        "export function update(value) { return engine.runtime < 0.04 || engine.runtime > 0.08; }"}};
+    // Keep the lens as a layer texture. A later animated card shows the captured
+    // picture away from the lens, where a stale copy would remain visible.
+    auto viewer = layout["objects"][2];
+    viewer["image"] = "models/viewer.json";
+    viewer["origin"] = {280, 180, 0};
+    viewer["dependencies"] = {2};
+    layout["objects"][2] = viewer;
+    std::ofstream(root_ / "layout.json") << layout;
+    std::filesystem::copy_file(root_ / "shaders/feedback_lens.vert", root_ / "shaders/viewer.vert");
+    WriteFiles(root_, {
+        {"models/viewer.json", R"({"width":128,"height":96,"material":"materials/viewer.json"})"},
+        {"materials/viewer.json",
+         R"({"passes":[{"shader":"viewer","blending":"normal","cullmode":"nocull","depthtest":"disabled",)"
+         R"("depthwrite":"disabled","textures":["_rt_imageLayerComposite_2_a"]}]})"},
+        {"shaders/viewer.frag",
+         "uniform sampler2D g_Texture0;\nuniform float g_Time;\nvarying vec2 v_TexCoord;\n"
+         "void main(){ vec4 c=texSample2D(g_Texture0,v_TexCoord); gl_FragColor=vec4(c.r,c.g,frac(g_Time),1.0); }\n"}
+    });
+    RestoreInvisibleWorkSwitches restore;
+    constexpr int frames = 7;
+    const bool was = MetalRender::SetSceneOpeningReuseForTests(false);
+    const auto off = DrawWithInvisibleWorkSwitches(project, root_ / "off", true, true, frames);
+    MetalRender::SetSceneOpeningReuseForTests(true);
+    const auto on = DrawWithInvisibleWorkSwitches(project, root_ / "on", true, true, frames);
+    MetalRender::SetSceneOpeningReuseForTests(was);
+    ExpectSameFrames(off, on, frames);
+    ASSERT_EQ(on.counts.size(), frames);
+    ASSERT_EQ(off.counts.size(), frames);
+    for (int frame : {1, 3, 5, 6}) {
+        EXPECT_LT(on.counts[frame].render_passes, off.counts[frame].render_passes) << frame;
+    }
+    for (int frame : {0, 2, 4}) {
+        EXPECT_EQ(on.counts[frame].render_passes, off.counts[frame].render_passes) << frame;
     }
 }

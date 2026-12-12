@@ -517,6 +517,45 @@ TEST(MetalCapability, APuppetUnderAnEffectChainIsJudgedByTheMeshTheChainResolves
               "a puppet shader is bound to a mesh without bone weights");
 }
 
+TEST(MetalCapability, AnUnusedSkinnedSlotOnAMaskedPuppetWithANestedMultiplyQuadIsAccepted)
+{
+    // A masked puppet whose nested mask adds an unskinned fullscreen multiply quad may also
+    // leave a skinned material slot unused (for example, a mask pass skipped when the mask
+    // target is reused or a base slot when every part is clipped). That unused slot is never
+    // bound to any draw and must not be rejected against the unskinned multiply quad.
+    ImageScene fixture;
+    auto       mesh = SkinnedMesh();
+    mesh->Submeshes()[0].material_slot   = 0;
+    mesh->Submeshes()[0].geometry_source = 0;
+
+    SceneMesh::Submesh multiply;
+    multiply.material_slot   = 1;
+    multiply.output_override = "_rt_puppet_mask";
+    SceneVertexArray quad_vertices(
+        { { std::string(WE_IN_POSITION), VertexType::FLOAT3 },
+          { std::string(WE_IN_TEXCOORD), VertexType::FLOAT2 } },
+        3);
+    multiply.AddVertexArray(std::move(quad_vertices));
+    mesh->Submeshes().push_back(std::move(multiply));
+
+    const auto makeMaterial = [](std::string_view reflection) {
+        SceneMaterial material;
+        material.name     = "materials/puppet";
+        material.textures = { "materials/puppet.tex" };
+        material.customShader.shader                = std::make_shared<SceneShader>();
+        material.customShader.shader->name          = "genericimage2";
+        material.customShader.shader->metal_program = TranslatedProgram(reflection);
+        return material;
+    };
+    // SkinnedMesh() already populates slot 0 with a skinned material (bound to submesh 0).
+    mesh->AddMaterial(makeMaterial(kReflectionJson));      // slot 1: unskinned multiply quad
+    mesh->AddMaterial(makeMaterial(kBonesReflectionJson)); // slot 2: unused skinned mask slot
+    fixture.node->AddMesh(mesh);
+
+    const auto selection = EvaluateMetalSupport(fixture.scene);
+    EXPECT_FALSE(selection.failed()) << selection.failure_reason;
+}
+
 TEST(MetalCapability, ASceneWithLightsIsAccepted)
 {
     // Lighting is the author's shader reading uniforms the shared value updater
@@ -1066,6 +1105,26 @@ constexpr std::array<float, 16> kIdentity { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 
 
 } // namespace
 
+TEST(MetalGeometry, AProjectedFeedbackRectangleRequiresAWellConditionedUnclippedRaster)
+{
+    auto box = EffectCard(0.5f);
+    ASSERT_TRUE(IsRectangleSplitOnDiagonal(box));
+    EXPECT_TRUE(QuadKeepsScreenCoordinates(box, kIdentity, 4000, 2100));
+    auto matrix = kIdentity;
+    matrix[15] = -1;
+    EXPECT_FALSE(QuadKeepsScreenCoordinates(box, matrix, 4000, 2100));
+    matrix = kIdentity;
+    matrix[3] = 0.125f;
+    EXPECT_FALSE(QuadKeepsScreenCoordinates(box, matrix, 4000, 2100));
+    matrix = kIdentity;
+    matrix[12] = 0.75f;
+    EXPECT_FALSE(QuadKeepsScreenCoordinates(box, matrix, 4000, 2100));
+    EXPECT_FALSE(QuadKeepsScreenCoordinates(box, kIdentity, 8192, 2100));
+    EXPECT_FALSE(QuadKeepsScreenCoordinates(EffectCard(0.00001f), kIdentity, 4000, 2100));
+    box.triangles[1] = box.triangles[0];
+    EXPECT_FALSE(IsRectangleSplitOnDiagonal(box));
+}
+
 TEST(MetalOverwrite, TheReflectionCarriesTheCoverageFactsOnlyWhenTheyAreThere)
 {
     MetalShaderReflection reflection;
@@ -1111,6 +1170,30 @@ TEST(MetalOverwrite, TheReflectionCarriesTheCoverageFactsOnlyWhenTheyAreThere)
         reflection, &error))
         << error;
     EXPECT_FALSE(reflection.vertex_position.has_value());
+}
+
+TEST(MetalReflection, FramebufferFetchRequiresAWellFormedSlotAndRaster)
+{
+    MetalShaderReflection reflection;
+    std::string error;
+    const std::string prefix = R"({"framebuffer_fetch":{"slot":2,"msl":"fragment stage")";
+    ASSERT_TRUE(ParseMetalShaderReflection(prefix + "}}", reflection, &error)) << error;
+    EXPECT_EQ(reflection.framebuffer_slot, 2);
+    EXPECT_FALSE(reflection.framebuffer_extent.has_value());
+
+    ASSERT_TRUE(ParseMetalShaderReflection(prefix + R"(,"extent":[512,256]}})", reflection, &error)) << error;
+    ASSERT_TRUE(reflection.framebuffer_extent.has_value());
+    EXPECT_EQ((*reflection.framebuffer_extent)[0], 512u);
+    EXPECT_EQ((*reflection.framebuffer_extent)[1], 256u);
+
+    for (const auto* extent : {"[]", "[0,256]", "[512,256,1]", "[-1,256]", "[512,3]", "[32768,256]", "[4294967808,256]", "null"}) {
+        SCOPED_TRACE(extent);
+        ASSERT_TRUE(ParseMetalShaderReflection(prefix + R"(,"extent":)" + extent + "}}", reflection, &error)) << error;
+        EXPECT_EQ(reflection.framebuffer_slot, -1);
+        EXPECT_TRUE(reflection.framebuffer_fragment.empty());
+    }
+    ASSERT_TRUE(ParseMetalShaderReflection(R"({"framebuffer_fetch":{"slot":32,"msl":"fragment stage"}})", reflection, &error));
+    EXPECT_EQ(reflection.framebuffer_slot, -1);
 }
 
 TEST(MetalReflection, AMemberIsUnreadOnlyWhenTheCompilerSaysWhatIsRead)
@@ -1510,4 +1593,78 @@ TEST(MetalOverwrite, ACardThatMayMissATexelCentreIsNotACover)
     flat.corners[3]  = flat.corners[2];
     EXPECT_FALSE(QuadCoversViewport(flat, kIdentity, width, height));
     EXPECT_FALSE(QuadCoversViewport(EffectCard(), kIdentity, 0, height));
+}
+
+TEST(MetalNoopDraw, AnEmptyDrawStillNeedsItsDepthAndMultisampleAttachmentOperations)
+{
+    using namespace wallpaper::metal;
+    ScenePassDescription draw;
+    draw.load_action = MetalLoadAction::Load;
+    EXPECT_TRUE(CanSkipEmptyDraw(draw, false));
+    draw.load_action = MetalLoadAction::Clear;
+    EXPECT_TRUE(CanSkipEmptyDraw(draw, false)); // The encoder applies the colour clear separately.
+    EXPECT_FALSE(CanSkipEmptyDraw(draw, true));
+    draw.depth_only = true;
+    EXPECT_FALSE(CanSkipEmptyDraw(draw, false));
+    draw.depth_only = false;
+    draw.samples = 4;
+    EXPECT_FALSE(CanSkipEmptyDraw(draw, false));
+    draw.samples = 1;
+    draw.load_action = MetalLoadAction::DontCare;
+    EXPECT_FALSE(CanSkipEmptyDraw(draw, false));
+}
+
+TEST(MetalPrivateEffectChain, OnlyTheFinalImageMayEscapeAndBothBuffersStartCleared)
+{
+    using namespace wallpaper::metal;
+    const std::vector<ScenePassDescription> chain {
+        DrawStep("A", MetalLoadAction::Clear, {"source"}),
+        DrawStep("B", MetalLoadAction::Clear, {"A"}),
+        DrawStep("A", MetalLoadAction::Load, {"B", "mask"}),
+        DrawStep("scene", MetalLoadAction::Load, {"A"})
+    };
+    const auto all = [](std::size_t) { return true; };
+    EXPECT_EQ(PrivateEffectChains(chain, all), (std::vector<std::pair<std::size_t, std::size_t>>{{0, 2}}));
+    auto changed = chain;
+    changed.back().texture_keys.push_back("B");
+    EXPECT_TRUE(PrivateEffectChains(changed, all).empty());
+    changed = chain;
+    changed.insert(changed.begin(), DrawStep("before", MetalLoadAction::Clear, {"A"}));
+    EXPECT_TRUE(PrivateEffectChains(changed, all).empty());
+    changed = chain;
+    changed[1].load_action = MetalLoadAction::Load;
+    EXPECT_TRUE(PrivateEffectChains(changed, all).empty());
+    changed = chain;
+    changed[0].texture_keys.push_back("B");
+    EXPECT_TRUE(PrivateEffectChains(changed, all).empty());
+    changed = chain;
+    changed.insert(changed.begin() + 2, DrawStep("outside", MetalLoadAction::Clear, {"A"}));
+    EXPECT_TRUE(PrivateEffectChains(changed, all).empty());
+    EXPECT_TRUE(PrivateEffectChains(chain, [](std::size_t i) { return i != 1; }).empty());
+}
+
+TEST(MetalSceneOpening, OnlyAClearedTexturelessOpeningCanSupplyAnEarlyReader)
+{
+    using namespace wallpaper::metal;
+    std::vector<ScenePassDescription> passes {
+        DrawStep("scene", MetalLoadAction::Clear, {}),
+        DrawStep("first", MetalLoadAction::Clear, {"scene"}),
+        DrawStep("scene", MetalLoadAction::Load, {}),
+        DrawStep("second", MetalLoadAction::Clear, {"scene"})
+    };
+    const auto plan = [&] { return SceneOpeningReaders(passes, "scene"); };
+    ASSERT_TRUE(plan());
+    EXPECT_EQ(plan()->writer, 0u);
+    EXPECT_EQ(plan()->readers, (std::vector<std::size_t>{1}));
+    passes.front().load_action = MetalLoadAction::Load;
+    EXPECT_FALSE(plan());
+    passes.front().load_action = MetalLoadAction::Clear;
+    passes.front().texture_keys = {"history"};
+    EXPECT_FALSE(plan());
+    passes.front().texture_keys.clear();
+    passes.front().reads_scene_depth = true;
+    EXPECT_FALSE(plan());
+    passes.front().reads_scene_depth = false;
+    passes.insert(passes.begin(), DrawStep("prior", MetalLoadAction::Clear, {"scene"}));
+    EXPECT_FALSE(plan());
 }

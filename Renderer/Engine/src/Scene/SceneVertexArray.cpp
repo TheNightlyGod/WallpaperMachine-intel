@@ -2,6 +2,7 @@
 #include "SceneVertexArray.h"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -21,8 +22,9 @@ uint8_t SceneVertexArray::RealAttributeSize(const SceneVertexArray::SceneVertexA
 }
 
 SceneVertexArray::SceneVertexArray(const std::vector<SceneVertexAttribute>& attrs,
-                                   const usize                              count)
+                                   const usize count, bool allow_quad_records)
     : m_attrs(attrs) {
+    if (allow_quad_records) m_quads = std::make_unique<QuadRecords>();
     for (const auto& attr : m_attrs) m_stride += RealAttributeSize(attr);
     if (m_stride == 0 || count == 0) return;
     if (count > std::numeric_limits<usize>::max() / m_stride) return; // too large to address
@@ -41,6 +43,7 @@ SceneVertexArray::SceneVertexArray(SceneVertexArray&& o) noexcept
       m_size(std::exchange(o.m_size, 0)),
       m_drawn(std::exchange(o.m_drawn, 0)),
       m_drawn_known(std::exchange(o.m_drawn_known, false)),
+      m_quads(std::move(o.m_quads)),
       m_data(std::move(o.m_data)),
       m_options(std::move(o.m_options)),
       m_aliases(std::move(o.m_aliases)),
@@ -57,6 +60,7 @@ SceneVertexArray& SceneVertexArray::operator=(SceneVertexArray&& o) noexcept {
     m_size     = std::exchange(o.m_size, 0);
     m_drawn       = std::exchange(o.m_drawn, 0);
     m_drawn_known = std::exchange(o.m_drawn_known, false);
+    m_quads = std::move(o.m_quads);
     m_data     = std::move(o.m_data); // frees what this array held
     m_options  = std::move(o.m_options);
     m_aliases  = std::move(o.m_aliases);
@@ -66,8 +70,50 @@ SceneVertexArray& SceneVertexArray::operator=(SceneVertexArray&& o) noexcept {
     return *this;
 }
 
+void SceneVertexArray::MaterializeQuads() const noexcept {
+    if (!m_quads || !m_quads->expand) return;
+    m_quads->expand(m_data.get(), m_data.get(), m_quads->count);
+    m_quads->count = 0;
+    m_quads->expand = nullptr;
+}
+
+const float* SceneVertexArray::Data() const {
+    // A caller may keep this pointer across subsequent writes.
+    if (m_quads) {
+        const std::lock_guard lock(m_quads->readers);
+        m_quads->raw_view.store(true, std::memory_order_relaxed);
+        MaterializeQuads();
+    }
+    return m_data.get();
+}
+
+void SceneVertexArray::CopyTo(std::span<float> destination) const noexcept {
+    const usize bytes = std::min<usize>(destination.size_bytes(), DataSizeOf());
+    if (!bytes) return;
+    auto* out = destination.data();
+    if (!m_quads) {
+        std::memcpy(out, m_data.get(), bytes);
+        return;
+    }
+    const std::lock_guard lock(m_quads->readers);
+    if (m_quads->expand && m_quads->count) {
+        const usize quad_bytes = 4 * OneSizeOf();
+        const usize packed_bytes = std::min(bytes, m_quads->count * quad_bytes);
+        if (packed_bytes % quad_bytes == 0) {
+            m_quads->expand(m_data.get(), out, packed_bytes / quad_bytes);
+            if (packed_bytes < bytes)
+                std::memcpy(out + packed_bytes / sizeof(float), m_data.get() + packed_bytes / sizeof(float),
+                            bytes - packed_bytes);
+            return;
+        }
+        MaterializeQuads();
+    }
+    std::memcpy(out, m_data.get(), bytes);
+}
+
 bool SceneVertexArray::AddVertex(const float* data) {
     if (m_stride == 0 || m_size > m_capacity || m_capacity - m_size < m_stride) return false;
+    MaterializeQuads();
     float* vertex = m_data.get() + m_size;
     std::fill(vertex, vertex + m_stride, 0.0f);
     usize next = 0;
@@ -99,6 +145,7 @@ bool SceneVertexArray::SetVertex(std::string_view name, std::span<const float> d
     const usize components = TypeCount(found->type);
     const usize count      = data.size() / components;
     if (count > m_capacity / m_stride) return false;
+    MaterializeQuads();
     for (usize vertex = 0; vertex < count; ++vertex) {
         std::copy_n(data.data() + vertex * components, components,
                     m_data.get() + vertex * m_stride + word);
@@ -115,6 +162,7 @@ bool SceneVertexArray::SetVertexs(usize index, std::span<const float> data) noex
         __builtin_add_overflow(start, data.size(), &end) || end > m_capacity) {
         return false;
     }
+    MaterializeQuads();
     std::copy(data.begin(), data.end(), m_data.get() + start);
     m_size = std::max(m_size, end);
     m_drawn_known = false;

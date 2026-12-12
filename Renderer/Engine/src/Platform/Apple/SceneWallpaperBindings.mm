@@ -11,6 +11,7 @@
 #include "Scene/Parse/WPTexImageParser.hpp"
 #include "Scene/SceneCapabilityProbe.hpp"
 #include "Runtime/MediaArtwork.hpp"
+#include "Runtime/SceneLayerState.hpp"
 #include "SceneWallpaperSurface.hpp"
 #include "Utils/Logging.h"
 #include "MetalRender/MetalDisplayFraming.hpp"
@@ -173,6 +174,11 @@ constexpr auto        kPosterRetryWindow  = std::chrono::seconds(2);
 
 NSString* const kPosterRequestName = @"WallpaperMachine.requestDesktopPoster";
 NSString* const kPosterReadyName   = @"WallpaperMachine.desktopPosterReady";
+
+struct LayerStateObserver {
+    id token;
+    ~LayerStateObserver() { if (token != nil) [NSNotificationCenter.defaultCenter removeObserver:token]; }
+};
 
 using PosterTime = std::chrono::steady_clock::time_point;
 
@@ -407,6 +413,33 @@ wallpaper::RenderInitInfo make_surface_info(void* layer, uint32_t width, uint32_
                                   bool bgra) { mailbox->ready(pixels, w, h, bgra); };
     info.bind_poster_wake = [mailbox](std::function<void()> hook) {
         mailbox->bindWake(std::move(hook));
+    };
+    info.observe_layer_state = [layer](wallpaper::LayerStateRequest request) {
+        auto observer = std::make_shared<LayerStateObserver>();
+        observer->token = [NSNotificationCenter.defaultCenter
+            addObserverForName:@"WallpaperMachine.requestSceneLayerState" object:(__bridge CAMetalLayer*)layer
+            queue:nil usingBlock:^(NSNotification* note) {
+                NSString* value = note.userInfo[@"context"];
+                if (![value isKindOfClass:NSString.class] || value.length != 36 ||
+                    ![[NSUUID alloc] initWithUUIDString:value]) return;
+                NSString* context = [value copy];
+                __weak CAMetalLayer* weakLayer = note.object;
+                request([weakLayer, context](std::string json) {
+                    @autoreleasepool {
+                        NSString* state = [[NSString alloc] initWithBytes:json.data() length:json.size()
+                            encoding:NSUTF8StringEncoding] ?: @"";
+                        __weak CAMetalLayer* destination = weakLayer;
+                        NSString* nonce = context;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            CAMetalLayer* target = destination;
+                            if (target) [NSNotificationCenter.defaultCenter
+                                postNotificationName:@"WallpaperMachine.sceneLayerStateReady" object:target
+                                userInfo:@{@"context": nonce, @"state": state}];
+                        });
+                    }
+                });
+            }];
+        return observer;
     };
     return info;
 }
@@ -750,6 +783,19 @@ extern "C" int owe_scene_wallpaper_set_paused(owe_scene_wallpaper* scene, bool p
     return guarded([&] {
         scene->scene.setPaused(paused);
         return 0;
+    });
+}
+
+extern "C" int owe_scene_wallpaper_apply_layer_state(owe_scene_wallpaper* scene, const char* json)
+{
+    clear_last_error();
+    if (scene == nullptr || json == nullptr) return fail("the scene host or layer state is NULL");
+    if (!scene->scene.inited()) return fail("the scene host is not initialised");
+    return guarded([&] {
+        const auto size = strnlen(json, wallpaper::SceneLayerState::MaxBytes + 1);
+        auto state = wallpaper::SceneLayerState::Parse(std::string_view(json, size));
+        if (!state) return fail("invalid scene layer state");
+        return scene->scene.applyLayerState(std::move(*state)) ? 0 : fail("no active scene for layer state");
     });
 }
 
@@ -1167,7 +1213,7 @@ extern "C" int owe_scene_wallpaper_set_property_int32(
     }
     if (std::string_view(name) == wallpaper::PROPERTY_SCALINGMODE &&
         ! wallpaper::WallpaperScalingModeFromValue(value)) {
-        return fail("the scaling mode must be between 0 and 4");
+        return fail("the scaling mode must be between 0 and 5");
     }
     return guarded([&] {
         scene->scene.setPropertyInt32(name, value);
@@ -1518,6 +1564,74 @@ extern "C" int owe_audio_current_spectrum_128(
     }
     if (out_generation != nullptr) *out_generation = snapshot.generation;
     return 0;
+}
+
+extern "C" int owe_audio_current_spectrum_full(
+    float* out_bands,
+    uintptr_t out_len,
+    uint64_t* out_generation,
+    bool* out_stereo)
+{
+    clear_last_error();
+    if (out_bands == nullptr) return fail("the spectrum buffer is NULL");
+    if (out_len < wallpaper::audio::kAudioSpectrumFullBandCount) {
+        return fail("the spectrum buffer must hold at least 224 values");
+    }
+    const auto snapshot = wallpaper::audio::CurrentAudioSpectrumSnapshot();
+    const auto usable = [](float level) {
+        return (std::isfinite(level) && level > 0.0f) ? level : 0.0f;
+    };
+    const auto copy_bands = [&usable](const auto& src, float* dst) {
+        for (std::size_t i = 0; i < src.size(); ++i) dst[i] = usable(src[i]);
+    };
+    copy_bands(snapshot.left64, out_bands);
+    copy_bands(snapshot.right64, out_bands + 64);
+    copy_bands(snapshot.left32, out_bands + 128);
+    copy_bands(snapshot.right32, out_bands + 160);
+    copy_bands(snapshot.left16, out_bands + 192);
+    copy_bands(snapshot.right16, out_bands + 208);
+    if (out_generation != nullptr) *out_generation = snapshot.generation;
+    if (out_stereo != nullptr) *out_stereo = snapshot.stereo;
+    return 0;
+}
+
+extern "C" int owe_audio_submit_spectrum_full(
+    const float* bands,
+    uintptr_t len,
+    bool stereo)
+{
+    clear_last_error();
+    return guarded([&] {
+        std::string error;
+        if (! wallpaper::audio::SubmitAudioSpectrumSnapshot(bands, static_cast<size_t>(len), stereo, &error)) {
+            return fail(error.empty() ? std::string_view("the spectrum bands were refused")
+                                      : std::string_view(error));
+        }
+        return 0;
+    });
+}
+
+extern "C" void owe_audio_set_response_tuning(
+    float sensitivity,
+    float noise_floor_db,
+    float smoothing)
+{
+    wallpaper::audio::SetAudioResponseTuning(wallpaper::audio::AudioResponseTuning {
+        .sensitivity = sensitivity,
+        .noise_floor_db = noise_floor_db,
+        .smoothing = smoothing,
+    });
+}
+
+extern "C" void owe_audio_get_response_tuning(
+    float* out_sensitivity,
+    float* out_noise_floor_db,
+    float* out_smoothing)
+{
+    const auto tuning = wallpaper::audio::CurrentAudioResponseTuning();
+    if (out_sensitivity != nullptr) *out_sensitivity = tuning.sensitivity;
+    if (out_noise_floor_db != nullptr) *out_noise_floor_db = tuning.noise_floor_db;
+    if (out_smoothing != nullptr) *out_smoothing = tuning.smoothing;
 }
 
 extern "C" int owe_renderer_counters_set_enabled(bool enabled)

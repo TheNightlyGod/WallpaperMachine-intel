@@ -152,6 +152,7 @@ enum Verdict {
     Same,
     /// New types for the vertex output and the fragment input.
     Narrow { vertex: Option<&'static str>, fragment: Option<&'static str> },
+    CheckConvertedConsumer,
     Mismatch,
 }
 
@@ -169,6 +170,9 @@ fn decide(v: &IfaceDecl, f: &IfaceDecl, vu: UseFacts, fu: UseFacts) -> Verdict {
     if vw < fw && !fu.read_whole && fu.max_component <= vw {
         return Verdict::Narrow { vertex: None, fragment: Some(type_for(vw)) };
     }
+    if neither_array && vw >= 2 && vw < fw && fu.max_component <= vw {
+        return Verdict::CheckConvertedConsumer;
+    }
     // (c) the fragment declares fewer components than it selects and the vertex has enough.
     if neither_array && fu.max_component > fw && vw >= fu.max_component {
         return Verdict::Narrow { vertex: Some(type_for(vw)), fragment: Some(type_for(vw)) };
@@ -182,10 +186,19 @@ fn set_type(module: &mut Module, item: usize, ty: &str) {
     }
 }
 
+fn type_mismatch(v: &IfaceDecl, f: &IfaceDecl) -> LegalizeError {
+    LegalizeError::cross_stage(
+        StageKind::Fragment,
+        Some(f.span.clone()),
+        format!("cross-stage varying `{}` type mismatch: vertex outputs {} but fragment inputs {}", f.author, v.ty, f.ty),
+    )
+}
+
 /// Reconciles the widths of the varyings the two stages declare under one name (R33 to R37,
 /// R84) on the parsed stages, before they are converted, so that the converter sees the
-/// reconciled types (C1 R89).
-pub(crate) fn reconcile(vertex: &mut Module, fragment: &mut Module, vertex_text: &str, fragment_text: &str) -> Result<(), LegalizeError> {
+/// reconciled types (C1 R89). Returns true when a consumer's implicit conversions decide
+/// which components it needs.
+pub(crate) fn reconcile(vertex: &mut Module, fragment: &mut Module, vertex_text: &str, fragment_text: &str) -> Result<bool, LegalizeError> {
     let vd = collect(vertex, StageKind::Vertex)?;
     let fd = collect(fragment, StageKind::Fragment)?;
     vd.check_interface_bounds(vertex_text)?;
@@ -194,6 +207,7 @@ pub(crate) fn reconcile(vertex: &mut Module, fragment: &mut Module, vertex_text:
     let f_in: Vec<IfaceDecl> = fd.inputs.clone();
     check_duplicates(&vd, &v_out)?;
     check_duplicates(&fd, &f_in)?;
+    let mut check_converted = false;
     for f in &f_in {
         let Some(v) = v_out.iter().find(|v| v.author == f.author) else { continue };
         let vu = use_facts(vertex, &v.author);
@@ -208,13 +222,8 @@ pub(crate) fn reconcile(vertex: &mut Module, fragment: &mut Module, vertex_text:
                     set_type(fragment, f.item, t);
                 }
             }
-            Verdict::Mismatch => {
-                return Err(LegalizeError::cross_stage(
-                    StageKind::Fragment,
-                    Some(f.span.clone()),
-                    format!("cross-stage varying `{}` type mismatch: vertex outputs {} but fragment inputs {}", f.author, v.ty, f.ty),
-                ));
-            }
+            Verdict::CheckConvertedConsumer => check_converted = true,
+            Verdict::Mismatch => return Err(type_mismatch(v, f)),
         }
     }
     // Arrays of different sizes would overlap later locations or mis-link (R84).
@@ -237,6 +246,18 @@ pub(crate) fn reconcile(vertex: &mut Module, fragment: &mut Module, vertex_text:
                     show(f)
                 ),
             ));
+        }
+    }
+    Ok(check_converted)
+}
+
+pub(crate) fn reconcile_converted_consumers(vertex: &StageDecls, fragment: &mut StageDecls, module: &Module) -> Result<(), LegalizeError> {
+    for f in &mut fragment.inputs {
+        let Some(v) = vertex.outputs.iter().find(|v| v.author == f.author) else { continue };
+        if v.ty == f.ty { continue; }
+        match decide(v, f, UseFacts::default(), use_facts(module, &f.name)) {
+            Verdict::Narrow { vertex: None, fragment: Some(ty) } => f.ty = ty.into(),
+            _ => return Err(type_mismatch(v, f)),
         }
     }
     Ok(())

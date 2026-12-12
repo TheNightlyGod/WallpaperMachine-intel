@@ -5,10 +5,16 @@ import Foundation
 /// typed setter: pressing either moves the other.
 enum SettingsSwitchKey: String, CaseIterable, Sendable {
   case launchAtLogin, hideAfterActivating, libraryPreviewsOnHover
+  /// Settings › General: whether the wallpaper carousel's focused card plays its animated preview.
+  case carouselAnimatedPreviews
+  /// Settings › General: whether WallpaperMachine keeps an icon in the menu bar.
+  case showMenuBarIcon
+  /// Settings › General: the menu bar icon carries what the app draws now.
+  case menuBarEnergy
   case writeDesktopPicture, refreshDesktopPicture, keepWindowsOnWallpaperClick, livePropertyEdits
   case hideDesktopIcons, hideNotch
   case lockScreenEnabled, screenSaverEnabled
-  case wallpapersMuted, playOnlyOnActiveDisplay
+  case wallpapersMuted, playOnlyOnActiveDisplay, hideWindowsForScreenTime
   case metalFXUpscaling
   case sceneOptimization, sceneOnDemand, sceneVideoPlaneSampling, sceneDisplayFraming
   case sceneReflections
@@ -29,6 +35,9 @@ extension PanelController {
     case .launchAtLogin: generalSettings.launchAtLogin.isOn
     case .hideAfterActivating: generalSettings.hidesAfterActivating
     case .libraryPreviewsOnHover: generalSettings.playsLibraryPreviewsOnHover
+    case .carouselAnimatedPreviews: generalSettings.playsCarouselAnimatedPreviews
+    case .showMenuBarIcon: generalSettings.showsMenuBarIcon
+    case .menuBarEnergy: generalSettings.showsEnergyInMenuBar
     case .writeDesktopPicture: desktopSettings.writesDesktopPicture
     case .refreshDesktopPicture: desktopSettings.refreshesDesktopPicture
     case .keepWindowsOnWallpaperClick: desktopSettings.keepsWindowsOnWallpaperClick
@@ -41,13 +50,15 @@ extension PanelController {
       { _ = revisions.playback; return playback.wallpapersMuted }()
     case .playOnlyOnActiveDisplay:
       { _ = revisions.playback; return playback.playsOnlyOnActiveDisplay }()
+    case .hideWindowsForScreenTime:
+      { _ = revisions.playback; return playback.hidesWindowsForScreenTime }()
     case .metalFXUpscaling: store.settingsSnapshot.metalfxUpscalingEnabled
     case .sceneOptimization: store.settingsSnapshot.sceneOptimizationEnabled
     case .sceneOnDemand: store.settingsSnapshot.sceneOnDemandEnabled
     case .sceneVideoPlaneSampling: store.settingsSnapshot.sceneVideoPlaneSamplingEnabled
     case .sceneDisplayFraming: store.settingsSnapshot.sceneDisplayFramingEnabled
     case .sceneReflections: store.settingsSnapshot.sceneQuality.reflections
-    case .desktopWallpapers: automationState(for: targetDisplayID).mode == .spaces
+    case .desktopWallpapers: automationState(for: targetDisplayID).usesSpaces
     case .translateWorkshopSearches: searchTranslation.isEnabled
     }
   }
@@ -58,6 +69,7 @@ extension PanelController {
   func isSwitchEnabled(_ key: SettingsSwitchKey) -> Bool {
     switch key {
     case .launchAtLogin: generalSettings.launchAtLogin.isAvailable
+    case .menuBarEnergy: generalSettings.showsMenuBarIcon
     case .writeDesktopPicture: desktopSettings.canChangeWritesDesktopPicture
     case .refreshDesktopPicture: desktopSettings.canChangeRefresh
     case .lockScreenEnabled: lockScreenState.isSwitchEnabled
@@ -73,7 +85,7 @@ extension PanelController {
   var canSwitchDesktopWallpapers: Bool {
     guard let target = targetDisplay, target.isEnabled, !target.isMirror else { return false }
     let state = automationState(for: target.id)
-    return state.mode == .spaces || state.spacesAvailable
+    return state.usesSpaces || state.spacesAvailable
   }
 
   /// Sends the value to the typed setter of `key`. Queued like every setting.
@@ -82,6 +94,9 @@ extension PanelController {
     case .launchAtLogin: try await setLaunchAtLogin(on)
     case .hideAfterActivating: try await setHidesAfterActivating(on)
     case .libraryPreviewsOnHover: try await setLibraryPreviewsOnHover(on)
+    case .carouselAnimatedPreviews: try await setCarouselAnimatedPreviews(on)
+    case .showMenuBarIcon: try await setShowsMenuBarIcon(on)
+    case .menuBarEnergy: try await setShowsEnergyInMenuBar(on)
     case .writeDesktopPicture: try await setWritesDesktopPicture(on)
     case .refreshDesktopPicture: try await setRefreshesDesktopPicture(on)
     case .keepWindowsOnWallpaperClick: try await setKeepsWindowsOnWallpaperClick(on)
@@ -92,6 +107,7 @@ extension PanelController {
     case .screenSaverEnabled: try await setScreenSaverEnabled(on)
     case .wallpapersMuted: try await setWallpapersMuted(on)
     case .playOnlyOnActiveDisplay: try await setPlaysOnlyOnActiveDisplay(on)
+    case .hideWindowsForScreenTime: try await setHidesWindowsForScreenTime(on)
     case .metalFXUpscaling: try await setMetalFXUpscaling(on)
     case .sceneOptimization: try await setSceneOptimization(on)
     case .sceneOnDemand: try await setSceneOnDemand(on)
@@ -129,6 +145,8 @@ extension DesktopCoveredAction {
   @MainActor var title: String {
     switch self {
     case .pause: L("Pause")
+    case .mute: L("Mute")
+    case .reduceVolume: L("Reduce volume")
     case .keepRunning: L("Keep running")
     }
   }
@@ -161,6 +179,18 @@ extension DisplaySleepAction {
     switch self {
     case .pause: L("Pause")
     case .stop: L("Stop (free memory)")
+    }
+  }
+}
+
+extension SwitchTransitionStyle {
+  @MainActor var title: String {
+    switch self {
+    case .none: L("None")
+    case .fade: L("Fade")
+    case .slide: L("Slide")
+    case .zoomFade: L("Zoom fade")
+    case .wipe: L("Wipe")
     }
   }
 }
@@ -216,6 +246,7 @@ extension AppRuleAction {
     case .pause: L("Pause")
     case .mute: L("Mute")
     case .stop: L("Stop")
+    case .switchWallpaper: L("Switch wallpaper")
     }
   }
 }
@@ -262,6 +293,29 @@ extension AppThemePreferences.Halloween: CaseIterable {
     case .automatic: L("Halloween week")
     case .always: L("Always")
     case .off: L("Off")
+    }
+  }
+}
+
+extension AppThemePreferences.Christmas: CaseIterable {
+  static let allCases: [AppThemePreferences.Christmas] = [.automatic, .always, .off]
+
+  @MainActor var title: String {
+    switch self {
+    case .automatic: L("Christmas week")
+    case .always: L("Always")
+    case .off: L("Off")
+    }
+  }
+}
+
+extension AppThemePreferences.WindowStyle: CaseIterable {
+  static let allCases: [AppThemePreferences.WindowStyle] = [.solid, .liquidGlass]
+
+  @MainActor var title: String {
+    switch self {
+    case .solid: L("Solid")
+    case .liquidGlass: L("Liquid Glass")
     }
   }
 }

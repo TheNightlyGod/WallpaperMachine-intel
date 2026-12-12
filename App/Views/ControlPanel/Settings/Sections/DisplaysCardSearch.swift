@@ -23,6 +23,10 @@ struct DisplaysCardSearch {
     var rotatesOnTimer = false
     /// A rotation draws from the display's own list, so the list shows.
     var listsOwnWallpapers = false
+    /// A rotation draws from a Smart Playlist, so its filter rules show.
+    var isSmart = false
+    /// A rotation runs in Shuffle order, so Prefer higher-rated wallpapers shows.
+    var isShuffle = false
     var hasSkipped = false
     /// The next day-and-night switch is dated.
     var showsNextSwitch = false
@@ -41,10 +45,14 @@ struct DisplaysCardSearch {
   /// - Parameters:
   ///   - title: What the card's heading says (`titleText(of:)`).
   ///   - listTitles: The display's own list as it is drawn: the wallpapers the library holds.
-  init(search: SettingsSearch, title: String, rows: Rows, listTitles: [(id: String, title: String)] = []) {
+  ///   - sectionMatched: True when the Displays section title itself matched the query.
+  init(
+    search: SettingsSearch, title: String, rows: Rows,
+    listTitles: [(id: String, title: String)] = [], sectionMatched: Bool = false
+  ) {
     self.search = search
     self.rows = rows
-    forced = search.isActive && search.matches(title)
+    forced = search.isActive && (sectionMatched || search.matches(title))
     listMatches =
       search.isActive && rows.listsOwnWallpapers && rows.playlistMode == .rotate && !rows.isMirror
       ? Set(listTitles.filter { search.matches($0.title) }.map(\.id)) : []
@@ -100,7 +108,17 @@ struct DisplaysCardSearch {
       if rows.showsResume { items.append(S.playlistHeld) }
       switch rows.playlistMode {
       case .rotate:
-        items += [S.playlistSource, S.playlistOrder, S.playlistInterval]
+        items.append(S.playlistSource)
+        if rows.isSmart {
+          items += [
+            S.playlistSmartTypes, S.playlistSmartRequiredTags, S.playlistSmartExcludedTags,
+            S.playlistSmartRating, S.playlistSmartEnergy, S.playlistSmartFavorites,
+            S.playlistSmartExcludeMature,
+          ]
+        }
+        items.append(S.playlistOrder)
+        if rows.isShuffle { items.append(S.playlistPreferHigherRated) }
+        items += [S.playlistSkipRecent, S.playlistInterval]
         if rows.showsCustomInterval { items.append(S.playlistCustom) }
         if rows.rotatesOnTimer { items.append(S.playlistClipEnd) }
         if rows.listsOwnWallpapers { items.append(S.playlistList) }
@@ -118,14 +136,13 @@ struct DisplaysCardSearch {
     case S.automation.id:
       let body: [SettingsItem]
       switch rows.automationMode {
-      case .off: body = []
+      case .off, .spaces: body = []
       case .appearance: body = [S.automationLight, S.automationDark]
-      case .spaces: body = []
       case .schedule: body = [S.automationSchedule]
       }
-      return [S.automationMode] + body + [S.automationFooter]
+      return [S.automationMode] + body + [S.automationBattery, S.automationFooter]
     case S.playback.id:
-      return [S.scaling, S.scaleFactor, S.frameRate, S.mute, S.volume]
+      return [S.scaling, S.scale, S.frameRate, S.mute, S.volume]
     default:
       return []
     }
@@ -162,19 +179,24 @@ extension DisplaysCardSearch {
       showsCustomInterval:
         controller.displaysSettings.intervalDraft(of: display.id).selection(for: playlist.playlist) == .custom,
       rotatesOnTimer: playlist.playlist.trigger == .interval,
-      listsOwnWallpapers: playlist.playlist.source == .list, hasSkipped: !playlist.skipped.isEmpty,
+      listsOwnWallpapers: playlist.playlist.source == .list,
+      isSmart: playlist.playlist.source == .smart,
+      isShuffle: playlist.playlist.order == .shuffle,
+      hasSkipped: !playlist.skipped.isEmpty,
       showsNextSwitch: playlist.nextChangeText(locale: PanelLocale.shared.locale) != nil,
       hasPeers: !controller.transferPeers(of: display.id).isEmpty,
       automationMode: controller.automationState(for: display.id).mode)
     return DisplaysCardSearch(
       search: search, title: titleText(of: display), rows: rows,
-      listTitles: rows.listsOwnWallpapers ? DisplaysSearchUnits.listTitles(playlist.playlist, controller: controller) : [])
+      listTitles: rows.listsOwnWallpapers ? DisplaysSearchUnits.listTitles(playlist.playlist, controller: controller) : [],
+      sectionMatched: search.matches(controller.settings.text(SettingsSection.displays.title)))
   }
 }
 
 /// The rows of Settings › Displays built from live data, as the Settings search counts them: each
 /// display's card (by its heading), each saved layout (its name, what goes where, why it cannot be
-/// applied), and each wallpaper of a display's own list while the list is drawn.
+/// applied), each saved playlist (by its name), and each wallpaper of a display's own list while
+/// the list is drawn.
 enum DisplaysSearchUnits {
   @MainActor
   static func make(_ controller: PanelController) -> [SettingsLiveUnit] {
@@ -191,6 +213,10 @@ enum DisplaysSearchUnits {
     for layout in controller.displayLayoutsState.layouts {
       units.append(
         SettingsLiveUnit(section: .displays, group: DisplaysSettingsSection.layouts, text: text(of: layout)))
+    }
+    for plan in controller.playlistPlanRows {
+      units.append(
+        SettingsLiveUnit(section: .displays, group: DisplaysSettingsSection.plans, text: plan.name))
     }
     return units
   }
@@ -211,7 +237,9 @@ enum DisplaysSearchUnits {
   /// Everything a saved layout's row says, which a search finds it by.
   @MainActor
   static func text(of layout: DisplayLayoutsState.Layout) -> String {
-    ([layout.name] + layout.assignments.map { L("\($0.displayTitle): \($0.wallpaperTitle)") }
+    ([layout.name] + (layout.autoApplyOnConnect ? [L("Auto-apply")] : [])
+      + [L("Apply automatically when connected")]
+      + layout.assignments.map { L("\($0.displayTitle): \($0.wallpaperTitle)") }
       + [layout.unavailableReason].compactMap { $0 }).joined(separator: "\n")
   }
 

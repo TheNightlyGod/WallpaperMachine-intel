@@ -36,7 +36,8 @@ final class DirectoryWatcher: DirectoryWatching {
         return stream != nil
     }
 
-    init(url: URL, debounce: TimeInterval = DirectoryWatcher.defaultDebounce, onChange: @escaping @MainActor () -> Void) {
+    init(url: URL, watchRoot: Bool = false, debounce: TimeInterval = DirectoryWatcher.defaultDebounce,
+         onChange: @escaping @MainActor () -> Void) {
         self.debounce = debounce
         self.onChange = onChange
 
@@ -55,7 +56,8 @@ final class DirectoryWatcher: DirectoryWatching {
             copyDescription: nil)
         // Deliberately not `IgnoreSelf`: a folder shared with this process must still
         // report its changes, and nothing here ever writes into a watched source folder.
-        let flags = UInt32(kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagFileEvents)
+        var flags = UInt32(kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagFileEvents)
+        if watchRoot { flags |= UInt32(kFSEventStreamCreateFlagWatchRoot) }
         let callback: FSEventStreamCallback = { _, info, _, _, _, _ in
             guard let info else { return }
             Unmanaged<DirectoryWatcher>.fromOpaque(info).takeUnretainedValue().scheduleSettle()

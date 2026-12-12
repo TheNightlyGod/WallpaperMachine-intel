@@ -173,7 +173,7 @@ final class PanelLibraryActionsTests: PanelTestCase {
     }
   }
 
-  func testApplyingHidesTheAppOnlyWhenTheSettingIsOnNothingWaitsAndNoPromptIsPending() async throws {
+  func testApplyingHidesTheAppOnlyWhenTheSettingIsOnNothingWaitsAndNoPromptIsDue() async throws {
     let prompt = SupportPromptStore(defaults: try TemporaryDefaults.make(for: self).defaults)
     try await withApplyingPanel(supportPrompt: prompt) { panel, bridge, _ in
       let controller = panel.controller
@@ -207,11 +207,44 @@ final class PanelLibraryActionsTests: PanelTestCase {
       XCTAssertEqual(bridge.assignments["primary"], "b")
       XCTAssertEqual(hidden, 2, "the first of the two did not hide the app, the last did")
 
-      // The support prompt is waiting for the user to see the app, so applying keeps it open.
+      // The first downloaded wallpaper hides the app like any other: the support offer it earns
+      // waits a day.
       prompt.recordDownload(wallpaperID: "c")
       try await controller.activate("c")
       XCTAssertTrue(prompt.isPending)
-      XCTAssertEqual(hidden, 2)
+      XCTAssertNil(controller.duePrompt)
+      XCTAssertEqual(hidden, 3)
+
+      // A prompt that is due waits for the user to see the app, so applying keeps it open.
+      prompt.qualifyForDiscordInvitation()
+      try await controller.activate("a")
+      XCTAssertEqual(controller.duePrompt, .discord)
+      XCTAssertEqual(hidden, 3)
+    }
+  }
+
+  /// Someone who skips the welcome guide and applies a first downloaded wallpaper the same day sees
+  /// it at once: the window hides and no one-time question comes up, though one would otherwise
+  /// be due.
+  func testSkippingSetupThenApplyingTheFirstDownloadedWallpaperHidesTheWindowAndAsksNothingThatDay()
+    async throws
+  {
+    let prompt = SupportPromptStore(defaults: try TemporaryDefaults.make(for: self).defaults)
+    prompt.qualifyForDiscordInvitation()
+    try await withApplyingPanel(supportPrompt: prompt, welcomeSeen: false) { panel, _, _ in
+      let controller = panel.controller
+      var hidden = 0
+      controller.hideApplication = { hidden += 1 }
+      controller.welcome.open()
+      controller.welcome.skipSetup()
+      XCTAssertFalse(controller.shell.isWelcomeOpen)
+
+      panel.defaults.set(true, forKey: PanelPreferences.hideAfterActivatingKey)
+      prompt.recordDownload(wallpaperID: "c")
+      try await controller.activate("c")
+      XCTAssertEqual(hidden, 1, "The first downloaded wallpaper is made visible")
+      XCTAssertTrue(prompt.isPending, "The support offer is earned")
+      XCTAssertNil(controller.duePrompt, "but nothing is asked on the day the guide ended")
     }
   }
 
@@ -471,6 +504,32 @@ final class PanelLibraryActionsTests: PanelTestCase {
       bridge.mirrors["secondary"] = "primary"
       try await panel.store.refreshAllAsync()
       let mirrored = await banner(panel) { try await controller.nextWallpaper(displayID: "secondary") }
+      XCTAssertNotNil(mirrored, "a mirrored display follows its source")
+    }
+  }
+
+  func testRandomChangesTheTargetDisplayToAnotherWallpaperAndSaysWhenThereIsNone() async throws {
+    try await withApplyingPanel { panel, bridge, _ in
+      let controller = panel.controller
+      XCTAssertEqual(bridge.assignments["primary"], "a")
+      try await controller.randomWallpaper()
+      let picked = try XCTUnwrap(bridge.assignments["primary"])
+      XCTAssertNotEqual(picked, "a", "never the wallpaper on show")
+      XCTAssertTrue(
+        panel.playlists.randomRounds.values.contains { $0.contains(picked) },
+        "the pick is remembered in the panel's own playlists, so every wallpaper comes round")
+
+      // A wallpaper held back after a crash is never picked, so holding every other one leaves none.
+      let others = panel.store.librarySnapshot.wallpapers.map(\.id).filter { $0 != picked }
+      panel.store.appSnapshot.heldWallpaperIds = others
+      let nothingElse = await banner(panel) { try await controller.randomWallpaper() }
+      XCTAssertNotNil(nothingElse, "a Random that cannot pick says why")
+      XCTAssertEqual(bridge.assignments["primary"], picked)
+      panel.store.appSnapshot.heldWallpaperIds = []
+
+      bridge.mirrors["secondary"] = "primary"
+      try await panel.store.refreshAllAsync()
+      let mirrored = await banner(panel) { try await controller.randomWallpaper(displayID: "secondary") }
       XCTAssertNotNil(mirrored, "a mirrored display follows its source")
     }
   }
@@ -863,6 +922,83 @@ final class PanelLibraryActionsTests: PanelTestCase {
       panel.store.receiveHostState(hostState("beta", display: 1, revision: 11, phase: .closed))
       XCTAssertTrue(controller.hostStates(for: "beta").isEmpty)
       XCTAssertNil(controller.errors.message)
+    }
+  }
+
+  // MARK: Direct apply to a specific display
+
+  func testActivateOnSpecificDisplayAppliesDirectlyWithoutChangingTargetDisplayAndRefusesIneligibleDisplays()
+    async throws
+  {
+    try await withApplyingPanel { panel, bridge, _ in
+      let controller = panel.controller
+      panel.navigation.targetDisplayID = "primary"
+
+      try await controller.activate("c", on: "secondary")
+      XCTAssertEqual(bridge.assignments["secondary"], "c", "the chosen display receives the wallpaper")
+      XCTAssertEqual(bridge.assignments["primary"], "a", "the target display is left alone")
+      XCTAssertEqual(controller.targetDisplayID, "primary", "direct apply does not change the target display")
+
+      // A disabled, mirrored or unknown display is refused without touching any display.
+      bridge.eligible.remove("secondary")
+      try await panel.store.refreshAllAsync()
+      for badDisplay in ["secondary", "missing"] {
+        do {
+          try await controller.activate("a", on: badDisplay)
+          XCTFail("ineligible display \(badDisplay) must be refused")
+        } catch {
+          XCTAssertTrue(error is InvalidControlValue)
+        }
+      }
+
+      bridge.eligible.insert("secondary")
+      bridge.mirrors["secondary"] = "primary"
+      try await panel.store.refreshAllAsync()
+      do {
+        try await controller.activate("a", on: "secondary")
+        XCTFail("a mirrored display must be refused")
+      } catch {
+        XCTAssertTrue(error is InvalidControlValue)
+      }
+      XCTAssertEqual(bridge.assignments["secondary"], "c")
+    }
+  }
+
+  func testOffersApplyToDisplayRequiresTwoConnectedDisplaysAndARunnableKind() {
+    let video = LibraryRow(
+      id: "v", title: "Video", kind: .video, previewFile: nil, cover: .none, canAnimate: false,
+      isActive: false, isSupported: true, tags: [], searchText: "video", isApproved: false,
+      size: nil, addedAt: nil, energy: nil, isUpdateAvailable: false, updatedAt: nil)
+    let app = LibraryRow(
+      id: "a", title: "App", kind: .unknown, previewFile: nil, cover: .none, canAnimate: false,
+      isActive: false, isSupported: false, tags: [], searchText: "app", isApproved: false,
+      size: nil, addedAt: nil, energy: nil, isUpdateAvailable: false, updatedAt: nil)
+    XCTAssertFalse(InspectorPolicy.offersApplyToDisplay(video, displayCount: 1))
+    XCTAssertTrue(InspectorPolicy.offersApplyToDisplay(video, displayCount: 2))
+    XCTAssertFalse(InspectorPolicy.offersApplyToDisplay(app, displayCount: 2))
+  }
+
+  func testInstalledWallpaperIDResolvesExactBridgeUTF8ForCanonicallyEquivalentNFCAndNFD() async throws {
+    let nfd = "image-va\u{0309}y \u{0111}uo\u{0302}i.gif"
+    let nfc = "image-v\u{1EA3}y \u{0111}u\u{00F4}i.gif"
+    let wrongCase = "image-V\u{1EA3}y \u{0111}u\u{00F4}i.gif"
+
+    let panel = try makeController()
+    defer { Task { await panel.shutdown() } }
+    let controller = panel.controller
+
+    for (stored, caller) in [(nfd, nfc), (nfc, nfd)] {
+      panel.store.librarySnapshot.wallpapers = [
+        BridgeWallpaperEntry(
+          id: stored, title: "va\u{0309}y \u{0111}uo\u{0302}i", kind: .webpage, supported: true,
+          active: false, selected: false, previewPath: nil)
+      ]
+      let single = try controller.installedWallpaperID(caller)
+      XCTAssertEqual(Array(single.utf8), Array(stored.utf8))
+      let batch = try controller.installedWallpaperIDs([caller, stored])
+      XCTAssertEqual(batch.count, 1)
+      XCTAssertEqual(Array(batch[0].utf8), Array(stored.utf8))
+      XCTAssertThrowsError(try controller.installedWallpaperID(wrongCase))
     }
   }
 }

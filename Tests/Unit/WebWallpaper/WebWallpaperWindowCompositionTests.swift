@@ -93,6 +93,15 @@ final class WebWallpaperWindowCompositionTests: XCTestCase {
     try await assertSubmittedBackground(window)
   }
 
+  func testHiddenOrSuspendedWebWindowDoesNotReportKeyFocus() {
+    let window = makeWindow()
+    defer { window.page.stop(); window.close() }
+    XCTAssertFalse(window.isVisible)
+    XCTAssertFalse(window.isKeyWindow, "An ordered-out desktop web window must not report key-window focus")
+    XCTAssertFalse(window.canBecomeKey)
+    XCTAssertFalse(window.canBecomeMain)
+  }
+
   private func assertSubmittedBackground(_ window: NSWindow) async throws {
     guard MTLCreateSystemDefaultDevice() != nil else {
       throw XCTSkip("Metal frame inspection requires a Metal device")

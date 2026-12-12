@@ -212,25 +212,3 @@ final class WorkshopDownloadPersistenceTests: DownloaderTestCase {
   }
 
 }
-
-
-@MainActor
-private final class DownloadCleanupGate: ProcessNetworkMonitoring {
-  private var continuation: CheckedContinuation<Void, Never>?
-  private var released = false
-  private(set) var waiting = false
-  func start(processID: Int32) {}
-  func rate(at time: TimeInterval) -> Double? { nil }
-  func bytesReceived() -> Int64? { nil }
-  func stop() async {
-    guard !released else { return }
-    waiting = true
-    await withCheckedContinuation { continuation = $0 }
-    waiting = false
-  }
-  func release() {
-    released = true
-    continuation?.resume()
-    continuation = nil
-  }
-}

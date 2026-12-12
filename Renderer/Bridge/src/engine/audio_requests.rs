@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use wallpaper_core::media::audio::{
-    AudioCaptureBackend, AudioCaptureController, TAP_STALL_CHECK_INTERVAL,
+    AudioCaptureBackend, AudioCaptureController, AudioCaptureError, TAP_STALL_CHECK_INTERVAL,
 };
 use wallpaper_core::project::SceneHandle;
 
@@ -55,12 +55,28 @@ pub(super) trait CaptureAssembly: Send + 'static {
     );
     fn sync_watch(&mut self, wanted: bool, events: &CaptureEvents);
     fn stop_watch(&mut self);
+    fn set_target_app(
+        &mut self,
+        controller: &mut AudioCaptureController<Self::Backend>,
+        bundle_id: Option<String>,
+    ) -> Result<(), String> {
+        controller
+            .set_target_app_bundle_id(bundle_id)
+            .map_err(|error| audio_capture_error("update", &error))
+    }
+    fn process_list_changed(&mut self, controller: &mut AudioCaptureController<Self::Backend>) {
+        let _ = controller;
+    }
+    fn sync_process_watch(&mut self, wanted: bool, events: &CaptureEvents) {
+        let _ = (wanted, events);
+    }
 }
 
 enum Operation {
     Scene { handle: SceneHandle, enabled: bool },
     Demand(AudioCaptureDemand),
     Prune,
+    TargetApp(Option<String>),
 }
 
 enum Envelope {
@@ -68,7 +84,12 @@ enum Envelope {
         operation: Operation,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    SceneRegistered {
+        handle: SceneHandle,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
     OutputChanged,
+    ProcessListChanged,
     Retry {
         generation: u64,
         attempt: usize,
@@ -115,6 +136,18 @@ impl CaptureMailbox {
         self.request(Operation::Prune).await
     }
 
+    pub(super) async fn set_target_app(&self, bundle_id: Option<String>) -> Result<(), String> {
+        self.request(Operation::TargetApp(bundle_id)).await
+    }
+
+    pub(super) async fn scene_registered(&self, handle: SceneHandle) -> Result<bool, String> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(Envelope::SceneRegistered { handle, reply })
+            .map_err(|error| format!("audio capture worker stopped: {error}"))?;
+        response.await.map_err(|error| format!("audio capture worker did not reply: {error}"))?
+    }
+
     async fn request(&self, operation: Operation) -> Result<(), String> {
         let (reply, response) = oneshot::channel();
         self.sender
@@ -129,6 +162,10 @@ impl CaptureMailbox {
 impl CaptureEvents {
     pub(super) fn output_changed(&self) {
         let _ = self.sender.send(Envelope::OutputChanged);
+    }
+
+    pub(super) fn process_list_changed(&self) {
+        let _ = self.sender.send(Envelope::ProcessListChanged);
     }
 
     pub(super) fn retry_restart(&self, generation: u64, attempt: usize) {
@@ -172,9 +209,20 @@ fn run_lane<A: CaptureAssembly>(
         };
         match envelope {
             Envelope::Finish => break,
+            Envelope::SceneRegistered { handle, reply } => {
+                let result = initialized.as_ref()
+                    .map(|controller| controller.has_scene_consumer(handle))
+                    .map_err(Clone::clone);
+                let _ = reply.send(result);
+            }
             Envelope::OutputChanged => {
                 if let Ok(controller) = initialized.as_mut() {
                     assembly.output_changed(controller, &events);
+                }
+            }
+            Envelope::ProcessListChanged => {
+                if let Ok(controller) = initialized.as_mut() {
+                    assembly.process_list_changed(controller);
                 }
             }
             Envelope::Retry {
@@ -199,9 +247,13 @@ fn run_lane<A: CaptureAssembly>(
                                     assembly.apply_demand(controller, demand)
                                 }
                                 Operation::Prune => Ok(()),
+                                Operation::TargetApp(bundle_id) => {
+                                    assembly.set_target_app(controller, bundle_id)
+                                }
                             },
                         };
                         assembly.sync_watch(controller.wants_capture(), &events);
+                        assembly.sync_process_watch(controller.wants_process_list_watch(), &events);
                         result
                     }
                 };
@@ -259,10 +311,23 @@ fn apply_scene<B: AudioCaptureBackend>(
         .set_scene_capturing(handle, enabled)
         .map_err(|error| {
             let action = if enabled { "start" } else { "stop" };
-            format!(
-                "Audio response could not {action}: {error}. Check WallpaperMachine in System Settings > Privacy & Security > Screen & System Audio Recording."
-            )
+            audio_capture_error(action, &error)
         })
+}
+
+/// Permission advice belongs only to an authorization failure. Core Audio
+/// timeouts and device errors keep their diagnostic without blaming TCC.
+pub(super) fn audio_capture_error(action: &str, error: &AudioCaptureError) -> String {
+    let denied = matches!(error, AudioCaptureError::PermissionDenied(_))
+        || matches!(error, AudioCaptureError::CoreAudio { status, .. }
+            if *status == i32::from_be_bytes(*b"perm"));
+    if denied {
+        format!(
+            "Audio response could not {action}: {error}. Check WallpaperMachine in System Settings > Privacy & Security > Screen & System Audio Recording."
+        )
+    } else {
+        format!("Audio response could not {action}: {error}.")
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +348,28 @@ mod tests {
     };
 
     const LIMIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn capture_errors_only_offer_permission_advice_for_denied_access() {
+        for action in ["start", "stop", "update"] {
+            for (error, denied) in [
+                (AudioCaptureError::CoreAudio {
+                    operation: "AudioDeviceStart",
+                    status: 268451843,
+                }, false),
+                (AudioCaptureError::CoreAudio {
+                    operation: "AudioDeviceStart",
+                    status: i32::from_be_bytes(*b"perm"),
+                }, true),
+                (AudioCaptureError::PermissionDenied("denied".into()), true),
+                (AudioCaptureError::Platform("device disconnected".into()), false),
+            ] {
+                let message = audio_capture_error(action, &error);
+                assert_eq!(message.contains("System Settings"), denied);
+                assert!(message.contains(&error.to_string()));
+            }
+        }
+    }
     const FIRST: u64 = 6101;
     const SECOND: u64 = 6207;
 
@@ -1179,6 +1266,30 @@ mod tests {
         assert!(snapshot.healthy && snapshot.wanted && !snapshot.cleanup);
         assert_eq!(shared.permission_requests(), 0);
         assert_eq!(shared.starts().len(), 1);
+        lane.finish();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ownership_reads_preserve_registration_without_starting_or_restarting_capture() {
+        let shared = Shared::new(&[FIRST, SECOND]);
+        let lane = Lane::start(shared.clone());
+        assert!(!lane.mailbox.scene_registered(handle(FIRST)).await.unwrap());
+        assert!(shared.starts().is_empty());
+        assert_eq!(lane.scene(FIRST, true).wait(), Ok(()));
+        for _ in 0..3 {
+            assert!(lane.mailbox.scene_registered(handle(FIRST)).await.unwrap());
+            assert!(!lane.mailbox.scene_registered(handle(SECOND)).await.unwrap());
+        }
+        assert_eq!(shared.starts().len(), 1);
+        assert_eq!(shared.permission_requests(), 0);
+        assert_eq!(lane.demand(AudioCaptureDemand {
+            suspended: true,
+            external_consumers: false,
+        }).wait(), Ok(()));
+        assert!(lane.mailbox.scene_registered(handle(FIRST)).await.unwrap());
+        assert_eq!(shared.starts().len(), 1);
+        assert_eq!(lane.scene(FIRST, false).wait(), Ok(()));
+        assert!(!lane.mailbox.scene_registered(handle(FIRST)).await.unwrap());
         lane.finish();
     }
 

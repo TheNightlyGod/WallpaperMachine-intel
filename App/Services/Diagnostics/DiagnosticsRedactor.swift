@@ -24,6 +24,10 @@ struct DiagnosticsRedactor {
         var text = Self.replaceCredentials(in: text)
         text = Self.replaceSteamSignIn(in: text)
         text = Self.replaceBetaIdentifier(in: text)
+        if text.contains("/manifest/") {
+            text = Self.manifestCodeExpression.stringByReplacingMatches(
+                in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1<redacted>")
+        }
         for home in homeForms {
             text = text.replacingOccurrences(of: home, with: "~")
         }
@@ -67,6 +71,9 @@ struct DiagnosticsRedactor {
     private static let steamSignInExpression: NSRegularExpression = {
         try! NSRegularExpression(pattern: #"Logging in user (['"])(.*?)\1"#, options: [])
     }()
+
+    private static let manifestCodeExpression = try! NSRegularExpression(
+        pattern: #"\b(depot/[0-9]+/manifest/[0-9]+/[0-9]+/)[0-9]+"#)
 
     /// The `Beta Identifier:` line of a macOS resource report: a GUID that stays
     /// the same for every report from this install and says nothing about the

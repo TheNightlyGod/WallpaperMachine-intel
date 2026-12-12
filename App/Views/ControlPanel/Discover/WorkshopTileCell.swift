@@ -36,6 +36,12 @@ struct WorkshopTileCell: View {
     .onTapGesture {
       if NSApp.currentEvent?.clickCount == 2 { model.doubleClick(item) } else { model.select(item) }
     }
+    // Built lazily when the menu opens so tiles scrolling through the grid pay nothing.
+    .contextMenu {
+      WorkshopTileContextMenu(item: item)
+        .environment(controller)
+        .environment(\.locale, locale)
+    }
     .accessibilityLabel(Text(verbatim: accessibilityLabel(marks: marks)))
     .accessibilityAddTraits(isSelected ? .isSelected : [])
     .accessibilityActionIfNamed(Self.doubleClickName(controller.workshopDoubleClick(for: item))) {
@@ -68,7 +74,7 @@ struct WorkshopTileCell: View {
       }
       if let ring = tile.download {
         // The picture dims under a ring, so the ring reads on any wallpaper.
-        Color.black.opacity(0.4)
+        theme.surface.scrim.color
         GeometryReader { proxy in
           let diameter = min(WorkshopTileRing.largestDiameter, proxy.size.width * 0.52)
           WorkshopTileRing(state: ring, diameter: diameter) {
@@ -107,34 +113,10 @@ struct WorkshopTileCell: View {
 
   // MARK: Marks
 
-  /// A mark in the tile's top corner, in the order they stack.
-  enum Mark: Hashable {
-    /// The wallpaper is in the library.
-    case installed
-    /// Wallpaper Engine's staff approved it.
-    case approved
-    /// The installed copy is one of the favorites.
-    case favorite
-    /// The signed-in Steam account subscribes to it.
-    case subscribed
-    /// A Workshop preset: values for another wallpaper, which a download fetches with it.
-    case preset
-
-    @MainActor
-    var label: String {
-      switch self {
-      case .installed: L("In your library")
-      case .approved: L("Approved by Wallpaper Engine")
-      case .favorite: L("Favorite")
-      case .subscribed: L("Subscribed on Steam")
-      case .preset: L("Preset")
-      }
-    }
-  }
-
-  static func marks(of tile: WorkshopTile) -> [Mark] {
-    var marks: [Mark] = []
-    if tile.isInstalled { marks.append(.installed) }
+  /// The marks in the tile's top corner, in the order they stack.
+  static func marks(of tile: WorkshopTile) -> [TileMark] {
+    var marks: [TileMark] = []
+    if tile.isInstalled { marks.append(.inLibrary) }
     if tile.item.isApproved { marks.append(.approved) }
     if tile.isFavorite { marks.append(.favorite) }
     if tile.isSubscribed { marks.append(.subscribed) }
@@ -143,54 +125,21 @@ struct WorkshopTileCell: View {
   }
 
   /// "Title, Scene, In your library, Favorite": what VoiceOver reads for the tile.
-  private func accessibilityLabel(marks: [Mark]) -> String {
+  private func accessibilityLabel(marks: [TileMark]) -> String {
     ([item.title, item.kindLabel] + marks.map(\.label)).joined(separator: ", ")
   }
 }
 
 /// The marks of a tile, stacked in its top leading corner as small round chips.
 private struct MarkStack: View {
-  let marks: [WorkshopTileCell.Mark]
-
-  @Environment(\.panelTheme) private var theme
+  let marks: [TileMark]
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
       ForEach(marks, id: \.self) { mark in
-        chip(mark)
+        TileMarkChip(mark)
       }
     }
-  }
-
-  private func chip(_ mark: WorkshopTileCell.Mark) -> some View {
-    let fill: Color
-    let glyph: Color
-    let symbol: String
-    switch mark {
-    case .installed:
-      fill = theme.accent.primary.color
-      glyph = theme.accent.onPrimary.color
-      symbol = "checkmark"
-    case .approved:
-      fill = theme.surface.markFill.color
-      glyph = theme.surface.markApproved.color
-      symbol = "trophy.fill"
-    case .favorite:
-      fill = theme.surface.markFill.color
-      glyph = theme.surface.heart.color
-      symbol = "heart.fill"
-    case .subscribed:
-      fill = theme.surface.markFill.color
-      glyph = theme.surface.markGlyph.color
-      symbol = "bookmark.fill"
-    case .preset:
-      fill = theme.surface.markFill.color
-      glyph = theme.surface.markGlyph.color
-      symbol = "slider.horizontal.3"
-    }
-    return TileMarkChip(systemImage: symbol, glyph: glyph, fill: fill)
-      .help(mark.label)
-      .accessibilityHidden(true)
   }
 }
 
@@ -203,5 +152,159 @@ private extension View {
     } else {
       self
     }
+  }
+}
+
+/// Right-click actions for a Steam Workshop tile, evaluated lazily only when opened.
+struct WorkshopTileContextMenu: View {
+  let item: WorkshopItem
+
+  @Environment(PanelController.self) private var controller
+
+  var body: some View {
+    let model = controller.workshopBrowser
+    let download = controller.workshopItemDownload(for: item)
+    if item.isCollection {
+      Button {
+        model.openCollection(item)
+      } label: {
+        Label("Open collection", systemImage: "square.stack")
+      }
+    } else if download.isInstalled {
+      Button {
+        let id = item.id
+        controller.launch(PanelActionCoordinator.key("activate", id: id)) { [controller] in
+          try await controller.activate(id)
+        }
+      } label: {
+        Label("Apply wallpaper", systemImage: ApplyOffer.symbol)
+      }
+      .disabled(!controller.mediaApplyTarget.canShowWallpaper || !item.canRunOnMac)
+      Button {
+        let id = item.id
+        controller.launch(PanelActionCoordinator.key("showInstalled", id: id)) { [controller] in
+          try await controller.showInstalled(id)
+        }
+      } label: {
+        Label("Show in library", systemImage: "photo")
+      }
+    } else {
+      downloadItems(download)
+    }
+
+    if controller.workshop.steamWebSession != nil, !item.isCollection {
+      subscriptionButton
+    }
+
+    if let authorID = item.authorProfileID, !isShowingAuthor(authorID) {
+      Button {
+        model.openAuthor(of: item)
+      } label: {
+        if !item.creator.isEmpty,
+          item.creator != L("Workshop creator"),
+          item.creator != String(localized: "Workshop creator"),
+          item.creator != "Workshop creator"
+        {
+          Label {
+            Text(verbatim: item.creator)
+          } icon: {
+            Image(systemName: "person.crop.rectangle.stack")
+          }
+        } else {
+          Label("More by this author", systemImage: "person.crop.rectangle.stack")
+        }
+      }
+    }
+
+    if ExternalLink.workshopItem(id: item.id) != nil {
+      Divider()
+      Button {
+        model.viewOnSteam(item)
+      } label: {
+        Label("View on Steam Workshop", systemImage: "arrow.up.right.square")
+      }
+      Button {
+        model.copyLink(for: item)
+      } label: {
+        Label("Copy link", systemImage: "link")
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func downloadItems(_ download: WorkshopItemDownload) -> some View {
+    let downloads = controller.downloads
+    let key = PanelActionCoordinator.key("requestDownload", id: item.id)
+    switch download.action {
+    case .openCollection:
+      EmptyView()
+    case .resume:
+      Button {
+        downloads.perform(.resume, forItem: item.id)
+      } label: {
+        Label("Resume download", systemImage: DownloadRowAction.resume.systemImage)
+      }
+      .disabled(controller.isBusy(DownloadRowAction.resume.key(.steam, id: item.id)))
+    case .continueSetup:
+      Button {
+        downloads.openDialog(for: item.id)
+      } label: {
+        Label("Continue setup", systemImage: "checkmark.shield")
+      }
+    case .finishSignIn:
+      Button {
+        downloads.openDialog(for: item.id)
+      } label: {
+        Label("Finish sign-in", systemImage: "checkmark.shield")
+      }
+    case .inProgress:
+      Button {
+        downloads.showDownloads()
+      } label: {
+        Label("Show in downloads", systemImage: "arrow.down.circle")
+      }
+    case .download(let again, _):
+      Button {
+        downloads.requestDownload(item)
+      } label: {
+        if again {
+          Label("Download again", systemImage: "arrow.down.circle")
+        } else {
+          Label("Download", systemImage: "arrow.down.circle")
+        }
+      }
+      .disabled(controller.isBusy(key))
+      if download.offersDownloadAndApply {
+        Button {
+          downloads.requestDownload(item, apply: true)
+        } label: {
+          Label("Download and apply", systemImage: ApplyOffer.symbol)
+        }
+        .disabled(controller.isBusy(key))
+      }
+    }
+  }
+
+  private var subscriptionButton: some View {
+    let subscribed = controller.workshop.subscribedIDs.contains(item.id)
+    let key = PanelActionCoordinator.key("workshopSubscription", id: item.id)
+    return Button {
+      let item = item
+      controller.launch(key) { [controller] in
+        try await controller.setWorkshopSubscribed(!subscribed, item: item)
+      }
+    } label: {
+      if subscribed {
+        Label("Unsubscribe on Steam", systemImage: "bookmark.slash")
+      } else {
+        Label("Subscribe on Steam", systemImage: "bookmark")
+      }
+    }
+    .disabled(controller.isBusy(key) || !controller.workshop.subscriptionsKnown)
+  }
+
+  private func isShowingAuthor(_ authorID: String) -> Bool {
+    if case .creator(let shown, _) = controller.workshop.source { return shown == authorID }
+    return false
   }
 }

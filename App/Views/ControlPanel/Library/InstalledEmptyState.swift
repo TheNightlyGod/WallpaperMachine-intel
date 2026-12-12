@@ -16,7 +16,9 @@ struct InstalledEmptyState: View {
         PanelEmptyState(
           "Loading wallpapers", systemImage: "photo.stack",
           description: "Reading your wallpaper library."
-        )
+        ) {
+          LoadingRing()
+        }
         .textSelectable()
       case .failed(let message):
         // An error keeps its symbol whatever the season, and its reason is the service's own words.
@@ -51,9 +53,18 @@ struct InstalledEmptyState: View {
         }
         .textSelectable()
         .seasonalArt(.emptyLibrary)
+      case .emptyFavorites:
+        PanelEmptyState(
+          "No favorite wallpapers yet", systemImage: "heart",
+          description: "Click the heart on a wallpaper to add it to your favorites."
+        ) {
+          Button("Show all wallpapers") { model.showAllWallpapers() }
+            .buttonStyle(.panelCapsule)
+        }
+        .textSelectable()
       case .emptyCollection(let name):
         PanelEmptyState(
-          "No matching wallpapers", systemImage: "folder",
+          "This collection is empty", systemImage: "folder",
           description: "“\(name)” has no wallpapers yet. Select wallpapers and choose Add to collection."
         ) {
           Button("Show all wallpapers") { model.showAllWallpapers() }

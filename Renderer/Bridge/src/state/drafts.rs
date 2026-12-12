@@ -167,7 +167,9 @@ impl WallpaperOptionsDraft {
             || pending.r#type != saved.r#type
             || pending.media_integration_enabled != saved.media_integration_enabled
             || pending.property_overrides != saved.property_overrides
-            || pending.engine_options != saved.engine_options
+            || !pending.engine_options_match(saved)
+            || pending.render_scale.map(f32::to_bits) != saved.render_scale.map(f32::to_bits)
+            || pending.scene_quality != saved.scene_quality
             || !PartialEq::eq(&saved.audio, &saved.audio)
             || pending.monitors.len() < saved.monitors.len()
         {
@@ -179,6 +181,8 @@ impl WallpaperOptionsDraft {
                 || pending_row.scaling_mode != saved_row.scaling_mode
                 || pending_row.frame_rate != saved_row.frame_rate
                 || pending_row.framing != saved_row.framing
+                || pending_row.volume != saved_row.volume
+                || pending_row.muted != saved_row.muted
             {
                 return true;
             }
@@ -199,6 +203,8 @@ impl WallpaperOptionsDraft {
                 || row.scaling_mode != "fill"
                 || row.frame_rate.is_some()
                 || row.framing != FramingCfg::default()
+                || row.volume.is_some()
+                || row.muted.is_some()
             {
                 return true;
             }
@@ -231,6 +237,31 @@ impl WallpaperOptionsDraft {
         self.saved_config.clone()
     }
 
+    pub fn set_display_volume_immediate(
+        &mut self,
+        selector: SerializedSelector,
+        volume: f32,
+        displays: &[wallpaper_core::DisplaySnapshotEntry],
+    ) -> Result<WallpaperConfig, BridgeError> {
+        Self::check_volume(volume)?;
+        for config in [&mut self.saved_config, &mut self.pending_config] {
+            Self::monitor_for_audio_edit(config, &selector, displays).volume = Some(volume);
+        }
+        Ok(self.saved_config.clone())
+    }
+
+    pub fn set_display_muted_immediate(
+        &mut self,
+        selector: SerializedSelector,
+        muted: bool,
+        displays: &[wallpaper_core::DisplaySnapshotEntry],
+    ) -> WallpaperConfig {
+        for config in [&mut self.saved_config, &mut self.pending_config] {
+            Self::monitor_for_audio_edit(config, &selector, displays).muted = Some(muted);
+        }
+        self.saved_config.clone()
+    }
+
     pub fn set_audio_response_enabled(&mut self, enabled: bool) {
         self.pending_config.audio.response_enabled = enabled;
     }
@@ -248,6 +279,29 @@ impl WallpaperOptionsDraft {
     pub fn set_media_integration_enabled_immediate(&mut self, enabled: bool) -> WallpaperConfig {
         self.pending_config.media_integration_enabled = enabled;
         self.saved_config.media_integration_enabled = enabled;
+        self.saved_config.clone()
+    }
+
+    /// Sets or clears this wallpaper's render scale override immediately.
+    ///
+    /// Like audio and media switches, per-wallpaper quality overrides commit
+    /// at once rather than waiting behind Apply.
+    #[must_use]
+    pub fn set_render_scale_immediate(&mut self, scale: Option<f32>) -> WallpaperConfig {
+        let clamped = scale.map(crate::config::clamp_render_scale);
+        self.pending_config.render_scale = clamped;
+        self.saved_config.render_scale = clamped;
+        self.saved_config.clone()
+    }
+
+    /// Sets or clears this wallpaper's scene quality override immediately.
+    #[must_use]
+    pub fn set_scene_quality_immediate(
+        &mut self,
+        quality: Option<crate::config::SceneQualityCfg>,
+    ) -> WallpaperConfig {
+        self.pending_config.scene_quality = quality;
+        self.saved_config.scene_quality = quality;
         self.saved_config.clone()
     }
 
@@ -515,28 +569,38 @@ impl WallpaperOptionsDraft {
 
     /// Stages one of Wallpaper Engine's per-wallpaper options, like a property
     /// edit: Apply keeps it and Revert undoes it.
-    pub fn edit_engine_option(&mut self, option: EngineOptionId, value: &PropertyValue) {
-        self.pending_config.engine_options.set(option, value);
+    pub fn edit_engine_option(
+        &mut self,
+        option: EngineOptionId,
+        value: &PropertyValue,
+        authored: Option<&EngineOptionsCfg>,
+    ) {
+        self.pending_config.set_engine_option_override(option, value, authored);
     }
 
     pub fn restore_engine_option_default(&mut self, option: EngineOptionId) {
-        self.pending_config.engine_options.restore(option);
+        self.pending_config.clear_engine_option_override(option);
     }
 
     /// Stages the default of every per-wallpaper option. The authored
     /// properties, display settings and audio are left alone.
     pub fn restore_all_engine_option_defaults(&mut self) {
         self.pending_config.engine_options = EngineOptionsCfg::default();
+        self.pending_config.neutral_engine_option_overrides.clear();
     }
 
     /// This draft with `edits` made to its per-wallpaper options one after
     /// another, and this draft left as it is: a slider still being dragged
     /// reaches a preview this way without becoming an edit.
     #[must_use]
-    pub fn with_engine_edits(&self, edits: &[(EngineOptionId, PropertyValue)]) -> Self {
+    pub fn with_engine_edits(
+        &self,
+        edits: &[(EngineOptionId, PropertyValue)],
+        authored: Option<&EngineOptionsCfg>,
+    ) -> Self {
         let mut edited = self.clone();
         for (option, value) in edits {
-            edited.pending_config.engine_options.set(*option, value);
+            edited.edit_engine_option(*option, value, authored);
         }
         edited
     }
@@ -575,6 +639,35 @@ impl WallpaperOptionsDraft {
             }
         };
         &mut config.monitors[index]
+    }
+
+    fn monitor_for_audio_edit<'a>(
+        config: &'a mut WallpaperConfig,
+        selector: &SerializedSelector,
+        displays: &[wallpaper_core::DisplaySnapshotEntry],
+    ) -> &'a mut MonitorRender {
+        use crate::display::DisplaySelectorExt;
+        if !config.monitors.iter().any(|row| &row.selector == selector) {
+            // A primary/identity alias can already carry scaling and position. Copy that
+            // row before adding sound, so an audio edit cannot reset the picture.
+            let inherited = selector
+                .to_selector()
+                .resolve_display(displays)
+                .and_then(|display| {
+                    crate::engine::select_render_setting(
+                        &config.monitors,
+                        selector,
+                        &display.desc,
+                        displays,
+                    )
+                })
+                .cloned();
+            config.monitors.push(MonitorRender {
+                selector: selector.clone(),
+                ..inherited.unwrap_or_default()
+            });
+        }
+        Self::monitor_for_edit(config, Cow::Borrowed(selector))
     }
 
     fn store_scaling_mode(row: &mut MonitorRender, mode: ScalingMode) {

@@ -7,6 +7,7 @@ enum WallpaperPlaybackPreflight {
     /// What keeps a wallpaper from playing, found before any display changes to it.
     enum Failure: LocalizedError, Equatable {
         case undecodableVideo
+        case missingSceneEntry
         case missingSceneAssets
         case missingWebEntry
 
@@ -14,6 +15,8 @@ enum WallpaperPlaybackPreflight {
             switch self {
             case .undecodableVideo:
                 return String(localized: "This video cannot be decoded. Import a complete, playable video file before applying it.")
+            case .missingSceneEntry:
+                return String(localized: "This wallpaper’s scene entry cannot be read: its scene package and its scene file are both missing or unreadable. The download may be incomplete, or the Workshop item is not a scene wallpaper. Choose Reinstall from Workshop… if you downloaded it, or import the original project again if you imported it.")
             case .missingSceneAssets:
                 return String(localized: "This wallpaper is downloaded, but Wallpaper Engine’s shared scene resources are not installed. Choose Get shared resources in the wallpaper’s details, or go to Settings → Library & Steam.")
             case .missingWebEntry:
@@ -74,11 +77,7 @@ enum WallpaperPlaybackPreflight {
                 throw WallpaperActionError(message: message)
             }
         case "scene":
-            let assets = ClientPaths.assetsURL
-            guard ClientPaths.hasSceneAssets(at: assets) else { throw Failure.missingSceneAssets }
-            // Which folder `assetsURL` resolves to can change after launch (an install, a restored
-            // backup, a chosen folder that went away), so the renderer is pointed at it again.
-            ClientPaths.exportAssetsRoot(assets)
+            try Self.checkScene(folder: folder, entry: manifest.entry)
         case "web":
             guard !manifest.entry.isEmpty,
                   FileManager.default.fileExists(atPath: folder.appendingPathComponent(manifest.entry).path) else {
@@ -87,5 +86,26 @@ enum WallpaperPlaybackPreflight {
         default:
             break
         }
+    }
+
+    private static func readableFile(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            && FileManager.default.isReadableFile(atPath: url.path)
+    }
+
+    /// A scene plays from the content the renderer resolves from its entry, so an item that keeps a
+    /// program there, or whose download is incomplete, is refused before any display changes.
+    @MainActor
+    private static func checkScene(folder: URL, entry: String) throws {
+        let resolved = SceneEntryPaths.resolved(for: entry, in: folder)
+        guard readableFile(folder.appendingPathComponent(resolved.package))
+                || resolved.description.map({ readableFile(folder.appendingPathComponent($0)) }) == true else {
+            throw Failure.missingSceneEntry
+        }
+        let assets = ClientPaths.assetsURL
+        guard ClientPaths.hasSceneAssets(at: assets) else { throw Failure.missingSceneAssets }
+        // Which folder `assetsURL` resolves to can change after launch (an install, a restored
+        // backup, a chosen folder that went away), so the renderer is pointed at it again.
+        ClientPaths.exportAssetsRoot(assets)
     }
 }

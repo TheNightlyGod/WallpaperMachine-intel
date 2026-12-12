@@ -62,6 +62,8 @@ class CaptureServerTests(unittest.TestCase):
         status, script = self.request("/worker.ps1")
         self.assertEqual(status, 200)
         self.assertIn(b"'http://vm-host'", script)
+        self.assertIn(b"Wallpaper Engine has crashed", script)
+        self.assertIn(b"WeReferenceCrashCheck", script)
         first = json.loads(self.request("/next")[1])
         self.assertEqual(first["id"], "111")
         self.assertEqual(first["shots"], [8, 7])
@@ -143,17 +145,81 @@ class FetchTests(unittest.TestCase):
         self.assertIn("+login someone +workshop_download_item 431960 111", (self.into / "args").read_text())
 
     @unittest.skipUnless(sys.platform == "darwin", "fetch clears quarantine with xattr")
+    def test_a_folder_named_relative_to_the_working_directory_receives_the_item(self):
+        self.steamcmd('mkdir -p "$dir/steamapps/workshop/content/431960/$item" && '
+                      'echo {} > "$dir/steamapps/workshop/content/431960/$item/project.json"')
+        here = os.getcwd()
+        os.chdir(self.temp.name)
+        try:
+            we_reference.fetch_item("111", Path("artifacts/issue-1"), app_home=self.home)
+        finally:
+            os.chdir(here)
+        self.assertTrue((self.into / "111/project.json").is_file())
+        self.assertEqual(sorted(p.name for p in self.into.iterdir()), ["111", "args"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "fetch clears quarantine with xattr")
     def test_an_expired_sign_in_is_reported_and_never_answered(self):
         self.steamcmd('printf "Cached credentials not found.\\npassword: "; exit 5')
         with self.assertRaisesRegex(RuntimeError, "signs in again"):
             we_reference.fetch_item("111", self.into, app_home=self.home)
         self.assertEqual([p.name for p in self.into.iterdir()], ["args"])
 
+    @unittest.skipUnless(sys.platform == "darwin", "fetch clears quarantine with xattr")
+    def test_access_denied_is_reported_at_the_right_stage_without_terminal_output(self):
+        cached = "echo 'Logging in using cached credentials'"
+        denied = "echo 'Logging in user someone to Steam Public...ERROR (Access Denied)' >&2"
+        cases = [
+            ([cached, denied], "signs in again"),
+            ([denied], "download"),
+            ([cached, "echo 'Waiting for user info...OK'", "echo 'Download item failed (Access Denied)'"], "download"),
+        ]
+        for lines, expected in cases:
+            with self.subTest(lines=lines):
+                self.steamcmd("\n".join([*lines, "echo 'Unloading Steam API for someone'", "exit 5"]))
+                with self.assertRaises(RuntimeError) as failure:
+                    we_reference.fetch_item("111", self.into, app_home=self.home)
+                self.assertIn(expected, str(failure.exception))
+                self.assertNotIn("someone", str(failure.exception))
+
     def test_without_a_saved_sign_in_nothing_runs(self):
         (self.home / "SteamSession/account").unlink()
         with self.assertRaises(SystemExit):
             we_reference.fetch_item("111", self.into, app_home=self.home)
         self.assertFalse(self.into.exists())
+
+    def test_fetch_sign_in_classifier_handles_cached_refusals_on_any_platform(self):
+        self.assertTrue(we_reference.fetch_needs_sign_in(
+            "Logging in using cached credentials\n"
+            "Logging in user someone to Steam Public...ERROR (Access Denied)\n"
+            "Unloading Steam API\n"
+        ))
+        self.assertTrue(we_reference.fetch_needs_sign_in(
+            "Logging in using cached credentials\n"
+            "FAILED (Invalid cached credentials)\n"
+            "Unloading Steam API\n"
+        ))
+        self.assertFalse(we_reference.fetch_needs_sign_in(
+            "Logging in user someone to Steam Public...ERROR (Access Denied)\n"
+        ))
+        self.assertFalse(we_reference.fetch_needs_sign_in(
+            "Logging in using cached credentials\n"
+            "Waiting for user info...OK\n"
+            "ERROR! Download item 111 failed (Access Denied).\n"
+        ))
+
+    def test_check_fetch_result_hides_account_names_for_terminal_cache_refusal(self):
+        proc = subprocess.CompletedProcess(
+            ["steamcmd"], 5,
+            stdout=(
+                "Logging in using cached credentials\n"
+                "Logging in user secret_user to Steam Public...\n"
+                "FAILED (Invalid cached credentials)\n"
+            ),
+        )
+        with self.assertRaises(RuntimeError) as failure:
+            we_reference.check_fetch_result(proc, self.into / "missing")
+        self.assertIn("signs in again", str(failure.exception))
+        self.assertNotIn("secret_user", str(failure.exception))
 
 
 def package(entries: list[tuple[str, bytes]]) -> bytes:

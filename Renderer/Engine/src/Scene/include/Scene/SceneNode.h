@@ -162,6 +162,8 @@ public:
     /// this one's visibility, since from then on the script decides.
     bool        VisibilitySettled() const { return m_visibility_settled; }
     void        SetVisibilitySettled(bool settled) { m_visibility_settled = settled; }
+    bool        HasInteractiveVisibility() const { return m_interactive_visibility; }
+    void        MarkInteractiveVisibility() { m_interactive_visibility = true; }
     void        SetRotation(linalg::Vector3f v) { Assign(m_rotation, v); }
     void        SetTranslate(linalg::Vector3f v) { Assign(m_translate, v); }
     void        SetScale(linalg::Vector3f v) { Assign(m_scale, v); }
@@ -186,8 +188,9 @@ public:
     /// other than its own transform. A fullscreen layer covers the screen
     /// whatever its origin, scale or angles, but the layers below it are placed
     /// from the transform the scene saved for it (none saved, none added), under
-    /// whatever groups it sits in. Without one a child is placed from the node's
-    /// own `ModelTrans`.
+    /// whatever groups it sits in. Aligned images likewise keep their origin
+    /// for children while their own centre moves. Without one a child is placed
+    /// from the node's own `ModelTrans`.
     void SetChildFrame(const linalg::Vector3f& translate, const linalg::Vector3f& scale,
                        const linalg::Vector3f& rotation) {
         m_childLocal = LocalTransOf(translate, scale, rotation);
@@ -195,6 +198,11 @@ public:
     }
     bool HasChildFrame() const { return m_childLocal.has_value(); }
     const auto& LocalChildFrame() const { return m_childLocal; }
+    void ClearChildFrame() {
+        if (!m_childLocal) return;
+        m_childLocal.reset();
+        MarkTransDirty();
+    }
     /// Takes over another node's child frame, as a copy of the node does.
     void CopyChildFrame(const SceneNode& node) {
         if (m_childLocal == node.m_childLocal) return;
@@ -305,6 +313,7 @@ private:
     bool        m_casts_shadow { false };
     bool        m_children_alpha_max { false };
     bool        m_visibility_settled { false };
+    bool        m_interactive_visibility { false };
     bool                  m_sheetDetached { false };
     bool                  m_sheetScriptPlaying { true };
     uint8_t               m_reflection { 0 }; // existing padding before SheetCommand

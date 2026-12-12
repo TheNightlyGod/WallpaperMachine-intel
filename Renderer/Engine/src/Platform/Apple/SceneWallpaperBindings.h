@@ -91,6 +91,9 @@ int owe_scene_wallpaper_apply_config(
     const char* project_property_override_json);
 int owe_scene_wallpaper_set_target_fps(owe_scene_wallpaper* scene, uint32_t fps);
 int owe_scene_wallpaper_set_paused(owe_scene_wallpaper* scene, bool paused);
+/* Queues a bounded snapshot on an initialized surface. Returns nonzero for a malformed
+   document or if no scene can accept the message. An incompatible scene changes nothing. */
+int owe_scene_wallpaper_apply_layer_state(owe_scene_wallpaper* scene, const char* json);
 
 int owe_scene_wallpaper_set_render_scale(owe_scene_wallpaper* scene, double scale);
 
@@ -272,12 +275,28 @@ int owe_audio_submit_mono_frames(uint32_t sample_rate, uint32_t frame_count,
 int owe_audio_submit_frames(uint32_t sample_rate, uint32_t frame_count, const float* pcm_frames);
 int owe_audio_current_spectrum_128(float* out_bins, uintptr_t out_len, uint64_t* out_generation);
 /*
+ * Raw unclamped spectrum across all three resolutions (224 floats: left64, right64,
+ * left32, right32, left16, right16) for forwarding analysed system audio from the app
+ * process to the sandboxed lock-screen extension, and its counterpart setter.
+ */
+int owe_audio_current_spectrum_full(float* out_bands, uintptr_t out_len, uint64_t* out_generation,
+                                    bool* out_stereo);
+int owe_audio_submit_spectrum_full(const float* bands, uintptr_t len, bool stereo);
+/*
  * Whether the analysis behind `owe_audio_current_spectrum_128` genuinely
  * carried two channels. Returns 1 for stereo, 0 for a mono source whose
  * left and right halves are therefore equal, and -1 when no analysis has run.
  * A mono source is never reported as stereo.
  */
 int owe_audio_spectrum_is_stereo(void);
+/*
+ * Process-wide 30 Hz FFT output tuning. Values are clamped to their valid
+ * ranges (sensitivity 0.25..4.0, noise_floor_db -72.0..-24.0, smoothing
+ * 0.0..0.90) and stored in relaxed atomics with zero audio-thread overhead.
+ */
+void owe_audio_set_response_tuning(float sensitivity, float noise_floor_db, float smoothing);
+void owe_audio_get_response_tuning(float* out_sensitivity, float* out_noise_floor_db,
+                                   float* out_smoothing);
 
 /*
  * Scene render optimisation, process-wide.

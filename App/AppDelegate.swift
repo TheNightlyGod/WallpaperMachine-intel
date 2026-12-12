@@ -10,32 +10,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var statusMenu: NSMenu?
     /// The panel a left click on the status item opens (`AppDelegate+StatusPanel`).
     private(set) lazy var statusPanel = StatusPanelPopover(source: self)
+    /// The overlay a keyboard shortcut or the menu bar opens to pick a wallpaper from a row of
+    /// cards (`AppDelegate+Carousel`).
+    private(set) lazy var wallpaperCarousel = WallpaperCarouselOverlay(source: self)
     var statusItemClickObserver: NSObjectProtocol?
+    var menuBarIconVisibilityObserver: NSObjectProtocol?
+    /// What the app draws now, for the menu bar icon and the panel (`AppDelegate+MenuBarEnergy`).
+    private(set) lazy var menuBarEnergy = makeMenuBarEnergy()
+    var menuBarEnergyObserver: NSObjectProtocol?
     /// The menu bar's Wallpaper menu, filled from `StatusMenuModel` each time it opens.
     var wallpaperMenu: NSMenu?
     private(set) var controlPanelWindow: NSWindow?
+    private var controlPanelInFullScreenTransition = false
+    private let activationGate = RegularActivationGate()
     private var previewWindow: WallpaperPreviewWindowController?
+    /// The window that introduces a feature once after an update (`FeatureIntroductionStore`).
+    private var featureIntroWindow: NSWindow?
+    private lazy var featureIntroductions = FeatureIntroductionStore()
     let controlPanelNavigation = ControlPanelNavigation()
     private(set) lazy var workshopStore = WorkshopStore()
     private lazy var pixivStore = PixivStore()
     private lazy var libraryImports = LibraryImportStore()
+    /// The folders of the user's own wallpapers the library follows (docs/features/linked-folders.md).
+    private lazy var linkedFolders = LinkedFolderCoordinator()
     /// Files handed to the app before it finished launching, imported once it has.
     private var pendingOpenedFiles: [URL] = []
     private var finishedLaunching = false
-    private(set) lazy var updates = AppUpdateCoordinator(
-        updater: AppUpdateStore(),
-        isShuttingDown: { [weak self] in
-            guard let self else { return true }
-            return self.shutdownInProgress || self.shutdownComplete
-        },
-        isUnattended: { [weak self] in self?.presentationPolicy?.isUnattended == true },
-        menuChanged: { [weak self] in self?.rebuildMenu() },
-        showAbout: { [weak self] in self?.showAboutSettings() },
-        // The automatic update loop asks the Workshop too, since the app can run for weeks.
-        beforeAutomaticCheck: { [weak self] in self?.checkWorkshopUpdatesIfDue() },
-        windowClosed: { [weak self] in self?.leaveDockUnlessAWindowIsOpen() })
+    private(set) lazy var updates = SoftwareUpdateController(
+        canRun: { [weak self] in self?.shutdownInProgress == false && self?.shutdownComplete == false },
+        didChange: { [weak self] in
+            self?.rebuildMenu()
+            self?.presentUpdateReminderIfNeeded()
+            self?.leaveDockUnlessAWindowIsOpen()
+        })
+    private var updateActivity: NSBackgroundActivityScheduler?
     private var displayChangeObserver: NSObjectProtocol?
     private var powerOffObserver: NSObjectProtocol?
+    private var sleepObservers: [NSObjectProtocol] = []
+    private var systemAsleep = false
     /// Follows the drive of a library kept on another disk: stops its wallpapers when it goes, plays
     /// them when it returns, and opens a library the app launched without.
     private var libraryDrive: StorageVolumeMonitor?
@@ -47,7 +59,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // snapshot applied meanwhile can have closed its window on the screens AppKit listed
         // then. The refresh that used to follow the return is what opened it again, so the
         // hosts that draw per display look again themselves.
-        self.webWallpaperHost?.reconcile()
+        if let stillImageSpanHost = self.stillImageSpanHost {
+            stillImageSpanHost.reconcile()
+        } else {
+            self.webWallpaperHost?.reconcile()
+        }
         self.nativeVideoHost?.reconcile()
     }) { [weak self] in
         guard let self else { return false }
@@ -56,10 +72,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var desktopWallpaperSync: DesktopWallpaperSync?
     private var desktopMediaSession: DesktopMediaSession?
     private var sceneMediaSink: SceneMediaSink?
+    private var lockScreenLiveFeed: LockScreenLiveFeedCoordinator?
     private(set) var webWallpaperHost: WebWallpaperHost?
+    private(set) var stillImageSpanHost: DisplaySpanStillImageHost?
     private(set) var nativeVideoHost: NativeVideoWallpaperHost?
     private var wallpaperHosts: WallpaperHosts {
-        WallpaperHosts(web: webWallpaperHost, native: nativeVideoHost)
+        WallpaperHosts(web: webWallpaperHost, native: nativeVideoHost, stillImageSpan: stillImageSpanHost)
     }
     private(set) var presentationPolicy: WallpaperPresentationPolicy?
     /// Keeps the previous picture on screen while a switched wallpaper loads.
@@ -69,6 +87,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var notchMask: NotchMaskController?
     /// Settings › Desktop Widgets: the clocks, dates and other widgets drawn on the desktop.
     private var desktopWidgets: DesktopWidgetController?
+    /// Temporarily hides desktop widgets via automation/Presentation Mode without editing individual widget settings.
+    private var desktopWidgetsHidden = false
+    /// Auto-applies a matching saved display layout when the connected display topology changes.
+    private var displayTopologyAutoApplier: DisplayTopologyLayoutAutoApplier?
+    /// Event-driven atomic writer for `status.json` read by Raycast, SketchyBar, and Stream Deck.
+    private var automationStatusWriter: AutomationStatusWriter?
+    /// One-click Presentation Mode controller (pauses, mutes, hides widgets, and optionally hides icons).
+    private var presentationMode: PresentationModeController?
+    private var favoritesStatusObserver: NSObjectProtocol?
+    private var displayLayoutsHotKeyObserver: NSObjectProtocol?
     /// Keeps the windows of a display that follows desktop Spaces on its current desktop only.
     private(set) var spacePinning: WallpaperSpacePinning?
     private var spaceParking: WallpaperSpaceParking?
@@ -82,6 +110,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// How long each display's wallpaper has played where it can be seen, so the panel's picture of
     /// it is taken past an intro or a fade-in (`observeWallpaperSettling`).
     let wallpaperSettling = WallpaperSettleClock()
+    /// A still of each wallpaper as it last looked on a desktop, for pictures larger than its
+    /// preview file (the wallpaper carousel's cards).
+    let wallpaperStills = WallpaperStillStore()
+    /// Renders a still of each wallpaper that has none, in the background, once the user allows it
+    /// (`AppDelegate+StillBaker`).
+    private(set) lazy var wallpaperStillBaker = makeWallpaperStillBaker()
     /// The library the settled posters were last trimmed to.
     var settledPosterLibrary: Set<String>?
     var retainedSpacePosters: Set<DesktopSpacePosterCache.Key>?
@@ -90,7 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var appRuleMonitor: AppRuleMonitor?
     private var otherAudioMonitor: OtherAudioMonitor?
     private var systemConditionMonitor: SystemConditionMonitor?
-    private var powerSourceMonitor: PowerSourceMonitor?
+    private(set) var powerSourceMonitor: PowerSourceMonitor?
     /// The source `powerSourceChanged` last heard, so a change can tell what it left.
     private var reportedPowerSource: PowerSourceMonitor.Source?
     private var powerSourceRefresh: Task<Void, Never>?
@@ -110,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var desktopPictureRestoreSettled = false
     private var globalHotKeys: GlobalHotKeys?
     private var playbackPreferencesObserver: NSObjectProtocol?
+    private var appLanguageObserver: NSObjectProtocol?
     private var wallpaperEnergy: WallpaperEnergyRecorder?
     /// The scene reports last handed to `BridgeStore.sceneDrawVerdicts`.
     private var recordedSceneReports: [BridgeSceneBackendReport] = []
@@ -128,9 +163,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var stalledQuitStages: [String] = []
     /// How the quit that is running, or ran last, behaves. Chosen when it starts.
     private var quitMode = QuitMode.interactive
-    /// A logout, restart or shutdown asked to quit while a user's quit was running. That quit
-    /// must then not be refused, because the system would take the refusal as its own.
-    private var powerOffJoinedQuit = false
+    /// A logout, restart or shutdown, or an update, asked to quit while a user's quit was running.
+    /// That quit must then not be refused: the system would take the refusal as its own, and an
+    /// update would wait for an exit that never comes. A logout outranks an update.
+    private var joinedQuitMode: QuitMode?
     /// Turns SIGTERM and SIGHUP into a quit; started once launching has finished.
     private var terminationSignals: TerminationSignalRelay?
     /// The signal that asked for the quit being requested, until `applicationShouldTerminate`
@@ -141,6 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let terminateApplication: @MainActor () -> Void
     private var themeSubscription: AnyCancellable?
     private var iconSubscription: AnyCancellable?
+    private var windowStyleSubscription: AnyCancellable?
     private var diagnostics: RuntimeDiagnosticsSession?
 
     init(terminateApplication: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }) {
@@ -172,8 +209,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     AppLog.error("Dock icon \(name) could not load: \(error.localizedDescription)")
                 }
             }
+        let reduceTransparencyChanged = NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+            .map { _ in () }
+            .prepend(())
+        windowStyleSubscription = AppThemeStore.shared.$preferences
+            .map(\.windowStyle).removeDuplicates()
+            .combineLatest(reduceTransparencyChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] style, _ in
+                MainActor.assumeIsolated {
+                    guard let window = self?.controlPanelWindow else { return }
+                    ControlPanelWindow.applyWindowStyle(style, to: window)
+                }
+            }
         AppLog.info("startup: didFinishLaunching start")
         openLibrary()
+        updates.start()
         startShell()
         startLibraryServices()
         finishLaunching(launchEvent: launchEvent)
@@ -188,7 +240,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let created = try BridgeStore()
             store = created
             created.sceneDrawVerdicts = SceneDrawVerdicts(file: ClientPaths.sceneDrawVerdictsURL)
+            let compatibilityCache = WallpaperCompatibilityCacheStore(
+                cache: WallpaperCompatibilityCache(
+                    file: ClientPaths.compatibilityCacheURL,
+                    service: WallpaperCompatibilityService(verdicts: created.sceneDrawVerdicts)))
+            created.compatibilityCache = compatibilityCache
+            compatibilityCache.loadCachedSummaries()
             created.openPreview = { [weak self] selection in self?.showWallpaperPreview(selection) }
+            created.onWallpaperFilesReplaced = { [weak self] id in
+                self?.previewWindow?.session.filesWereReplaced(wallpaperID: id)
+            }
             created.onPropertyDraftChanged = { [weak self] id in self?.previewWindow?.session.propertiesDidChange(wallpaperID: id) }
             created.onPropertyDragged = { [weak self] id in
                 self?.previewWindow?.session.propertiesDidChange(wallpaperID: id, whileDragging: true)
@@ -197,12 +258,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // A display that showed an edit was not asked for its picture; once it draws the saved
             // look again, Mission Control gets the picture it missed.
             created.onPropertyEditsOnDesktopEnded = { [weak self] in self?.schedulePosterRefresh() }
+            created.isUsageTrackingAllowed = { [weak self] in
+                guard let self else { return false }
+                return !self.shutdownInProgress && !self.systemAsleep && !(self.presentationPolicy?.isUnattended ?? false)
+            }
             AppLog.attach(created.bridge)
             // Reloading waits for a wallpaper being applied, so a page that lands meanwhile
             // appears once that finishes rather than failing.
             pixivStore.downloads.onInstalled = { [weak created] id in
                 created?.supportPrompt?.recordDownload(wallpaperID: id)
                 try await created?.refreshLibraryAsync()
+                created?.scheduleCompatibilityPrecheck(wallpaperIDs: [id])
             }
             libraryImports.refreshLibrary = { [weak created] in try await created?.refreshLibraryAsync() }
             libraryImports.reloadReplaced = { [weak created] id in
@@ -211,6 +277,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 } catch {
                     AppLog.warn("import: \(id) was replaced but could not be reloaded: \(error.localizedDescription)")
                 }
+            }
+            libraryImports.onImported = { [weak created] ids in
+                created?.scheduleCompatibilityPrecheck(wallpaperIDs: ids)
             }
             // Videos imported before imports made a preview show an empty tile until they have one.
             let library = ClientPaths.libraryURL
@@ -246,7 +315,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let support = ClientPaths.supportURL
         Task.detached(priority: .utility) { StorageMoveService.removeRetiredCopies(support: support) }
 
-        NSApp.setActivationPolicy(.accessory)
+        activationGate.dropToAccessory()
         AppLog.info("startup: activation policy set to accessory")
         WebSignInWindowController.onClosed = { [weak self] in self?.leaveDockUnlessAWindowIsOpen() }
         installStatusItem()
@@ -254,6 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         installDisplayChangeObserver()
         AppLog.info("startup: display change observer installed")
         installPowerOffObserver()
+        installSleepObservers()
         startLibraryDriveMonitor()
         installApplicationMenu()
         AppLog.info("startup: application menu installed")
@@ -264,6 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Keeps no window and no timer until a widget is added.
         let desktopWidgets = DesktopWidgetController()
         self.desktopWidgets = desktopWidgets
+        desktopWidgets.pruneUnusedImagesOnLaunch()
         desktopWidgets.start()
     }
 
@@ -273,9 +344,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func startLibraryServices() {
         if let store {
             workshopStore.startDownloadLifecycle(bridge: store)
-            let lockScreen = LockScreenConfiguration.isSupportedBySystem
-                ? LockScreenWallpaperService(
-                    bridge: store.bridge, contentRevision: { [weak store] in store?.wallpaperContentRevision ?? 0 }) : nil
+            let lockScreen: LockScreenWallpaperService? = LockScreenConfiguration.isSupportedBySystem ? {
+                let manifestCache = SmartPlaylistManifestCache(libraryURL: ClientPaths.libraryURL)
+                let resolver = LockScreenPlaylistResolver(
+                    libraryProvider: { [weak store] in
+                        guard let store else { return [] }
+                        let cached = store.librarySnapshot.wallpapers
+                        let wallpapers = cached.isEmpty ? (try await store.bridge.librarySnapshot().wallpapers) : cached
+                        return wallpapers.map {
+                            LockScreenLibraryEntry(id: $0.id, kind: $0.kind, supported: $0.supported)
+                        }
+                    },
+                    lastUsedProvider: { [weak store] in store?.history.lastUsedDates() ?? [:] },
+                    manifestTagsProvider: { ids in
+                        await manifestCache.refresh(ids: ids)
+                        var result: [String: [String]] = [:]
+                        for id in ids {
+                            if let tags = manifestCache.cachedTags(for: id) { result[id] = tags }
+                        }
+                        return result
+                    })
+                return LockScreenWallpaperService(
+                    bridge: store.bridge,
+                    contentRevision: { [weak store] in store?.wallpaperContentRevision ?? 0 },
+                    renderScale: { [weak store] in Double(store?.settingsSnapshot.renderScale ?? 1) },
+                    playlistResolver: resolver)
+            }() : nil
             if let lockScreen {
                 store.lockScreenWallpaper = lockScreen
                 lockScreen.beforeActivation = { [weak self] in
@@ -284,6 +378,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         self.desktopWallpaperSync = try DesktopWallpaperSync(folder: ClientPaths.desktopPostersURL)
                     }
                     self.desktopWallpaperSync?.suspendForNativeProvider()
+                    await self.desktopWallpaperSync?.drainPendingWrites()
+                    try Task.checkCancellation()
                     self.spacePinning?.update()
                     self.spaceParking?.update()
                 }
@@ -293,7 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     try self.startDesktopWallpaperSync()
                     // With the switch off, a poster the provider handed back is not kept.
                     self.desktopPictureRestoreSettled = false
-                    self.applyDesktopPicturePreference()
+                    self.applyDesktopPicturePreference(afterNativeRecovery: true)
                     self.spacePinning?.update()
                     self.spaceParking?.update()
                 }
@@ -313,8 +409,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         && !self.switchResumesKeptWallpaper(on: display)
                 },
                 reduceMotion: { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
-                // A display hidden while its desktop's wallpaper loads shows no veil to fade.
-                concealed: { [weak self] display in self?.spacePinning?.isConcealed(display) ?? false })
+                // A display hidden while its desktop's wallpaper loads shows no veil to transition.
+                concealed: { [weak self] display in self?.spacePinning?.isConcealed(display) ?? false },
+                transition: {
+                    WallpaperSwitchHold.Transition(
+                        style: PlaybackPreferences.shared.switchTransitionStyle,
+                        duration: PlaybackPreferences.shared.switchTransitionDuration)
+                })
             switchHold = hold
             // A hidden display is shown again once its successor no longer needs the veil.
             hold.onReleased = { [weak self] _ in self?.spacePinning?.update() }
@@ -323,12 +424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             store.didSettleWallpaperSwitch = { [weak self] displays in self?.switchHold?.engineSettled(displays: displays) }
             store.didAbandonWallpaperSwitch = { [weak self] displays in self?.switchHold?.cancel(displays: displays) }
             // The panel's pictures of the desktop: the wallpaper's own frame once it has settled.
-            let frames = DesktopWallpaperFrames(
-                surface: { [weak self] in self?.previewSurface(on: $0) },
-                awaitsFrame: { [weak self] layer in self?.desktopWallpaperSync?.awaitsFrame(from: layer) ?? false },
-                settledPoster: { [weak self] display in self?.desktopWallpaperSync?.settledPoster(display: String(display)) })
-            store.wallpaperFrame = { display, maxPixelSize in await frames.frame(display: display, maxPixelSize: maxPixelSize) }
-            store.wallpaperSettleChange = { [weak self] display in await self?.wallpaperSettling.nextChange(of: display) }
+            wireDesktopWallpaperFrames(for: store)
 
             let mediaScheduler = FoundationMediaTimerScheduler()
             let mediaSession = DesktopMediaSession(
@@ -337,11 +433,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     fallback: AppleScriptMediaProvider(scheduler: mediaScheduler),
                     scheduler: mediaScheduler))
             desktopMediaSession = mediaSession
+            desktopWidgets?.attachMediaSession(mediaSession)
+            let stillSpan = DisplaySpanStillImageHost(bridge: store.bridge, switchHold: hold)
+            stillImageSpanHost = stillSpan
             let webHost = WebWallpaperHost(bridge: store.bridge, mediaRelay: mediaSession.relay,
                 contentRevision: { [weak store] in store?.wallpaperContentRevision ?? 0 },
-                switchHold: hold)
+                switchHold: hold,
+                fetch: { [weak stillSpan] in
+                    let all = try await store.bridge.webWallpapers()
+                    return stillSpan?.filterForWebHost(all) ?? all
+                })
             webWallpaperHost = webHost
-            webHost.onStateChanged = { [weak store] state in store?.receiveHostState(state) }
+            stillSpan.applyWebHost = { [weak webHost] filtered in
+                await webHost?.applyFetched(filtered)
+            }
+            stillSpan.onStateChanged = { [weak store, weak webHost] state in
+                if state.phase == .closed, webHost?.activeDisplayIDs.contains(state.displayID) == true { return }
+                store?.receiveHostState(state)
+            }
+            stillSpan.onError = { [weak self] message in
+                self?.lastError = WallpaperActionError(message: message)
+                self?.rebuildMenu()
+            }
+            stillSpan.onSpanPreferenceChanged = { [weak self] in
+                self?.schedulePosterRefresh()
+            }
+            stillSpan.onSurfacesChanged = { [weak self, weak lockScreen] in
+                guard let self, !self.shutdownInProgress else { return }
+                self.presentationPolicy?.evaluate()
+                self.observeWallpaperSettling()
+                self.windowAuditor?.windowsMayHaveChanged()
+                self.spacePinning?.update()
+                guard lockScreen?.claimsDesktopPicture != true else { return }
+                do { try self.startDesktopWallpaperSync(.surfacesChanged) } catch {
+                    AppLog.error("Desktop poster sync could not be restarted: \(error.localizedDescription)")
+                }
+            }
+            stillSpan.start()
+            webHost.onStateChanged = { [weak store, weak stillSpan] state in
+                if state.phase == .closed, stillSpan?.hasActiveClaim(on: state.displayID) == true { return }
+                store?.receiveHostState(state)
+            }
             webHost.onDeliveryStateChanged = { [weak store] in store?.webWallpaperDeliveryRevision &+= 1 }
             webHost.onAssetsChanged = { [weak store] in
                 store?.wallpaperContentRevision &+= 1
@@ -368,12 +500,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     try await store.bridge.applySystemMediaArtwork(
                         width: width, height: height, rgba: rgba)
                 },
-                fetchHandles: {
-                    await Self.sceneMediaHandles(store: store)
+                fetchScenes: {
+                    await Self.sceneMediaLoadIDs(store: store)
                 },
                 nextShortcut: {
                     try await store.bridge.nextUserShortcut()
+                },
+                shortcutExecutor: UserShortcutExecutor(store: .shared))
+            if let lockScreen {
+                let layerPublisher = LockScreenSceneLayerPublisher(exchange: LockScreenConfiguration.exchangeDirectory, layer: {
+                    [weak lockScreen, weak store] request in
+                    guard let store, let id = lockScreen?.desktopLayerStateWallpaperID(for: request),
+                          !store.isShowingPropertyEdits(onDisplay: String(request.displayID)),
+                          let scene = store.sceneWindows().first(where: {
+                              $0.displayId == request.displayID && $0.wallpaperId == id && !$0.parked && $0.ready
+                          }) else { return nil }
+                    return NSApp.window(withWindowNumber: Int(scene.windowNumber))?.contentView?.layer
                 })
+                let liveFeed = LockScreenLiveFeedCoordinator(
+                    bridge: store.bridge,
+                    session: mediaSession,
+                    canDeliver: { [weak lockScreen, weak store] in
+                        guard let lockScreen,
+                            lockScreen.anyRequested || lockScreen.isEnabled || lockScreen.screenSaverEnabled
+                        else { return false }
+                        return store?.appSnapshot.playbackState != .paused
+                    },
+                    layerPublisher: layerPublisher
+                )
+                lockScreenLiveFeed = liveFeed
+                lockScreen.onAvailabilityChanged = { [weak liveFeed] in
+                    liveFeed?.reconcile()
+                }
+                liveFeed.start()
+            }
             // The panel distinguishes the user's setting from what is actually
             // being delivered, which only the host knows. The provider is
             // process-wide, so a scene wallpaper can populate it too.
@@ -430,14 +590,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.telemetry?.invalidateFrames()
                 // Web wallpapers live in host windows; open or close them before
                 // the poster sync and the presentation policy look at the desktop.
-                self.webWallpaperHost?.reconcile()
+                if let stillImageSpanHost = self.stillImageSpanHost {
+                    stillImageSpanHost.reconcile()
+                } else {
+                    self.webWallpaperHost?.reconcile()
+                }
                 self.sceneMediaSink?.reconcile()
+                self.lockScreenLiveFeed?.reconcile()
                 self.nativeVideoHost?.reconcile()
                 self.presentationPolicy?.evaluate()
                 self.observeWallpaperSettling()
                 self.windowAuditor?.windowsMayHaveChanged()
                 self.spacePinning?.update()
                 self.spaceParking?.update()
+                if let store { self.desktopWidgets?.updateActiveWallpapers(from: store.monitorInformationSnapshot.rows) }
                 // Play, pause and a changed library or display set are when a waiting playlist
                 // change can happen.
                 self.automaticWallpapers?.scheduler.evaluate()
@@ -446,6 +612,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     lockScreen.refresh()
                 }
                 self.retainSettledPosters()
+                self.wallpaperStillBaker.evaluate()
                 // Posters keep the desktop unless the native provider has it or an animated lock
                 // screen is on its way to taking it; a screen saver chosen on its own leaves it here.
                 if lockScreen?.claimsDesktopPicture != true {
@@ -455,6 +622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         AppLog.error("Desktop poster sync could not be restarted: \(error.localizedDescription)")
                     }
                 }
+                self.publishAutomationStatus()
             }
             let preferences = PlaybackPreferences.shared
             // Pause on battery reads the source the power source monitor last reported (the
@@ -481,6 +649,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self?.presentationPolicy?.evaluate()
                     self?.desktopWallpaperSync?.refreshesPeriodically = preferences.refreshesDesktopPicturePeriodically
                     self?.applyDesktopPicturePreference()
+                    self?.publishAutomationStatus()
+                }
+            }
+            appLanguageObserver = NotificationCenter.default.addObserver(
+                forName: AppLanguageStore.didChangeNotification, object: AppLanguageStore.shared, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if self?.store?.lockScreenWallpaper?.canRefreshAutomatically == true {
+                        self?.store?.lockScreenWallpaper?.refresh()
+                    }
                 }
             }
             // Seed the Space snapshot before presentation first evaluates, including a launch
@@ -489,7 +667,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             desktopSpaces = spaces
             spaces.start()
             let policy = WallpaperPresentationPolicy(
+                displaysAsleepProbe: { DisplayPowerProbe.system.displaysAsleep(for: nil) },
                 displaySleepAction: { preferences.displaySleepAction },
+                hidesWindowsForScreenTime: { preferences.hidesWindowsForScreenTime },
                 // Low Power Mode, a hot Mac and a Focus filter act exactly as app rules do, and so
                 // does the library's drive going away, as a Stop.
                 appRuleActions: { [weak self] in
@@ -497,7 +677,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 },
                 otherAudioActive: { otherAudio.isActive },
                 otherAudioAction: { preferences.otherAudioAction },
-                // Reduce volume: the share of its own volume each wallpaper keeps meanwhile.
+                // Reduce volume: the share of its own volume each wallpaper keeps meanwhile, the
+                // same level for other-app sound and for a covered desktop.
                 otherAudioVolume: { Float(preferences.otherAudioVolume) / 100 },
                 // The user's own mute of every wallpaper, on top of the rules above and never
                 // written into any wallpaper's saved sound settings.
@@ -571,10 +752,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             // running for scenes that stopped presenting, until
                             // some unrelated UI change happens to apply one.
                             self.sceneMediaSink?.reconcile()
-                            // Wallpapers presenting again is the moment an update alert held
-                            // back by sleep, a lock or an app rule may appear, and sleep or a
-                            // lock is the moment an automatic update installs.
-                            self.updates.installIfUnattended()
                             completion(.success(()))
                         } catch {
                             // An unload that did not happen frees nothing: the kept wallpapers
@@ -584,6 +761,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             completion(.failure(error))
                         }
                     }
+                },
+                applyDesktopWindowsHidden: { [weak self] hidden in
+                    guard let self, !self.shutdownInProgress, !self.shutdownComplete else { return }
+                    self.applyDesktopWindowsHidden(hidden)
                 },
                 applyAudio: { [weak self] suppressed, completion in
                     guard let self, let store = self.store,
@@ -691,7 +872,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // After the Space monitor, whose topology the auditor reads to tell a
             // full-screen Space from a wallpaper window that is missing.
             let auditor = WallpaperWindowAuditor(
-                canExpectVisible: { [weak self] in self?.presentationPolicy?.globalPresentation == .running },
+                canExpectVisible: { [weak self] in
+                    self?.presentationPolicy?.globalPresentation == .running
+                        && self?.presentationPolicy?.desktopWindowsHidden != true
+                },
                 isDesktopSpace: { WallpaperWindowAuditor.spaceIsDesktop(displayID: $0, in: .shared) },
                 isConcealed: { [weak self] display in display.map { self?.spacePinning?.isConcealed($0) ?? false } ?? false },
                 isAwayFromCurrentDesktop: { [weak self] in self?.spacePinning?.isAwayFromCurrentDesktop($0) ?? false })
@@ -717,6 +901,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self, !self.shutdownInProgress else { return }
                 self.playlistScheduler?.noteUnlock()
             }
+            policy.onAttendanceChanged = { [weak self, weak policy] in
+                guard let self, let policy else { return }
+                self.attendanceChanged(unattended: policy.isUnattended)
+            }
+            // The policy started above, so a session locked at launch is already known.
+            menuBarEnergy.setUnattended(policy.isUnattended)
+            store.syncUsage()
             // Records the system's memory-pressure events beside the app's footprint;
             // it never unloads or pauses anything.
             let pressure = MemoryPressureMonitor(presentingScenes: { [weak store] in
@@ -741,10 +932,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             powerSourceResampler?.start()
             let playlists = startPlaylistScheduler(store: store)
+            let presentation = PresentationModeController(
+                isPaused: { [weak store] in store?.appSnapshot.playbackState == .paused },
+                setPaused: { [weak self] paused in
+                    try await self?.performAutomation(paused ? .pause : .play)
+                },
+                isMuted: { PlaybackPreferences.shared.wallpapersMuted },
+                setMuted: { PlaybackPreferences.shared.wallpapersMuted = $0 },
+                areDesktopWidgetsHidden: { [weak self] in self?.desktopWidgetsHidden ?? false },
+                setDesktopWidgetsHidden: { [weak self] hidden in self?.setDesktopWidgetsHidden(hidden) })
+            presentation.onChange = { [weak self] in
+                self?.publishAutomationStatus()
+                self?.rebuildMenu()
+            }
+            presentationMode = presentation
             startAutomaticWallpapers(store: store, playlists: playlists, spaces: spaces, pressure: pressure)
+            let statusWriter = AutomationStatusWriter(fileURL: ClientPaths.automationStatusURL)
+            automationStatusWriter = statusWriter
+            let topologyAutoApplier = DisplayTopologyLayoutAutoApplier(
+                snapshot: { [weak store] in
+                    store?.displayTransferSnapshot() ?? .init(displays: [], wallpapers: [], reliable: false)
+                },
+                matchingLayout: { topology in
+                    WallpaperDisplayLayoutStore.shared.autoApplyLayout(for: topology)
+                },
+                applyLayout: { [weak store] layout in
+                    guard let store else { return }
+                    try await store.applyDisplayTransferAsync(.layout(layout.assignments))
+                })
+            displayTopologyAutoApplier = topologyAutoApplier
+            favoritesStatusObserver = NotificationCenter.default.addObserver(
+                forName: PanelPreferences.favoritesDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.publishAutomationStatus() }
+            }
+            displayLayoutsHotKeyObserver = NotificationCenter.default.addObserver(
+                forName: WallpaperDisplayLayoutStore.didChangeNotification, object: WallpaperDisplayLayoutStore.shared, queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    let validIDs = Set(WallpaperDisplayLayoutStore.shared.layouts.map(\.id))
+                    for id in Array(HotKeyPreferences.shared.layoutBindings.keys) where !validIDs.contains(id) {
+                        HotKeyPreferences.shared.removeLayoutBinding(id)
+                    }
+                }
+            }
             // The Shortcuts app lists these; commands wait for the handler set after bootstrap.
             AppAutomation.shared.wallpapers = {
                 store.librarySnapshot.wallpapers.filter(\.supported).map { (id: $0.id, title: $0.title) }
+            }
+            AppAutomation.shared.wallpaperCatalog = {
+                let favorites = PanelPreferences.favorites()
+                let collections = WallpaperCollectionStore.shared.collections
+                return store.librarySnapshot.wallpapers.filter(\.supported).map { wallpaper in
+                    let memberships = collections.filter { $0.wallpaperIDs.contains(wallpaper.id) }
+                    return AppAutomation.WallpaperInfo(
+                        id: wallpaper.id,
+                        title: wallpaper.title,
+                        kind: AppAutomation.WallpaperKind(wallpaper.kind),
+                        isFavorite: favorites.contains(wallpaper.id),
+                        collectionIDs: memberships.map(\.id),
+                        collectionNames: memberships.map(\.name))
+                }
+            }
+            AppAutomation.shared.collections = {
+                WallpaperCollectionStore.shared.collections.map { (id: $0.id, name: $0.name) }
+            }
+            AppAutomation.shared.currentStatus = { [weak self] requestedDisplay in
+                guard let self else { throw AutomationError.notReady }
+                return try self.currentAutomationWallpaperStatus(display: requestedDisplay, store: store)
             }
             AppAutomation.shared.displays = {
                 let titles = DisplayTitleResolver.system.resolved()
@@ -763,29 +1018,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let hotKeys = GlobalHotKeys(preferences: .shared)
             hotKeys.onPress = { [weak self] action in self?.runAutomation(action.command) }
+            hotKeys.onPressLayout = { [weak self] layoutID in
+                self?.runAutomation(.applyDisplayLayout(layoutID: layoutID))
+            }
             globalHotKeys = hotKeys
             hotKeys.start()
             Task { await WallpaperFocusFilter.refreshState() }
             startWallpaperEnergyRecorder(store: store)
             startTelemetry(store: store)
             startActiveCount()
-            do {
-                try lockScreen?.start()
-                if lockScreen?.isRequested != true { try startDesktopWallpaperSync() }
-                // With the switch off this puts back a poster a crash or an older run left behind.
-                applyDesktopPicturePreference()
-            } catch {
-                lastError = error
-                AppLog.error("startup: Native wallpaper recovery failed: \(error.localizedDescription)")
+            Task {
+                do {
+                    try await lockScreen?.start()
+                    guard !shutdownInProgress else { return }
+                    if lockScreen?.isRequested != true { try startDesktopWallpaperSync() }
+                    applyDesktopPicturePreference(afterNativeRecovery: lockScreen != nil)
+                } catch {
+                    lastError = error
+                    AppLog.error("startup: Native wallpaper recovery failed: \(error.localizedDescription)")
+                }
+                guard !shutdownInProgress else { return }
+                bootstrapStore()
             }
+            return
         }
         bootstrapStore()
+    }
+
+    private func wireDesktopWallpaperFrames(for store: BridgeStore) {
+        let settledPoster: @MainActor (UInt32) -> Data? = { [weak self] display in
+            self?.desktopWallpaperSync?.settledPoster(display: String(display))
+        }
+        store.settledDesktopPoster = settledPoster
+        let frames = DesktopWallpaperFrames(
+            surface: { [weak self] in self?.previewSurface(on: $0) },
+            awaitsFrame: { [weak self] layer in self?.desktopWallpaperSync?.awaitsFrame(from: layer) ?? false },
+            settledPoster: settledPoster)
+        store.wallpaperFrame = { display, maxPixelSize in await frames.frame(display: display, maxPixelSize: maxPixelSize) }
+        store.wallpaperSettleChange = { [weak self] display in await self?.wallpaperSettling.nextChange(of: display) }
     }
 
     private func finishLaunching(launchEvent: NSAppleEventDescriptor?) {
         AppLog.info("startup: bootstrap dispatched")
         startDiagnosticsSessionIfRequested()
         finishedLaunching = true
+        startUpdateActivity()
         startTerminationSignalRelay()
         let opened = pendingOpenedFiles
         pendingOpenedFiles = []
@@ -800,8 +1077,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             AppLog.info("startup: \(reason); control panel stays closed")
         }
         DispatchQueue.main.async { [weak self] in
-            if opensPanel { self?.showControlPanel(selection: .wallpaper) }
-            if !opened.isEmpty { self?.importOpenedFiles(opened) }
+            guard let self else { return }
+            let onboarded = PanelPreferences.welcomeSeen()
+            let showNotes = opened.isEmpty && store != nil && updates.status.isAvailable
+                && onboarded && featureIntroductions.isUpgrade
+            let introduction = store == nil ? nil : featureIntroductions.due(existingUser: onboarded)
+            if showNotes && introduction == nil { showAboutSettings() }
+            else if opensPanel { showControlPanel(selection: .wallpaper) }
+            if !opened.isEmpty { importOpenedFiles(opened) }
+            if let introduction { showFeatureIntroduction(introduction) }
         }
     }
 
@@ -881,8 +1165,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return applied
             }, commandRevision: { display in
                 store.commands.revision(for: BridgeStore.activationSlot(displayId: display))
-            })
+            },
+            metadata: .shared,
+            lastUsedDates: { store.history.lastUsedDates() },
+            wallpaperKinds: {
+                Dictionary(
+                    store.librarySnapshot.wallpapers.map { ($0.id, $0.kind) },
+                    uniquingKeysWith: { first, _ in first })
+            },
+            energyLevel: { id, kind in store.wallpaperEnergyRatings?.level(for: id, kind: kind) },
+            isPlaybackPaused: { store.appSnapshot.playbackState == .paused })
         playlistScheduler = scheduler
+        store.continuePlaylistAfterDeletion = { [weak store, weak scheduler] display, deleted, before, available in
+            guard let store, let scheduler else { return false }
+            return try await scheduler.continueAfterDeletion(
+                on: display, after: deleted, libraryBefore: before, available: available
+            ) { id in
+                try await store.applyDeletionReplacement(id, on: display, origin: .playlist)
+            }
+        }
         playlists.skipHandler = { [weak scheduler] display in
             guard scheduler?.skip(display) == true else { return false }
             WallpaperAutomationStore.shared.manualChoice?(display)
@@ -922,6 +1223,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             targetDisplay: { [weak self] in self?.controlPanelNavigation.targetDisplayID ?? "primary" },
             canRun: { [weak self] display in self?.ownSuspension(ofDisplay: display, store: store) == false },
             playlistScheduler: playlistScheduler, spaceMonitor: spaces,
+            onBattery: { [weak self] in
+                (self?.powerSourceMonitor?.source ?? PowerSourceMonitor.systemSource()) == .battery
+            },
+            appWallpaperSwitch: { [weak self] display in
+                self?.appRuleMonitor?.activeWallpaperSwitch(for: display)
+            },
+            isPresentationMode: { [weak self] in
+                self?.presentationMode?.isActive ?? false
+            },
             onInputsChanged: { [weak self] notification in
                 self?.updateAutomaticWallpaperContext()
                 self?.schedulePosterRefresh(after: notification)
@@ -940,7 +1250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // it again or they resume it. A rule that is current is marked as handled, so it does
         // not fill the display the moment it was cleared.
         store.onUserWallpaperRemoved = { [weak controller] _, display in
-            if PlaylistStore.shared.playlist(for: display).mode != .off {
+            if PlaylistStore.shared.playlist(for: display).mode != .off, PlaylistStore.shared.holds[display] == nil {
                 PlaylistStore.shared.setHold(.removedWallpaper, on: display)
                 AppLog.info("playlist: display \(display) waits, since its wallpaper was removed")
             }
@@ -1155,10 +1465,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        guard !shutdownInProgress, !shutdownComplete,
+        presentUpdateReminderIfNeeded()
+        guard !shutdownInProgress, !shutdownComplete, !updates.isPresentingUpdate,
               let window = controlPanelWindow, !window.isVisible || window.isMiniaturized else { return }
-        NSApp.setActivationPolicy(.regular)
-        ControlPanelWindow.bringForward(window)
+        if ControlPanelQuitLifecycle.needsRecreationToShow(window) {
+            showControlPanel(selection: controlPanelNavigation.selection ?? .wallpaper)
+            return
+        }
+        activationGate.presentWhenRegular { [weak self] in
+            guard let self, !self.shutdownInProgress, !self.shutdownComplete, !self.updates.isPresentingUpdate,
+                  let window = self.controlPanelWindow, !window.isVisible || window.isMiniaturized else { return }
+            if ControlPanelQuitLifecycle.needsRecreationToShow(window) {
+                self.showControlPanel(selection: self.controlPanelNavigation.selection ?? .wallpaper)
+                return
+            }
+            ControlPanelWindow.bringForward(window)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1173,6 +1495,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(powerOffObserver)
             self.powerOffObserver = nil
         }
+        for observer in sleepObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        sleepObservers.removeAll()
         displayRefresh.cancel()
         if let diagnostics {
             self.diagnostics = nil
@@ -1212,9 +1538,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             AppLog.info("quit: already in progress, this request is refused")
             return .terminateCancel
         case .wait:
-            // Refusing would cancel a logout, restart or shutdown. The quit that is running
-            // replies, and if it would have been refused it goes on instead (see the retry below).
-            if quitMode == .interactive { powerOffJoinedQuit = true }
+            // Refusing would cancel a logout, restart or shutdown, or strand an update. The quit
+            // that is running replies, and if it would have been refused it goes on instead (see
+            // the retry below).
+            if quitMode == .interactive, mode != .interactive {
+                joinedQuitMode = joinedQuitMode == .powerOff ? .powerOff : mode
+            }
             AppLog.info("quit: already in progress, this request waits for it")
             return .terminateLater
         case .start:
@@ -1223,33 +1552,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         shutdownInProgress = true
         quitMode = mode
-        powerOffJoinedQuit = false
+        joinedQuitMode = nil
         SessionLedger.shared?.markQuitting(reason: QuitReason.ledgerReason(for: reason, signal: signal))
         // A copy opened while this one quits waits for the library instead of handing over to it.
         InstanceLock.current?.setPhase(.quitting)
         let panelWasVisible = controlPanelWindow?.isVisible == true
-        let updateWindowWasVisible = updates.window?.isVisible == true
         previewWindow?.session.close()
         previewWindow?.close()
         previewWindow = nil
+        featureIntroWindow?.close()
+        wallpaperCarousel.close()
+        // Given up cleanly, and taken up again if the quit is called off (`cancelQuit`).
+        wallpaperStillBaker.stop()
         // The quit restores the desktop itself; a restore the switch started must not race it.
         restoringDesktopPicture?.cancel()
         desktopWallpaperSync?.suspendForNativeProvider()
         // Keep this restorer through native-provider callbacks and reloads.
         let wallpaperRestorer = desktopWallpaperSync
-        controlPanelWindow?.orderOut(nil)
-        updates.window?.orderOut(nil)
+        activationGate.cancelPending()
+        hideControlPanelForQuit()
         leaveDockUnlessAWindowIsOpen()
 
         Task {
             var supervisor = QuitSupervisor(mode: mode)
             var outcome = await runQuitStages(on: supervisor, restorer: wallpaperRestorer)
-            if case .cancel = outcome, powerOffJoinedQuit {
-                // The user's quit would have been refused, but the system has asked to leave
-                // in the meantime. Try again within its time limits and do not refuse.
-                AppLog.info("quit: a logout, restart or shutdown arrived during this quit; going on under its time limits")
-                quitMode = .powerOff
-                supervisor = QuitSupervisor(mode: .powerOff)
+            let joined = QuitMode.resolve(
+                reason: reason, powerOffNotified: joinedQuitMode == .powerOff || powerOffNotice.isCurrent(),
+                updateInstallPending: joinedQuitMode == .handover || updates.isRelaunching)
+            if case .cancel = outcome, !joined.refusesUnrestored {
+                // The user's quit would have been refused, but the system or an update has asked
+                // to leave in the meantime. Try again within its time limits and do not refuse.
+                AppLog.info(joined == .powerOff
+                    ? "quit: a logout, restart or shutdown arrived during this quit; going on under its time limits"
+                    : "quit: an update arrived during this quit; going on without refusing")
+                quitMode = joined
+                supervisor = QuitSupervisor(mode: joined)
                 outcome = await runQuitStages(on: supervisor, restorer: wallpaperRestorer)
             }
             switch outcome {
@@ -1259,13 +1596,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 // the reply is out, by a new one. The reply never lands on a quit that has begun.
                 cancelQuit(
                     cancellation, restorationBudget: supervisor.budgets.restoration,
-                    restoringPanel: panelWasVisible, updateWindow: updateWindowWasVisible)
+                    restoringPanel: panelWasVisible)
                 sender.reply(toApplicationShouldTerminate: false)
-                if !updates.updater.isAutomaticInstallation { presentQuitFailure(cancellation) }
-                // An installer waiting for this app to quit would replace it whenever it did. The
-                // helper takes up to two seconds to answer, which is why this comes last.
-                await updates.updater.cancelPendingInstall()
-                await updates.resumeAfterCancelledQuit()
+                presentQuitFailure(cancellation)
                 rebuildMenu()
             case .proceed(let stalled):
                 completeQuit(sender, reason: reason, signal: signal, desktopUnrestored: false, stalled: stalled)
@@ -1303,6 +1636,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Puts the user's own desktop picture back, the lock screen's first. A failure or a
     /// stall cancels the quit.
     private func restoreDesktopForQuit(_ wallpaperRestorer: DesktopWallpaperSync?) async throws {
+        await wallpaperRestorer?.drainPendingWrites()
+        try Task.checkCancellation()
         if let lockScreen = store?.lockScreenWallpaper {
             try await lockScreen.shutdown {
                 try await wallpaperRestorer?.restoreForTermination()
@@ -1319,6 +1654,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         [
             .init(name: "services") { [self] in tearDownServices(restoringDesktop: false) },
             .init(name: "imports") { [self] in await libraryImports.shutdown() },
+            .init(name: "links") { [self] in try await linkedFolders.shutdown() },
             .init(name: "steamcmd") { [self] in await workshopStore.steamCMDSetup.shutdown() },
             .init(name: "workshop") { [self] in await workshopStore.downloader.shutdown() },
             .init(name: "pixiv") { [self] in await pixivStore.downloads.shutdown() },
@@ -1340,8 +1676,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// the sync go; `applicationWillTerminate` restores it in the place it always has.
     private func tearDownServices(restoringDesktop: Bool) {
         libraryDrive?.stop()
+        linkedFolders.stop()
         globalHotKeys?.stop()
+        presentationMode?.restoreMuteForTermination()
+        presentationMode = nil
+        displayTopologyAutoApplier = nil
+        automationStatusWriter = nil
+        if let favoritesStatusObserver {
+            NotificationCenter.default.removeObserver(favoritesStatusObserver)
+            self.favoritesStatusObserver = nil
+        }
+        if let displayLayoutsHotKeyObserver {
+            NotificationCenter.default.removeObserver(displayLayoutsHotKeyObserver)
+            self.displayLayoutsHotKeyObserver = nil
+        }
         AppAutomation.shared.handler = nil
+        AppAutomation.shared.wallpapers = nil
+        AppAutomation.shared.wallpaperCatalog = nil
+        AppAutomation.shared.collections = nil
+        AppAutomation.shared.currentStatus = nil
         AppAutomation.shared.displays = nil
         AppAutomation.shared.playlistPlans = nil
         AppAutomation.shared.displayLayouts = nil
@@ -1352,6 +1705,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stopPlaybackMonitoring()
         wallpaperEnergy?.stop()
         wallpaperEnergy = nil
+        store?.usage.stop()
+        if let statusItemClickObserver {
+            NotificationCenter.default.removeObserver(statusItemClickObserver)
+            self.statusItemClickObserver = nil
+        }
+        if let menuBarIconVisibilityObserver {
+            NotificationCenter.default.removeObserver(menuBarIconVisibilityObserver)
+            self.menuBarIconVisibilityObserver = nil
+        }
+        if let menuBarEnergyObserver {
+            NotificationCenter.default.removeObserver(menuBarEnergyObserver)
+            self.menuBarEnergyObserver = nil
+        }
+        menuBarEnergy.stop()
         telemetry?.stop()
         telemetry = nil
         activeCount?.stop()
@@ -1379,23 +1746,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         previewWindow?.session.close()
         previewWindow?.close()
         previewWindow = nil
+        desktopWidgets?.attachMediaSession(nil)
         sceneMediaSink?.shutdown()
         sceneMediaSink = nil
+        lockScreenLiveFeed?.shutdown()
+        lockScreenLiveFeed = nil
         webWallpaperHost?.shutdown()
         webWallpaperHost = nil
+        stillImageSpanHost?.shutdown()
+        stillImageSpanHost = nil
         nativeVideoHost?.shutdown()
         nativeVideoHost = nil
-        updates.cancel()
+        updateActivity?.invalidate()
+        updateActivity = nil
     }
 
     /// The desktop could not be restored in time or at all, so the app keeps running:
     /// everything the quit stopped starts again and the panel comes back. Synchronous on
     /// purpose: the caller replies to the system right after it, and the app must not count
     /// as running again before that reply is on its way (see `applicationShouldTerminate`).
-    /// A pending update install is called off by the caller afterwards.
     private func cancelQuit(
         _ cancellation: QuitSupervisor.Cancellation, restorationBudget: Duration,
-        restoringPanel: Bool, updateWindow restoringUpdateWindow: Bool
+        restoringPanel: Bool
     ) {
         let failure = QuitFailure(cancellation)
         switch cancellation {
@@ -1413,6 +1785,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         powerOffNotice.clear()
         terminationSignal = nil
         terminationSignals?.reset()
+        wallpaperStillBaker.resume()
         // Native restoration may already have released the desktop even
         // though poster restoration failed. Resume without waiting for
         // another bridge snapshot, but never overwrite an owned provider.
@@ -1422,12 +1795,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         presentationPolicy?.evaluate()
+        store?.syncUsage()
         if restoringPanel {
             showControlPanel(selection: controlPanelNavigation.selection ?? .wallpaper)
-        }
-        if restoringUpdateWindow, let updateWindow = updates.window {
-            NSApp.setActivationPolicy(.regular)
-            ControlPanelWindow.bringForward(updateWindow)
         }
         rebuildMenu()
     }
@@ -1450,13 +1820,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let signal = terminationSignal
         terminationSignal = nil
         let powerOffNotified = powerOffNotice.isCurrent()
-        let updateInstallPending = updates.updater.isInstallPending
+        let updateInstallPending = updates.isRelaunching
         let reason = QuitReason.classify(
             appleEventReason: appleEventReason,
             powerOffNotified: powerOffNotified,
             updateInstallPending: updateInstallPending,
             terminationSignal: signal)
-        let mode = QuitMode.resolve(reason: reason, powerOffNotified: powerOffNotified)
+        let mode = QuitMode.resolve(
+            reason: reason, powerOffNotified: powerOffNotified, updateInstallPending: updateInstallPending)
         let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none"
         AppLog.info(
             "quit: reason=\(reason.rawValue) mode=\(mode.rawValue) "
@@ -1529,10 +1900,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         activeDisplayTracker?.setEnabled(preferences.playsOnlyOnActiveDisplay)
     }
 
+    /// Withdraws (`orderOut`) or restores every desktop-level window this process owns —
+    /// scenes, web pages, native/WebM videos, still-image spans, Space replicas, desktop widgets
+    /// and notch masks — while `WallpaperPresentationPolicy` also removes coverage probes.
+    private func applyDesktopWindowsHidden(_ hidden: Bool) {
+        store?.bridge.setDesktopWindowsHidden(hidden: hidden)
+        if hidden {
+            desktopWidgets?.setPresentationHidden(true)
+            notchMask?.setPresentationHidden(true)
+            spaceReplicas?.setPresentationHidden(true)
+            webWallpaperHost?.setPresentationHidden(true)
+            nativeVideoHost?.setPresentationHidden(true)
+            stillImageSpanHost?.setPresentationHidden(true)
+            for window in Self.sceneDesktopWindows() {
+                window.orderOut(nil)
+            }
+            return
+        }
+        // Pin before ordering back in so background-Space windows land on their own desktops.
+        spacePinning?.update()
+        for window in Self.sceneDesktopWindows() {
+            if spacePinning?.isAwayFromCurrentDesktop(window.windowNumber) == true {
+                window.orderBack(nil)
+            } else {
+                window.orderFrontRegardless()
+            }
+        }
+        webWallpaperHost?.setPresentationHidden(false)
+        nativeVideoHost?.setPresentationHidden(false)
+        stillImageSpanHost?.setPresentationHidden(false)
+        spaceReplicas?.setPresentationHidden(false)
+        spacePinning?.update()
+        desktopWidgets?.setPresentationHidden(false)
+        notchMask?.setPresentationHidden(false)
+    }
+
+    private static func sceneDesktopWindows() -> [NSWindow] {
+        guard let sceneClass = NSClassFromString("MWEWallpaperDesktopWindow") else { return [] }
+        return NSApp.windows.filter { $0.isKind(of: sceneClass) }
+    }
+
     private func stopPlaybackMonitoring() {
         if let playbackPreferencesObserver {
             NotificationCenter.default.removeObserver(playbackPreferencesObserver)
             self.playbackPreferencesObserver = nil
+        }
+        if let appLanguageObserver {
+            NotificationCenter.default.removeObserver(appLanguageObserver)
+            self.appLanguageObserver = nil
         }
         appRuleMonitor?.stop()
         otherAudioMonitor?.stop()
@@ -1611,31 +2026,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Closing the panel releases its controller; the stores and the navigation object outlive it,
     /// so opening it again builds a fresh view around them and resumes where it was.
     func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === featureIntroWindow {
+            featureIntroWindow = nil
+            window.contentViewController = nil
+            leaveDockUnlessAWindowIsOpen()
+            return
+        }
         guard let window = notification.object as? NSWindow, window === controlPanelWindow else { return }
 
         controlPanelWindow = nil
-        window.contentViewController = nil
+        controlPanelInFullScreenTransition = false
+        ControlPanelWindow.tearDown(window)
         leaveDockUnlessAWindowIsOpen()
         rebuildMenu()
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        if notification.object as? NSWindow === controlPanelWindow {
+            controlPanelInFullScreenTransition = true
+        }
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        if notification.object as? NSWindow === controlPanelWindow {
+            controlPanelInFullScreenTransition = false
+        }
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        if window === controlPanelWindow {
+            controlPanelInFullScreenTransition = false
+        }
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        if notification.object as? NSWindow === controlPanelWindow {
+            controlPanelInFullScreenTransition = true
+        }
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        if notification.object as? NSWindow === controlPanelWindow {
+            controlPanelInFullScreenTransition = false
+        }
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        if window === controlPanelWindow {
+            controlPanelInFullScreenTransition = false
+        }
+    }
+
+    private func hideControlPanelForQuit() {
+        guard let window = controlPanelWindow else { return }
+        if ControlPanelQuitLifecycle.hideForQuit(
+            window, inFullScreenTransition: controlPanelInFullScreenTransition)
+        {
+            controlPanelInFullScreenTransition = false
+            if controlPanelWindow === window {
+                controlPanelWindow = nil
+                ControlPanelWindow.tearDown(window)
+            }
+        }
     }
 
     /// Drops to `.accessory` once none of the app's ordinary windows is open
     /// (`ActivationPolicyRule`). A window that is closing still reports itself visible, so
     /// callers forget it first; whatever opens a window raises the policy itself.
     func leaveDockUnlessAWindowIsOpen() {
+        guard !activationGate.hasPendingPresentations else { return }
         let windows = NSApp.windows.map { window in
             ActivationPolicyRule.Window(
                 role: activationPolicyRole(of: window),
                 isVisible: window.isVisible, isMiniaturized: window.isMiniaturized)
         }
         guard !ActivationPolicyRule.keepsRegular(windows, quitting: shutdownInProgress) else { return }
-        NSApp.setActivationPolicy(.accessory)
+        activationGate.dropToAccessory()
     }
 
     private func activationPolicyRole(of window: NSWindow) -> ActivationPolicyRule.Window.Role? {
         if window === controlPanelWindow { return .controlPanel }
-        if window === updates.window { return .update }
+        if SoftwareUpdateController.owns(window) { return .update }
         if window === previewWindow?.window { return .preview }
+        if window === featureIntroWindow { return .introduction }
         if WebSignInWindowController.isOpen(window) { return .signIn }
         return nil
     }
@@ -1665,9 +2138,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func installSleepObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        let willSleep = center.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.systemAsleep = true
+                self.store?.syncUsage(flushingIfStopped: true)
+            }
+        }
+        let didWake = center.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.systemAsleep = false
+                self.store?.syncUsage()
+            }
+        }
+        sleepObservers = [willSleep, didWake]
+    }
+
     /// Discover, which lists the downloads; a first visit starts its search, as the link to it does.
     func showDiscover() {
-        if !workshopStore.hasLoaded && !workshopStore.isLoading { workshopStore.search() }
+        workshopStore.loadIfNeeded()
         showControlPanel(selection: .workshop)
     }
 
@@ -1679,11 +2179,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             installed: store.librarySnapshot.wallpapers.map(\.id), library: ClientPaths.libraryURL)
     }
 
+    private func startUpdateActivity() {
+        guard updateActivity == nil else { return }
+        let activity = NSBackgroundActivityScheduler(identifier: "app.wallpapermachine.update-check")
+        activity.repeats = true
+        activity.interval = SoftwareUpdateController.interval
+        activity.tolerance = activity.interval / 6
+        activity.qualityOfService = .utility
+        activity.schedule { [weak self] completion in
+            Task { @MainActor in
+                self?.checkWorkshopUpdatesIfDue()
+                self?.updates.checkInBackgroundIfDue()
+                self?.presentUpdateReminderIfNeeded()
+                completion(.finished)
+            }
+        }
+        updateActivity = activity
+        updates.checkInBackgroundIfDue()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if notification.object as? NSWindow === controlPanelWindow { presentUpdateReminderIfNeeded() }
+    }
+
+    /// Somebody is at the Mac again, or nobody is any more (asleep, locked).
+    private func attendanceChanged(unattended: Bool) {
+        // The menu bar's energy figure is not kept current while nobody can see it.
+        menuBarEnergy.setUnattended(unattended)
+        wallpaperStillBaker.evaluate()
+        store?.syncUsage(flushingIfStopped: unattended)
+        if !unattended { presentUpdateReminderIfNeeded() }
+    }
+
+    private func presentUpdateReminderIfNeeded() {
+        guard finishedLaunching, !shutdownInProgress, PanelPreferences.welcomeSeen(), NSApp.isActive,
+              presentationPolicy?.isUnattended != true, featureIntroWindow == nil,
+              let window = controlPanelWindow, window.isKeyWindow, window.attachedSheet == nil,
+              NSApp.modalWindow == nil, let version = updates.takeReminder() else { return }
+        let alert = NSAlert()
+        alert.messageText = String(localized: "WallpaperMachine \(version) Is Available")
+        alert.informativeText = String(localized: "Your wallpapers and settings are kept when you update.")
+        alert.addButton(withTitle: String(localized: "Update Now"))
+        alert.addButton(withTitle: String(localized: "Remind Me Tomorrow"))
+        alert.addButton(withTitle: String(localized: "Skip This Version"))
+        alert.beginSheetModal(for: window) { [weak self] answer in
+            switch answer {
+            case .alertFirstButtonReturn: self?.updates.checkNow()
+            case .alertThirdButtonReturn: self?.updates.skip(version)
+            default: self?.updates.postpone(version)
+            }
+        }
+    }
+
     /// An error alert, shown from the main run loop: a modal run inside a main-actor task would
     /// stall every other main-actor task until the alert closes. The callers run inside
     /// main-actor tasks and main-queue jobs.
     private func presentErrorAlert(_ error: Error, bringForward: Bool = false) {
-        AppUpdateStore.performOnMainRunLoop { [weak self] in
+        RunLoop.main.perform { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, !self.shutdownInProgress, !self.shutdownComplete else { return }
                 // An accessory app's alert opens behind the active app unless it is brought forward.
@@ -1699,28 +2251,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showControlPanel(selection: .settings)
     }
 
-    func showControlPanel(selection: SidebarSelection) {
-        controlPanelNavigation.selection = selection
-        NSApp.setActivationPolicy(.regular)
-        if let window = controlPanelWindow {
-            ControlPanelWindow.constrainToScreen(window)
+    /// The feature introduction this launch owes, once: after an update into the feature, over the
+    /// panel when the launch opens it. Not while the library failed to open, where its button would
+    /// lead nowhere; the next launch offers it then.
+    private func showFeatureIntroduction(_ introduction: FeatureIntroduction) {
+        guard !shutdownInProgress, !shutdownComplete, featureIntroWindow == nil else { return }
+        activationGate.presentWhenRegular { [weak self] in
+            guard let self, !self.shutdownInProgress, !self.shutdownComplete, self.featureIntroWindow == nil else { return }
+            // Where the feature is set up: its own page of Settings.
+            let section: SettingsSection = introduction == .wallpaperCarousel ? .shortcuts : .widgets
+            let window = FeatureIntroWindow.make(introduction, actions: FeatureIntroWindow.Actions(
+                open: { [weak self] in
+                    guard let self else { return }
+                    // The panel first, so the Dock icon stays while the introduction closes.
+                    self.controlPanelNavigation.revealSettingsSection(section)
+                    self.showControlPanel(selection: .settings)
+                    self.featureIntroWindow?.performClose(nil)
+                },
+                close: { [weak self] in self?.featureIntroWindow?.performClose(nil) }))
+            window.delegate = self
+            window.center()
+            self.featureIntroWindow = window
             ControlPanelWindow.bringForward(window)
             NSApp.activate(ignoringOtherApps: true)
-            return
+            self.featureIntroductions.didPresent(introduction)
+            AppLog.info("startup: introduced \(introduction.id) after an update")
+        }
+    }
+
+    /// Handles hiding the control panel when a quit starts and replacing a panel left off-screen
+    /// with `.fullScreen` in its style mask.
+    ///
+    /// Ordering a macOS full-screen `NSWindow` out with `orderOut(nil)` tears down its full-screen
+    /// Space while leaving `.fullScreen` in `styleMask`; later `makeKeyAndOrderFront` /
+    /// `orderFrontRegardless` calls leave that window wedged off-screen. Closing a full-screen
+    /// window (or one mid-transition into/out of full screen) dismantles its Space cleanly so a
+    /// cancelled quit creates a fresh window around the preserved `ControlPanelNavigation` state.
+    @MainActor
+    enum ControlPanelQuitLifecycle {
+        /// Hides `window` when a quit begins. Returns `true` when the window was closed instead
+        /// of ordered out.
+        @discardableResult
+        static func hideForQuit(_ window: NSWindow, inFullScreenTransition: Bool = false) -> Bool {
+            if inFullScreenTransition || window.styleMask.contains(.fullScreen) {
+                window.close()
+                return true
+            }
+            window.orderOut(nil)
+            return false
         }
 
-        let hosting = NSHostingController(rootView: controlPanelRoot())
-        // The window keeps its own size floor, and the hosted toolbar and title belong to it.
-        hosting.sizingOptions = []
-        hosting.sceneBridgingOptions = [.toolbars, .title]
-        let window = ControlPanelWindow.make(contentViewController: hosting, delegate: self)
-        if !window.setFrameUsingName(ControlPanelWindow.frameAutosaveName) { window.center() }
-        ControlPanelWindow.constrainToScreen(window)
-        // After the saved frame is restored, so restoring does not overwrite it.
-        window.setFrameAutosaveName(ControlPanelWindow.frameAutosaveName)
-        controlPanelWindow = window
-        ControlPanelWindow.bringForward(window)
-        NSApp.activate(ignoringOtherApps: true)
+        /// Whether `window` is stuck off-screen with `.fullScreen` set and must be replaced rather
+        /// than ordered front. A visible full-screen window still owns its Space and is fronted
+        /// normally; a window hidden only because the app is hidden unhides with it.
+        static func needsRecreationToShow(_ window: NSWindow, appIsHidden: Bool = NSApp.isHidden) -> Bool {
+            !appIsHidden && !window.isVisible && !window.isMiniaturized && window.styleMask.contains(.fullScreen)
+        }
+
+        /// Tears down and closes an unshowable panel window before creating its replacement.
+        ///
+        /// Detaching the delegate first keeps `windowWillClose` from calling
+        /// `leaveDockUnlessAWindowIsOpen()` and dropping `NSApp` back to `.accessory` right before
+        /// the replacement window is ordered front.
+        static func discardForRecreation(_ window: NSWindow) {
+            window.delegate = nil
+            ControlPanelWindow.tearDown(window)
+            window.close()
+        }
+    }
+
+    func showControlPanel(selection: SidebarSelection) {
+        controlPanelNavigation.selection = selection
+        activationGate.presentWhenRegular { [weak self] in
+            guard let self, !self.shutdownInProgress, !self.shutdownComplete else { return }
+            if let window = self.controlPanelWindow {
+                if ControlPanelQuitLifecycle.needsRecreationToShow(window) {
+                    self.controlPanelWindow = nil
+                    self.controlPanelInFullScreenTransition = false
+                    ControlPanelQuitLifecycle.discardForRecreation(window)
+                } else {
+                    ControlPanelWindow.constrainToScreen(window)
+                    ControlPanelWindow.bringForward(window)
+                    NSApp.activate(ignoringOtherApps: true)
+                    return
+                }
+            }
+
+            let hosting = NSHostingController(rootView: self.controlPanelRoot())
+            // The window keeps its own size floor, and the hosted toolbar and title belong to it.
+            hosting.sizingOptions = []
+            hosting.sceneBridgingOptions = [.toolbars, .title]
+            let window = ControlPanelWindow.make(contentViewController: hosting, delegate: self)
+            ControlPanelWindow.applyWindowStyle(AppThemeStore.shared.preferences.windowStyle, to: window)
+            if !window.setFrameUsingName(ControlPanelWindow.frameAutosaveName) { window.center() }
+            ControlPanelWindow.constrainToScreen(window)
+            // After the saved frame is restored, so restoring does not overwrite it.
+            window.setFrameAutosaveName(ControlPanelWindow.frameAutosaveName)
+            self.controlPanelWindow = window
+            ControlPanelWindow.bringForward(window)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     /// The panel over the open library, or what says why there is none.
@@ -1728,7 +2358,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let store {
             return AnyView(ControlPanelView(
                 store: store, navigation: controlPanelNavigation, workshop: workshopStore,
-                pixiv: pixivStore, updater: updates.updater, imports: libraryImports))
+                pixiv: pixivStore, updater: updates.status, imports: libraryImports,
+                linkedFolders: linkedFolders, stillRendering: wallpaperStillBaker))
         }
         let error = startupError ?? lastError
         return AnyView(BridgeUnavailableView(
@@ -1764,6 +2395,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let title = store.settingsSnapshot.displays.first { $0.displayId == displayID }?.title ?? ""
                 return DisplayGeometry.aspectRatio(displayID: displayID, title: title)
             })
+            controller.onApply = { [weak self] selection in
+                try await self?.applyPreviewSelection(selection)
+            }
             controller.onClosed = { [weak self, weak controller] in
                 guard let self, self.previewWindow === controller else { return }
                 self.previewWindow = nil
@@ -1773,8 +2407,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             previewWindow = controller
         }
-        NSApp.setActivationPolicy(.regular)
-        previewWindow?.present(selection)
+        activationGate.presentWhenRegular { [weak self] in
+            guard let self, !self.shutdownInProgress, !self.shutdownComplete else { return }
+            self.previewWindow?.present(selection)
+        }
+    }
+
+    /// Applies pending edits (if any) and activates the previewed wallpaper on its target display.
+    private func applyPreviewSelection(_ selection: WallpaperPreviewSession.Selection) async throws {
+        guard let store, !shutdownInProgress, !shutdownComplete else { throw AutomationError.notReady }
+        let id = selection.wallpaperID
+        let displayID = selection.displayID
+        try await store.commands.run {
+            let options = try await store.wallpaperOptionsSnapshotAsync(wallpaperId: id)
+            let drafts = store.editorState.propertyTextDrafts.filter { $0.key.wallpaperID == id }
+            guard drafts.values.allSatisfy({ $0.count <= PanelValueRules.maximumTextLength }) else {
+                throw InvalidControlValue()
+            }
+            if options.dirty || store.editorState.hasPendingEdits(wallpaperID: id) {
+                try await store.applyWallpaperOptionsAsync(wallpaperId: id, userInitiated: true)
+            }
+            if !store.isWallpaperActive(id: id, displayId: displayID) {
+                try await store.activateWallpaperAsync(id: id, displayId: displayID, origin: .user)
+            }
+        }
     }
 
     func canActivateNextWallpaper(store: BridgeStore, displayId: String) -> Bool {
@@ -1854,11 +2510,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let id = store.nextWallpaperID(displayId: displayId) else { return }
                 try await store.activateWallpaperAsync(id: id, displayId: displayId, origin: .user)
             }
-        case .random(let display, let pool):
+        case .random(let display, let pool, let collectionQuery):
+            let displayId = try automationDisplay(display, store: store)
+            let resolvedCollection: WallpaperCollection?
+            if let collectionQuery {
+                guard let found = WallpaperCollectionStore.shared.collection(matching: collectionQuery) else {
+                    throw AutomationError(message: String(localized: "No collection named “\(collectionQuery)” was found."))
+                }
+                resolvedCollection = found
+            } else {
+                resolvedCollection = nil
+            }
             // The pick is made when the display's turn comes; see `activateRandomWallpaperAsync`.
             try await store.activateRandomWallpaperAsync(
-                displayId: try automationDisplay(display, store: store), pool: pool,
-                favorites: PanelPreferences.favorites(), playlists: .shared)
+                displayId: displayId, pool: pool,
+                favorites: PanelPreferences.favorites(), playlists: .shared,
+                collectionID: resolvedCollection?.id,
+                collectionWallpaperIDs: resolvedCollection?.wallpaperIDs)
         case .apply(let id, let display):
             let displayId = try automationDisplay(display, store: store)
             guard store.librarySnapshot.wallpapers.contains(where: { $0.id == id }) else {
@@ -1898,21 +2566,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .applyDisplayLayout(let id):
             let layout = try WallpaperDisplayLayoutStore.shared.layout(id)
             try await store.applyDisplayTransferAsync(.layout(layout.assignments))
-        case .open(let page):
-            switch page {
-            case .discover?:
-                showDiscover()
-            case .pixiv?:
-                if !pixivStore.hasLoaded && !pixivStore.isLoading { pixivStore.apply(pixivStore.query) }
-                showControlPanel(selection: .pixiv)
-            case .settings?:
-                showControlPanel(selection: .settings)
-            case .installed?:
-                showControlPanel(selection: .wallpaper)
-            case nil:
-                showControlPanel(selection: controlPanelNavigation.selection ?? .wallpaper)
+        case .toggleFavorite(let wallpaperID, let display):
+            let targetID: String
+            if let wallpaperID {
+                guard store.librarySnapshot.wallpapers.contains(where: { $0.id == wallpaperID }) else {
+                    throw AutomationError(message: String(localized: "No installed wallpaper has the id “\(wallpaperID)”."))
+                }
+                targetID = wallpaperID
+            } else {
+                let displayId = try automationDisplay(display, store: store)
+                guard let shown = store.shownWallpaperID(on: displayId) else {
+                    throw AutomationError(message: String(localized: "This display does not have a wallpaper right now."))
+                }
+                targetID = shown
             }
+            try PanelPreferences.toggleFavorite(targetID, in: ClientPreferences.defaults)
+            publishAutomationStatus()
+        case .setVolume(let volume, let displayID):
+            guard volume.isFinite, (0...1).contains(volume) else {
+                throw AutomationError(message: String(localized: "Volume must be between 0% and 100%."))
+            }
+            let resolvedDisplay = try automationDisplay(displayID, store: store)
+            try await store.commands.run(slot: BridgeStore.activationSlot(displayId: resolvedDisplay)) {
+                _ = try self.automationDisplay(resolvedDisplay, store: store)
+                guard let wallpaperID = store.shownWallpaperID(on: resolvedDisplay) else {
+                    throw AutomationError(message: String(localized: "This display does not have a wallpaper right now."))
+                }
+                try await store.setDisplayVolumeAsync(wallpaperId: wallpaperID, displayId: resolvedDisplay, volume: volume)
+            }
+        case .toggleDesktopWidgets:
+            setDesktopWidgetsHidden(!desktopWidgetsHidden)
+            publishAutomationStatus()
+        case .toggleDesktopIcons:
+            let icons = FinderDesktopIcons()
+            try icons.setShown(!icons.areShown)
+        case .togglePresentationMode:
+            guard let presentationMode else { throw AutomationError.notReady }
+            try await presentationMode.toggle()
+        case .showCarousel(let display):
+            try toggleWallpaperCarousel(on: display, store: store)
+        case .open(let page):
+            showControlPanel(page: page)
         }
+    }
+
+    /// Brings up the control panel on `page`, or where it was when none is named.
+    private func showControlPanel(page: AutomationCommand.Page?) {
+        switch page {
+        case .discover?:
+            showDiscover()
+        case .pixiv?:
+            pixivStore.loadIfNeeded()
+            showControlPanel(selection: .pixiv)
+        case .settings?:
+            showControlPanel(selection: .settings)
+        case .installed?:
+            showControlPanel(selection: .wallpaper)
+        case nil:
+            showControlPanel(selection: controlPanelNavigation.selection ?? .wallpaper)
+        }
+    }
+
+    /// Opens the wallpaper carousel, or closes it: the shortcut that opened it closes it again,
+    /// like the menu bar icon and its panel.
+    private func toggleWallpaperCarousel(on display: String?, store: BridgeStore) throws {
+        if wallpaperCarousel.isShown { return wallpaperCarousel.close() }
+        try showWallpaperCarousel(on: try carouselDisplay(display, store: store), store: store)
     }
 
     private static func availableAutomationDisplays(store: BridgeStore) -> [BridgeDisplaySettingsRow] {
@@ -1928,6 +2647,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             throw AutomationError(message: String(localized: "No enabled display showing its own wallpaper has the id “\(id)”."))
         }
         return id
+    }
+
+    /// The display the wallpaper carousel opens over: the one named, or else the one under the
+    /// pointer when it can be switched, so the row appears where the user is looking, or else the
+    /// panel's target display, which the other shortcuts act on.
+    private func carouselDisplay(_ requested: String?, store: BridgeStore) throws -> String {
+        if let requested { return try automationDisplay(requested, store: store) }
+        let pointer = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) }
+        let eligible = Self.availableAutomationDisplays(store: store).map {
+            (id: $0.displayId, physicalID: ResolvedDisplayTitles.liveDisplayID($0.displayId, title: $0.title))
+        }
+        let chosen = WallpaperCarouselModel.display(
+            underPointer: screen.flatMap(SystemDisplays.id(of:)), eligible: eligible,
+            target: controlPanelNavigation.targetDisplayID)
+        return try automationDisplay(chosen, store: store)
+    }
+
+    private func setDesktopWidgetsHidden(_ hidden: Bool) {
+        guard desktopWidgetsHidden != hidden else { return }
+        desktopWidgetsHidden = hidden
+        if hidden {
+            desktopWidgets?.stop()
+        } else {
+            desktopWidgets?.start()
+        }
+        AppLog.info("desktop widgets \(hidden ? "hidden" : "shown")")
+    }
+
+    private func currentAutomationWallpaperStatus(
+        display requested: String?,
+        store: BridgeStore
+    ) throws -> AppAutomation.CurrentWallpaperStatus {
+        let available = Self.availableAutomationDisplays(store: store)
+        let resolvedID: String
+        if let requested {
+            resolvedID = try automationDisplay(requested, store: store)
+        } else if available.contains(where: { $0.displayId == controlPanelNavigation.targetDisplayID }) {
+            resolvedID = controlPanelNavigation.targetDisplayID
+        } else if let primary = available.first(where: { $0.displayId == "primary" }) ?? available.first {
+            resolvedID = primary.displayId
+        } else {
+            resolvedID = try automationDisplay(nil, store: store)
+        }
+        let titles = DisplayTitleResolver.system.resolved()
+        let displayRow = available.first { $0.displayId == resolvedID }
+        let displayTitle = displayRow.map { titles.title($0.title, displayId: $0.displayId) } ?? resolvedID
+        let wallpaperID = store.shownWallpaperID(on: resolvedID)
+        let entry = wallpaperID.flatMap { id in store.librarySnapshot.wallpapers.first { $0.id == id } }
+        let favorites = PanelPreferences.favorites()
+        return AppAutomation.CurrentWallpaperStatus(
+            displayID: resolvedID,
+            displayTitle: displayTitle,
+            wallpaperID: wallpaperID,
+            wallpaperTitle: entry?.title ?? wallpaperID,
+            wallpaperKind: entry.map { AppAutomation.WallpaperKind($0.kind) },
+            isFavorite: wallpaperID.map(favorites.contains) ?? false,
+            isPlaying: store.appSnapshot.playbackState == .playing,
+            isMuted: PlaybackPreferences.shared.wallpapersMuted,
+            isPresentationMode: presentationMode?.isActive ?? false)
+    }
+
+    /// Event-driven update of `status.json`; unchanged snapshots do not touch disk.
+    private func publishAutomationStatus() {
+        guard let store, let writer = automationStatusWriter, !shutdownInProgress, !shutdownComplete else { return }
+        let titles = DisplayTitleResolver.system.resolved()
+        let favorites = PanelPreferences.favorites()
+        let libraryByID = Dictionary(
+            store.librarySnapshot.wallpapers.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        let displays = Self.availableAutomationDisplays(store: store).map { row -> AutomationStatusWriter.DisplayStatus in
+            let wallpaperID = store.shownWallpaperID(on: row.displayId)
+            let entry = wallpaperID.flatMap { libraryByID[$0] }
+            return AutomationStatusWriter.DisplayStatus(
+                displayID: row.displayId,
+                displayTitle: titles.title(row.title, displayId: row.displayId),
+                wallpaperID: wallpaperID,
+                wallpaperTitle: entry?.title ?? wallpaperID,
+                wallpaperKind: entry.map { AppAutomation.WallpaperKind($0.kind).rawValue },
+                isFavorite: wallpaperID.map(favorites.contains) ?? false)
+        }
+        let state = AutomationStatusWriter.State(
+            isPlaying: store.appSnapshot.playbackState == .playing,
+            isPaused: store.appSnapshot.playbackState == .paused,
+            isMuted: PlaybackPreferences.shared.wallpapersMuted,
+            isPresentationMode: presentationMode?.isActive ?? false,
+            desktopWidgetsHidden: desktopWidgetsHidden,
+            displays: displays)
+        writer.update(state)
     }
 
     /// The library's drive is gone for good: from the next launch the library is WallpaperMachine's
@@ -1964,7 +2772,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         monitor.onChange = { [weak self] in
             guard let self, !self.shutdownInProgress, !self.shutdownComplete else { return }
             // A preview plays from the library too, and holds its files open.
-            if self.libraryDrive?.stopsWallpapers == true { self.previewWindow?.close() }
+            if self.libraryDrive?.stopsWallpapers == true {
+                self.previewWindow?.close()
+            } else {
+                self.linkedFolders.reconcileAll(retryingFailedImports: true)
+            }
             self.presentationPolicy?.evaluate()
         }
         monitor.onDriveConnectedAfterLaunch = { [weak self] in self?.openLibraryAfterLaunch() }
@@ -2005,6 +2817,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// Follows the linked folders once the library has been read: imports what they gained and
+    /// removes what they lost while the app was not running, then watches them. Imports go through
+    /// the app's import store, as a drop on the Dock icon does; nothing is imported or removed
+    /// while the library's drive is away.
+    private func startLinkedFolders() {
+        guard let store, !shutdownInProgress, !shutdownComplete else { return }
+        linkedFolders.installedIDs = { [weak self, weak store] in
+            guard let store, store.libraryLoadState == .loaded, self?.libraryDrive?.stopsWallpapers != true else { return nil }
+            return Set(store.librarySnapshot.wallpapers.map(\.id))
+        }
+        linkedFolders.importer = { [weak self] urls, linked in
+            guard let self, !self.shutdownInProgress else { throw CancellationError() }
+            return try await self.libraryImports.importAndWait(urls, linked: linked)
+        }
+        linkedFolders.start()
+    }
+
     private func bootstrapStore() {
         AppLog.info("startup: bootstrapAsync start")
         guard let store else {
@@ -2026,7 +2855,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 lastError = nil
                 playbackSnapshotCurrent = true
                 AppLog.info("startup: bootstrapAsync completed successfully")
+                displayTopologyAutoApplier?.seedTopology()
+                publishAutomationStatus()
                 checkWorkshopUpdatesIfDue()
+                startLinkedFolders()
                 // Links, keyboard shortcuts and the Shortcuts app act from here on.
                 AppAutomation.shared.handler = { [weak self] command in
                     guard let self else { throw AutomationError.notReady }
@@ -2044,8 +2876,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
             rebuildMenu()
-            // Also after a failed start: the update may be the fix.
-            updates.startAutomaticChecks()
         }
     }
 
@@ -2073,6 +2903,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             lastError = nil
             playbackSnapshotCurrent = true
             accepted = true
+            await displayTopologyAutoApplier?.handleTopologySettled()
+            publishAutomationStatus()
         } catch {
             lastError = error
             playbackSnapshotCurrent = false
@@ -2087,14 +2919,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The bridge answers, not the library snapshot: consent is per wallpaper
     /// and the snapshot does not carry it. Nothing reads the system player
     /// while this is empty, so a user who left the setting off is never asked
-    /// for Automation permission, and a handle that was not there before is a
-    /// scene that still has to be told what is playing.
-    private static func sceneMediaHandles(store: BridgeStore) async -> Set<UInt64> {
+    /// for Automation permission. A different load ID on a retained handle is
+    /// a new renderer that still has to be told what is playing.
+    private static func sceneMediaLoadIDs(store: BridgeStore) async -> [UInt64: UInt64] {
         do {
-            return Set(try await store.bridge.systemMediaSceneHandles())
+            return Dictionary(uniqueKeysWithValues:
+                try await store.bridge.systemMediaScenes().map { ($0.handle, $0.loadId) })
         } catch {
             AppLog.warn("Scene media consumers could not be read: \(error.localizedDescription)")
-            return []
+            return [:]
         }
     }
 

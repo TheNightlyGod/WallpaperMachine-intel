@@ -102,7 +102,7 @@ final class DownloadQueueTests: DownloaderTestCase {
   }
 
   /// The menu bar's line counts what is moving or waiting. A paused job stays pending until its
-  /// session has closed, and the sign-in downloads nothing, so neither may count.
+  /// session has closed, so it may not count.
   func testMenuBarCountsOnlyTransfersThatAreMovingOrWaiting() async throws {
     let root = try makeRuntime(
       """
@@ -124,15 +124,13 @@ final class DownloadQueueTests: DownloaderTestCase {
         username: "localtest", executable: executable,
         library: root.appendingPathComponent("Library"), rememberSession: false, onImported: {})
     }
-    manager.signIn(username: "localtest", executable: executable, root: root, rememberSession: false)
     do {
       let first = try XCTUnwrap(manager.download(for: "1"))
       let second = try XCTUnwrap(manager.download(for: "2"))
       try await waitUntil { first.worker.prompt == .password }
       XCTAssertTrue(second.isQueued)
-      XCTAssertNotNil(manager.signIn, "the sign-in job is waiting in line too")
 
-      XCTAssertEqual(manager.inProgressTransfers.count, 2, "the running job and the waiting one, not the sign-in")
+      XCTAssertEqual(manager.inProgressTransfers.count, 2, "the running job and the waiting one")
       XCTAssertEqual(StatusMenuModel.DownloadActivity.make(manager.inProgressTransfers),
                      StatusMenuModel.DownloadActivity(count: 2, percent: nil),
                      "neither has byte counts yet, so no percent is guessed")
@@ -145,7 +143,6 @@ final class DownloadQueueTests: DownloaderTestCase {
       XCTAssertTrue(manager.inProgressTransfers.isEmpty)
       XCTAssertNil(StatusMenuModel.DownloadActivity.make(manager.inProgressTransfers))
 
-      if let signIn = manager.signIn { manager.cancel(signIn) }
       await manager.shutdown()
       XCTAssertTrue(manager.inProgressTransfers.isEmpty)
     } catch {
@@ -506,6 +503,110 @@ final class DownloadQueueTests: DownloaderTestCase {
     }
   }
 
+  /// Past Steam's sign-in limit every further sign-in is refused and keeps the limit in place, so
+  /// the jobs still waiting are paused instead of each spending another one.
+  func testRateLimitedSignInPausesTheQueueInsteadOfSigningInAgain() async throws {
+    let root = try makeRuntime(
+      """
+      set -eu
+      item=''
+      while [ "$#" -gt 0 ]; do
+          if [ "$1" = +workshop_download_item ]; then shift; shift; item="$1"; fi
+          shift
+      done
+      touch "../launched-$item"
+      printf 'Logging in user to Steam Public...ERROR (Rate Limit Exceeded)\\n'
+      exit 1
+      """)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let manager = WorkshopDownloadManager(
+      sessionDirectory: root.appendingPathComponent("SteamSession"),
+      runtimeProvider: ShellRuntimeProvider(), maximumConcurrentDownloads: 1, downloadRegion: { .steamsChoice })
+    let jobs = try ["1", "2", "3"].map { id in
+      manager.start(
+        item: WorkshopItem(
+          id: id, title: id, creator: "Test", summary: "", previewURL: nil, tags: ["Video"], size: 0,
+          subscriptions: 0),
+        username: "localtest", executable: root.appendingPathComponent("runtime/steamcmd"),
+        library: root.appendingPathComponent("Library"), onImported: {})
+      return try XCTUnwrap(manager.download(for: id))
+    }
+    let launched = { (id: String) in
+      FileManager.default.fileExists(atPath: root.appendingPathComponent("launched-\(id)").path)
+    }
+    do {
+      try await waitUntil { !manager.isRunning }
+      XCTAssertEqual(jobs[0].errorMessage, SteamCMDReportedFailure.rateLimited.message)
+      XCTAssertTrue(jobs[1].isPaused)
+      XCTAssertTrue(jobs[2].isPaused)
+      XCTAssertNil(jobs[1].errorMessage, "a job held back is not a failure")
+      try await Task.sleep(for: .milliseconds(300))
+      XCTAssertEqual(["1", "2", "3"].filter(launched), ["1"], "no sign-in after Steam's limit")
+      try assertNoStaging(in: root)
+    } catch {
+      await manager.shutdown()
+      throw error
+    }
+  }
+
+  /// A refused download keeps its slot until its SteamCMD is stopped (a grace period, then a kill)
+  /// and its run is settled; a sibling that finishes meanwhile must not hand its slot to another
+  /// sign-in. The gate holds the refused download in that stop until the sibling has finished, so
+  /// the order of the two endings does not depend on how long the stop takes.
+  func testASiblingFinishingBeforeTheRefusedDownloadStopsStartsNoSignIn() async throws {
+    let root = try makeParallelRuntime(
+      conflict: """
+        if [ "$item" = 2 ]; then
+            printf 'Logging in user to Steam Public...ERROR (Rate Limit Exceeded)\\n'
+            while :; do sleep 0.02; done
+        fi
+        """)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let stopping = DownloadCleanupGate()
+    var monitorCount = 0
+    let manager = WorkshopDownloadManager(
+      sessionDirectory: root.appendingPathComponent("SteamSession"),
+      runtimeProvider: ShellRuntimeProvider(), maximumConcurrentDownloads: 2,
+      networkMonitorFactory: {
+        monitorCount += 1
+        if monitorCount == 2 { return stopping }
+        return FixtureNetworkMonitor()
+      }, downloadRegion: { .steamsChoice })
+    var imported = Set<String>()
+    let jobs = try ["1", "2", "3"].map { id in
+      manager.start(
+        item: WorkshopItem(
+          id: id, title: id, creator: "Test", summary: "", previewURL: nil, tags: ["Video"], size: 0,
+          subscriptions: 0),
+        username: "localtest", executable: root.appendingPathComponent("runtime/steamcmd"),
+        library: root.appendingPathComponent("Library")
+      ) { imported.insert(id) }
+      return try XCTUnwrap(manager.download(for: id))
+    }
+    do {
+      try await authenticate(jobs[0].worker, guardCode: false)
+      try await waitUntil { stopping.waiting }
+      XCTAssertTrue(jobs[1].worker.endedByRateLimit)
+      try Data().write(to: root.appendingPathComponent("release-1"))
+      try await waitUntil { !jobs[0].isPending }
+      XCTAssertEqual(imported, ["1"])
+      XCTAssertTrue(jobs[1].isPending, "the refused download still holds its slot")
+      XCTAssertTrue(jobs[2].isQueued, "no sign-in while the refused download still holds its slot")
+      XCTAssertEqual(jobs[2].hold, .signIn)
+      stopping.release()
+      try await waitUntil { !manager.isRunning }
+      XCTAssertEqual(jobs[1].errorMessage, SteamCMDReportedFailure.rateLimited.message)
+      XCTAssertTrue(jobs[2].isPaused)
+      XCTAssertFalse(
+        FileManager.default.fileExists(atPath: root.appendingPathComponent("running-3").path))
+      try assertNoStaging(in: root)
+    } catch {
+      stopping.release()
+      await manager.shutdown()
+      throw error
+    }
+  }
+
   func testPendingDownloadsPreventSessionPreferenceChanges() async throws {
     let root = try makeSessionRuntime()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -558,7 +659,7 @@ final class DownloadQueueTests: DownloaderTestCase {
       printf 'Logging in using cached credentials\\n'
       touch ../old-session-restored
       while [ ! -f ../reject-old-session ]; do sleep 0.02; done
-      printf 'FAILED (Invalid cached credentials)\\n'
+      printf 'Logging in user localtest to Steam Public...ERROR (Access Denied)\\n'
       exit 1
       """)
     defer { try? FileManager.default.removeItem(at: rejectingRuntime) }
@@ -579,6 +680,7 @@ final class DownloadQueueTests: DownloaderTestCase {
       try Data().write(to: root.appendingPathComponent("reject-old-session"))
       try await waitForStop(rejected)
       XCTAssertTrue(rejected.canRetryAuthentication)
+      XCTAssertEqual(rejected.errorMessage, SteamCMDReportedFailure.cachedCredentials.message)
       XCTAssertEqual(rejected.savedAccount, "localtest")
       let next = startDownload(in: root, itemID: "345678")
       try await assertImported(next, in: root, itemID: "345678")
@@ -636,6 +738,58 @@ final class DownloadQueueTests: DownloaderTestCase {
       try await waitUntil { running.steamCMD?.resumedAt != nil }
       XCTAssertNil(waiting.steamCMD?.resumedAt)
       XCTAssertTrue(waiting.isQueued)
+      await manager.shutdown()
+    } catch {
+      await manager.shutdown()
+      throw error
+    }
+  }
+
+  func testPauseAllPausesWaitingBeforeActiveAndCancelQueuedLeavesActiveRunning() async throws {
+    let root = try makeParallelRuntime()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let manager = WorkshopDownloadManager(
+      sessionDirectory: root.appendingPathComponent("SteamSession"),
+      runtimeProvider: ShellRuntimeProvider(), maximumConcurrentDownloads: 1,
+      downloadRegion: { .steamsChoice })
+    func enqueue(_ id: String) throws -> WorkshopDownload {
+      manager.start(
+        item: WorkshopItem(
+          id: id, title: "Batch \(id)", creator: "Test", summary: "", previewURL: nil,
+          tags: ["Video"], size: 0, subscriptions: 0),
+        username: "localtest", executable: root.appendingPathComponent("runtime/steamcmd"),
+        library: root.appendingPathComponent("Library")
+      ) {}
+      return try XCTUnwrap(manager.download(for: id))
+    }
+    let started = { (id: String) in
+      FileManager.default.fileExists(atPath: root.appendingPathComponent("running-\(id)").path)
+    }
+    do {
+      let active = try enqueue("1")
+      let queuedA = try enqueue("2")
+      let queuedB = try enqueue("3")
+      try await waitUntil { active.worker.prompt == .password }
+      XCTAssertTrue(queuedA.isQueued)
+      XCTAssertTrue(queuedB.isQueued)
+
+      let cancelled = manager.cancelQueued()
+      XCTAssertEqual(cancelled, ["2", "3"])
+      XCTAssertTrue(active.isPending && !active.isQueued, "active transfer keeps running")
+      XCTAssertTrue(queuedA.isCancelled)
+      XCTAssertTrue(queuedB.isCancelled)
+
+      let waitingA = try enqueue("4")
+      let waitingB = try enqueue("5")
+      XCTAssertTrue(waitingA.isQueued)
+      XCTAssertTrue(waitingB.isQueued)
+
+      manager.pauseAll()
+      XCTAssertTrue(waitingA.isPaused && !waitingA.isPending, "waiting jobs pause before active slots clear")
+      XCTAssertTrue(waitingB.isPaused && !waitingB.isPending)
+      try await waitUntil { active.isPaused && !active.isPending }
+      XCTAssertFalse(started("4"), "pausing active work never promotes a waiting job")
+      XCTAssertFalse(started("5"))
       await manager.shutdown()
     } catch {
       await manager.shutdown()

@@ -14,13 +14,15 @@ final class SettingsSectionsLocalizationTests: XCTestCase {
   ]
   /// Words that are the same in every language on purpose: figures, units, file names and names.
   private static let sameEverywhere: Set<String> = ["MMFoundation"]
-  /// Phrases a language writes exactly as English does: Portuguese shares these words, and macOS
-  /// keeps Spaces in English.
+  /// Phrases a language writes exactly as English does: Portuguese and Japanese keep these words,
+  /// and macOS keeps Spaces in English.
   private static let sameIn: [String: Set<String>] = [
+    "ja": ["Web"],
     "pt-BR": [
       "App", "Backup", "CPU", "Downloads", "Experimental", "GPU", "Interface", "Latitude",
-      "Longitude", "min", "normal", "Playlist", "Spaces", "SteamCMD", "Volume", "Web",
-    ]
+      "Longitude", "min", "Neon", "normal", "Playlist", "Spaces", "SteamCMD", "Volume", "Web",
+      "Zoom",
+    ],
   ]
 
   private var items: [SettingsItem] {
@@ -59,12 +61,16 @@ final class SettingsSectionsLocalizationTests: XCTestCase {
         (QualityPreset.low.title, "Low"), (QualityPreset.medium.title, "Medium"), (QualityPreset.high.title, "High"),
         (QualityPreset.customTitle, "Custom"),
         (DesktopCoveredAction.keepRunning.title, "Keep running"), (OtherAudioAction.mute.title, "Mute"),
+        (DesktopCoveredAction.mute.title, "Mute"), (DesktopCoveredAction.reduceVolume.title, "Reduce volume"),
         (OtherAudioAction.reduceVolume.title, "Reduce volume"),
         (DisplaySleepAction.stop.title, "Stop (free memory)"),
         (SystemConditionAction.reduceQuality.title, "Reduced quality"),
         (BridgeBatteryMode.pause.title, "Pause"), (AppRuleCondition.frontmost.title, "In front"),
         (AppRuleAction.stop.title, "Stop"), (AppThemePreferences.Mode.system.title, "System (Auto)"),
         (AppThemePreferences.Tone.warm.title, "Warm"), (AppThemePreferences.Icon.night.title, "Night"),
+        (AppThemePreferences.Christmas.automatic.title, "Christmas week"),
+        (AppThemePreferences.WindowStyle.solid.title, "Solid"),
+        (AppThemePreferences.WindowStyle.liquidGlass.title, "Liquid Glass"),
         (SceneResolutionMode.display.title, "Display resolution"),
         (SceneResolutionMode.canvas.title, "Canvas size"),
         (BridgeQualityLevel.ultra.title, "Ultra"), (BridgePostProcessing.enabled.title, "Enabled"),
@@ -76,6 +82,11 @@ final class SettingsSectionsLocalizationTests: XCTestCase {
         (EnergyReadout.title(for: .high), "High energy use"),
         (FrameRateCapSlider(refreshRate: 60).readout(atPosition: 61), "No limit"),
         (GeneralSettingsSection.languageOptions()[0].title, "System (Auto)"),
+        (NativeWallpaperSource(wallpaperID: nil, wallpaperTitle: nil, isEnabled: true).title, "Same as desktop"),
+        (
+          NativeWallpaperSource(wallpaperID: "missing", wallpaperTitle: nil, isEnabled: true).title,
+          "Unavailable wallpaper: missing"
+        ),
       ]
       for (translated, base) in words {
         XCTAssertNotEqual(translated, base, "\(language.tag): \(base)")

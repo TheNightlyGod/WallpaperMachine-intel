@@ -97,6 +97,468 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       engineOptions: nil, sceneQuality: nil, borderColor: nil)
   }
 
+  @MainActor
+  func testOnlyFollowingScenesRequestLayerChoicesFromTheirOwnDesktop() async throws {
+    try Data(#"{"type":"scene","file":"scene.json"}"#.utf8).write(to: project.appendingPathComponent("project.json"))
+    var first = scene()
+    first.displayId = 1
+    var second = first
+    second.displayId = 2
+    let records = [first, second]
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { records }, wallpaperScenes: { _ in records },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { $0 == 1 ? "one" : "two" }, onlineDisplayIDs: { [1, 2] })
+    service.setUsesPerDisplay(true, lockScreen: false)
+    service.setSource(.wallpaper(first.wallpaperId), lockScreen: false, displayUUID: "two")
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+    service.setEnabled(true)
+    service.setScreenSaverEnabled(true)
+    await waitFor("desktop-following and independent scenes") { !service.isBusy }
+
+    let file = exchange.appendingPathComponent(LockScreenConfiguration.fileName)
+    let configuration = try JSONDecoder().decode(LockScreenConfiguration.self, from: Data(contentsOf: file))
+    func source(_ content: LockScreenContent, _ id: UInt32, revision: String? = nil) -> String? {
+      service.desktopLayerStateWallpaperID(for: .init(
+        token: UUID(), revision: revision ?? configuration.revision, displayID: id, content: content))
+    }
+    XCTAssertEqual(source(.lockScreen, 2), second.wallpaperId)
+    XCTAssertEqual(source(.screenSaver, 1), first.wallpaperId)
+    XCTAssertNil(source(.screenSaver, 2), "an independent choice of even the same wallpaper starts independently")
+    XCTAssertNil(source(.screenSaver, 3))
+    XCTAssertNil(source(.lockScreen, 1, revision: "superseded"))
+    XCTAssertNil(source(.desktop, 1))
+    try await service.shutdown()
+  }
+
+  @MainActor
+  func testIndependentSaverWorksWithoutDesktopAssignmentAndPersistsItsChoice() async throws {
+    let original = fixture()
+    try write(original)
+    var desktopRecords: [BridgeLockScreenScene] = []
+    var saver = scene()
+    saver.title = "Independent saver"
+    saver.wallpaperId = "saver"
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { desktopRecords },
+      wallpaperScenes: { _ in [saver] },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor, displayUUID: { _ in "one" })
+    service.setWallpaper("saver", lockScreen: false)
+    service.setScreenSaverEnabled(true)
+    await waitFor("independent saver selection") { !service.isBusy }
+    XCTAssertTrue(service.screenSaverEnabled, service.screenSaverError ?? service.screenSaverStatus)
+    let file = exchange.appendingPathComponent(LockScreenConfiguration.fileName)
+    let configuration = try JSONDecoder().decode(LockScreenConfiguration.self, from: Data(contentsOf: file))
+    XCTAssertTrue(configuration.scenes.isEmpty)
+    XCTAssertEqual(configuration.scenes(for: .screenSaver).map(\.title), ["Independent saver"])
+    let storeValue = try XCTUnwrap(
+      PropertyListSerialization.propertyList(from: Data(contentsOf: store), format: nil) as? [String: Any])
+    let display = try XCTUnwrap((storeValue["Displays"] as? [String: [String: Any]])?["one"])
+    XCTAssertEqual(display["Desktop"] as? NSDictionary, node("display-one")["Desktop"] as? NSDictionary)
+    XCTAssertFalse(service.ownsDesktopProvider)
+    desktopRecords = [scene()]
+    service.refresh()
+    await waitFor("desktop change with independent saver") { !service.isBusy }
+    XCTAssertEqual(
+      try JSONDecoder().decode(LockScreenConfiguration.self, from: Data(contentsOf: file)).revision,
+      configuration.revision)
+    try await service.shutdown()
+    let restarted = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { desktopRecords },
+      wallpaperScenes: { _ in [saver] },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor, displayUUID: { _ in "one" })
+    try await restarted.start()
+    restarted.refresh()
+    await waitFor("persisted saver selection") { !restarted.isBusy }
+    XCTAssertTrue(restarted.screenSaverEnabled)
+    XCTAssertEqual(restarted.screenSaverWallpaperID, "saver")
+    restarted.setWallpaper(nil, lockScreen: false)
+    await waitFor("returning saver to desktop") { !restarted.isBusy }
+    let following = try JSONDecoder().decode(LockScreenConfiguration.self, from: Data(contentsOf: file))
+    XCTAssertNil(following.screenSaverScenes)
+    XCTAssertEqual(following.scenes(for: .screenSaver).map(\.title), ["t"])
+    try await restarted.shutdown()
+  }
+
+  @MainActor
+  func testThreeSourcesPublishIndependentAssetsAndDisablingLockKeepsSaver() async throws {
+    var desktop = scene()
+    desktop.displayId = 1
+    let lockProject = root.appendingPathComponent("LockProject")
+    let saverProject = root.appendingPathComponent("SaverProject")
+    try FileManager.default.copyItem(at: project, to: lockProject)
+    try FileManager.default.copyItem(at: project, to: saverProject)
+    var lock = desktop
+    lock.wallpaperId = "lock"
+    lock.title = "Lock"
+    lock.projectPath = lockProject.appendingPathComponent("project.json").path
+    var saver = desktop
+    saver.wallpaperId = "saver"
+    saver.title = "Saver"
+    saver.projectPath = saverProject.appendingPathComponent("project.json").path
+    var secondSaver = saver
+    secondSaver.displayId = 2
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [desktop] },
+      wallpaperScenes: { $0 == "lock" ? [lock] : [saver, secondSaver] },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { $0 == 1 ? "one" : "two" })
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+    service.setWallpaper("lock", lockScreen: true)
+    service.setWallpaper("saver", lockScreen: false)
+    service.setEnabled(true)
+    service.setScreenSaverEnabled(true)
+    await waitFor("three independently published sources") { !service.isBusy }
+    XCTAssertTrue(service.isEnabled, service.errorMessage ?? service.status)
+    XCTAssertTrue(service.screenSaverEnabled)
+    let file = exchange.appendingPathComponent(LockScreenConfiguration.fileName)
+    let configuration = try JSONDecoder().decode(LockScreenConfiguration.self, from: Data(contentsOf: file))
+    XCTAssertEqual(configuration.scenes.map(\.title), ["t"])
+    XCTAssertEqual(configuration.lockScreenScenes?.map(\.title), ["Lock"])
+    XCTAssertEqual(configuration.screenSaverScenes?.map(\.displayID), [1, 2])
+    let paths = configuration.scenes + (configuration.lockScreenScenes ?? []) + (configuration.screenSaverScenes ?? [])
+    XCTAssertEqual(Set(paths.map(\.projectPath)).count, 3)
+    for scene in paths {
+      XCTAssertTrue(FileManager.default.fileExists(atPath: exchange.appendingPathComponent(scene.projectPath).path))
+    }
+    service.setEnabled(false)
+    await waitFor("independent lock disable") { !service.isBusy }
+    XCTAssertFalse(service.ownsDesktopProvider)
+    XCTAssertTrue(service.screenSaverEnabled)
+    let remaining = try JSONDecoder().decode(LockScreenConfiguration.self, from: Data(contentsOf: file))
+    XCTAssertEqual(remaining.scenes(for: .screenSaver).map(\.title), ["Saver", "Saver"])
+    XCTAssertEqual(service.lockScreenWallpaperID, "lock")
+    try await service.shutdown()
+  }
+
+  @MainActor
+  func testUnavailableIndependentSourceNeverSilentlyUsesDesktop() async throws {
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [self.scene()] },
+      wallpaperScenes: { _ in throw LockScreenWallpaperFailure(message: "Wallpaper unavailable") },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor, displayUUID: { _ in "one" })
+    service.setWallpaper("deleted", lockScreen: false)
+    service.setScreenSaverEnabled(true)
+    await waitFor("missing independent wallpaper error") { !service.isBusy }
+    XCTAssertFalse(service.screenSaverEnabled)
+    XCTAssertNotNil(service.screenSaverError)
+    XCTAssertEqual(service.screenSaverWallpaperID, "deleted")
+    service.setWallpaper(nil, lockScreen: false)
+    await waitFor("recovering the saver source") { !service.isBusy }
+    XCTAssertTrue(service.screenSaverEnabled)
+    XCTAssertNil(service.screenSaverError)
+    try await service.shutdown()
+  }
+
+  @MainActor
+  func testSaverReadinessCannotConfirmLockButLockedContentCan() async throws {
+    var content = LockScreenContent.screenSaver
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {
+        do {
+          let configuration = try JSONDecoder().decode(
+            LockScreenConfiguration.self,
+            from: Data(contentsOf: self.exchange.appendingPathComponent(LockScreenConfiguration.fileName)))
+          for scene in configuration.scenes(for: content) {
+            try JSONEncoder().encode(LockScreenReadiness(
+              revision: configuration.revision, displayID: scene.displayID, content: content))
+              .write(to: self.exchange.appendingPathComponent(
+                LockScreenReadiness.fileName(displayID: scene.displayID, content: content)), options: .atomic)
+          }
+        } catch { XCTFail(error.localizedDescription) }
+      }, scenes: { [self.scene()] },
+      wallpaperScenes: { _ in [self.scene()] },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { _ in "one" }, runningExtensionBundles: { [] }, readinessTimeout: 0.2)
+    service.setWallpaper("lock", lockScreen: true)
+    service.setWallpaper("saver", lockScreen: false)
+    service.setScreenSaverEnabled(true)
+    service.setEnabled(true)
+    await waitFor("lock readiness to reject the saver frame") { !service.isBusy }
+    XCTAssertFalse(service.isEnabled)
+    XCTAssertNotNil(service.errorMessage)
+    XCTAssertTrue(service.screenSaverEnabled)
+    content = .lockScreen
+    service.retry(lockScreen: true)
+    await waitFor("lock readiness from locked content") { !service.isBusy }
+    XCTAssertTrue(service.isEnabled, service.errorMessage ?? service.status)
+    XCTAssertNil(service.errorMessage)
+    XCTAssertTrue(service.screenSaverEnabled)
+    try await service.shutdown()
+  }
+
+  @MainActor
+  func testRefreshWithoutDisplayUUIDRemembersSelectedSaverBeforeLockScreenReadiness() async throws {
+    var record = scene()
+    record.displayId = 1
+    var uuid: String? = "one"
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { _ in uuid }, runningExtensionBundles: { [] })
+    service.setEnabled(true)
+    service.setScreenSaverEnabled(true)
+    await waitFor("both selections before the first lock-screen frame") {
+      service.isBusy && (try? self.selectedProvider("Desktop")) == LockScreenConfiguration.extensionIdentifier
+        && (try? self.selectedProvider("Idle")) == LockScreenConfiguration.extensionIdentifier
+    }
+
+    uuid = nil
+    service.refresh()
+    await waitFor("refresh with the display unavailable") { !service.isBusy }
+    XCTAssertEqual(try selectedProvider("Idle"), LockScreenConfiguration.extensionIdentifier)
+    XCTAssertTrue(defaults.bool(forKey: "WallpaperMachineUseWallpaperAsScreenSaver"))
+    XCTAssertFalse(defaults.bool(forKey: preference))
+    XCTAssertFalse(service.isEnabled)
+    try await service.shutdown()
+  }
+
+  @MainActor
+  func testSaverDisableBeforeInitialReadinessDoesNotWaitForDisplayUUID() async throws {
+    try await checkDisableBeforeReadiness(lockScreen: false)
+  }
+
+  @MainActor
+  func testLockDisableBeforeInitialReadinessKeepsIndependentSaverWithoutDisplayUUID() async throws {
+    try await checkDisableBeforeReadiness(lockScreen: true)
+  }
+
+  @MainActor
+  private func checkDisableBeforeReadiness(lockScreen: Bool) async throws {
+    var uuid: String? = "one"
+    var record = scene()
+    record.displayId = 1
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      wallpaperScenes: { id in
+        var source = record
+        source.wallpaperId = id
+        source.title = id
+        return [source]
+      },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { _ in uuid }, readinessTimeout: 5)
+    service.setWallpaper("lock", lockScreen: true)
+    service.setWallpaper("saver", lockScreen: false)
+    service.setEnabled(true)
+    service.setScreenSaverEnabled(true)
+    await waitFor("both native selections before their first frame") {
+      service.isBusy && (try? self.selectedProvider("Desktop")) == LockScreenConfiguration.extensionIdentifier
+        && (try? self.selectedProvider("Idle")) == LockScreenConfiguration.extensionIdentifier
+    }
+    XCTAssertFalse(service.isEnabled)
+    uuid = nil
+    if lockScreen { service.setEnabled(false) }
+    else { service.setScreenSaverEnabled(false) }
+    await waitFor("disable without a display UUID") { !service.isBusy }
+    let configuration = try publishedConfiguration()
+    XCTAssertEqual(configuration.lockScreenEnabled, !lockScreen)
+    XCTAssertEqual(configuration.screenSaverEnabled, lockScreen)
+    XCTAssertEqual(try selectedProvider("Desktop"), lockScreen ? "display-one-desktop" : LockScreenConfiguration.extensionIdentifier)
+    XCTAssertEqual(try selectedProvider("Idle"), lockScreen ? LockScreenConfiguration.extensionIdentifier : "display-one-idle")
+    XCTAssertFalse(service.isEnabled, "a surviving Desktop selection is not confirmed before a frame")
+    XCTAssertEqual(service.screenSaverEnabled, lockScreen)
+    XCTAssertFalse(defaults.bool(forKey: preference))
+    XCTAssertEqual(defaults.bool(forKey: "WallpaperMachineUseWallpaperAsScreenSaver"), lockScreen,
+      "a selected saver must survive relaunch even before the display UUID returns")
+    XCTAssertNil(service.errorMessage)
+    XCTAssertNil(service.screenSaverError)
+    uuid = "one"
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+    service.refresh()
+    await waitFor("healthy mode after the display UUID returns") { !service.isBusy }
+    XCTAssertEqual(service.isEnabled, !lockScreen)
+    XCTAssertEqual(service.screenSaverEnabled, lockScreen)
+    try await service.shutdown()
+  }
+
+  @MainActor
+  func testDisablingCustomSaverKeepsTheOriginalDeadlineAfterUUIDRecovery() async throws {
+    try await checkDisabledSourceRecovery(lockScreen: false)
+  }
+
+  @MainActor
+  func testDisablingCustomLockDoesNotRepublishTheSurvivingSaverAfterUUIDRecovery() async throws {
+    try await checkDisabledSourceRecovery(lockScreen: true)
+  }
+
+  @MainActor
+  private func checkDisabledSourceRecovery(lockScreen: Bool) async throws {
+    var uuid: String? = "one"
+    var reloads = 0
+    var lockPublications: [String] = []
+    var record = scene()
+    record.displayId = 1
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      wallpaperScenes: { id in
+        var source = record
+        source.wallpaperId = id
+        source.title = id
+        return [source]
+      },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: { reloads += 1 }),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor, displayUUID: { _ in uuid },
+      persistConfiguration: { file, data in
+        try data.write(to: file, options: .atomic)
+        let configuration = try JSONDecoder().decode(LockScreenConfiguration.self, from: data)
+        if !configuration.scenes(for: .lockScreen).isEmpty { lockPublications.append(configuration.revision) }
+      }, runningExtensionBundles: { [] }, readinessTimeout: 2)
+    service.setWallpaper("lock", lockScreen: true)
+    service.setWallpaper("saver", lockScreen: false)
+    service.setEnabled(true)
+    service.setScreenSaverEnabled(true)
+    await waitFor("both selections with their first frame withheld") {
+      service.isBusy && (try? self.selectedProvider("Desktop")) == LockScreenConfiguration.extensionIdentifier
+        && (try? self.selectedProvider("Idle")) == LockScreenConfiguration.extensionIdentifier
+    }
+    try await Task.sleep(for: .milliseconds(100))
+    uuid = nil
+    if lockScreen { service.setEnabled(false) }
+    else { service.setScreenSaverEnabled(false) }
+    await waitFor("partial disable before the first frame") { !service.isBusy }
+    let revision = try publishedRevision()
+    let reloadsAfterDisable = reloads
+    let publicationsAfterDisable = lockPublications
+    try XCTUnwrap(timers.last).fire()
+    await waitFor("monitor with an unavailable UUID") { !service.isBusy }
+    XCTAssertEqual(try publishedRevision(), revision)
+    XCTAssertEqual(reloads, reloadsAfterDisable)
+    if !lockScreen { try await Task.sleep(for: .milliseconds(2300)) }
+    uuid = "one"
+    service.refresh()
+    await Task.yield()
+    service.refresh()
+    await waitFor("UUID recovery without restarting the surviving activation", timeout: 1) { !service.isBusy }
+    XCTAssertEqual(lockPublications, publicationsAfterDisable)
+    XCTAssertFalse(service.isEnabled)
+    XCTAssertEqual(service.screenSaverEnabled, lockScreen)
+    if lockScreen {
+      XCTAssertEqual(try publishedRevision(), revision)
+      XCTAssertEqual(reloads, reloadsAfterDisable)
+      XCTAssertNil(service.errorMessage)
+      service.retry(lockScreen: false)
+      await waitFor("retry of an unchanged independent saver") { !service.isBusy }
+      XCTAssertEqual(try publishedRevision(), revision)
+      XCTAssertEqual(reloads, reloadsAfterDisable)
+      XCTAssertEqual(try selectedProvider("Idle"), LockScreenConfiguration.extensionIdentifier)
+    } else {
+      XCTAssertNotNil(service.errorMessage, "the original readiness deadline has already expired")
+      XCTAssertEqual(reloads, reloadsAfterDisable + 1, "only the timeout restoration reload is needed")
+      XCTAssertEqual(try selectedProvider("Desktop"), "display-one-desktop")
+      XCTAssertEqual(try selectedProvider("Idle"), "display-one-idle")
+      let responder = readinessResponder()
+      defer { responder.cancel() }
+      service.retry(lockScreen: true)
+      await waitFor("an explicit retry starts a new activation") { !service.isBusy }
+      XCTAssertTrue(service.isEnabled, service.errorMessage ?? service.status)
+      XCTAssertNil(service.errorMessage)
+      XCTAssertFalse(service.screenSaverEnabled)
+    }
+    try await service.shutdown()
+  }
+
+  @MainActor
+  func testUnavailableLockSourceKeepsIndependentSaverRunning() async throws {
+    try await checkIndependentSourceFailure(lockScreen: true)
+  }
+
+  @MainActor
+  func testUnavailableSaverSourceKeepsIndependentLockRunning() async throws {
+    try await checkIndependentSourceFailure(lockScreen: false)
+  }
+
+  @MainActor
+  private func checkIndependentSourceFailure(lockScreen: Bool) async throws {
+    let failedID = lockScreen ? "lock" : "saver"
+    var unavailable: String? = failedID
+    var fps: UInt32 = 30
+    var online = true
+    var away = false
+    var desktop = scene()
+    desktop.displayId = 1
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { online ? [desktop] : [] },
+      wallpaperScenes: { id in
+        if id == unavailable { throw LockScreenWallpaperFailure(message: "Wallpaper unavailable") }
+        if !online { return [] }
+        var record = desktop
+        record.wallpaperId = id
+        record.title = id
+        record.fps = fps
+        return [record]
+      },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { _ in online ? "one" : nil }, displaysAreAway: { away })
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+    service.setWallpaper("lock", lockScreen: true)
+    service.setWallpaper("saver", lockScreen: false)
+    service.setEnabled(true)
+    service.setScreenSaverEnabled(true)
+    await waitFor("healthy mode starting despite an unavailable source") { !service.isBusy }
+    XCTAssertEqual(service.isEnabled, !lockScreen)
+    XCTAssertEqual(service.screenSaverEnabled, lockScreen)
+    XCTAssertEqual(service.errorMessage != nil, lockScreen)
+    XCTAssertEqual(service.screenSaverError != nil, !lockScreen)
+    XCTAssertTrue(service.canRefreshAutomatically)
+    unavailable = nil
+    service.retry(lockScreen: lockScreen)
+    await waitFor("both sources available") { !service.isBusy }
+    XCTAssertTrue(service.isEnabled)
+    XCTAssertTrue(service.screenSaverEnabled)
+
+    unavailable = failedID
+    service.refresh()
+    await waitFor("one source removed while both modes run") { !service.isBusy }
+    XCTAssertEqual(service.isEnabled, !lockScreen)
+    XCTAssertEqual(service.screenSaverEnabled, lockScreen)
+    XCTAssertEqual(service.ownsDesktopProvider, !lockScreen)
+    XCTAssertEqual(service.errorMessage != nil, lockScreen)
+    XCTAssertEqual(service.screenSaverError != nil, !lockScreen)
+    XCTAssertEqual(service.lockScreenWallpaperID, "lock")
+    XCTAssertEqual(service.screenSaverWallpaperID, "saver")
+    XCTAssertEqual(try selectedProvider("Desktop"), lockScreen ? "display-one-desktop" : LockScreenConfiguration.extensionIdentifier)
+    XCTAssertEqual(try selectedProvider("Idle"), lockScreen ? LockScreenConfiguration.extensionIdentifier : "display-one-idle")
+    XCTAssertTrue(service.canRefreshAutomatically)
+    fps = 24
+    try XCTUnwrap(timers.last).fire()
+    await waitFor("healthy source still refreshing") { !service.isBusy }
+    let configuration = try publishedConfiguration()
+    XCTAssertEqual(configuration.scenes(for: lockScreen ? .screenSaver : .lockScreen).map(\.fps), [24])
+    XCTAssertTrue(configuration.scenes(for: lockScreen ? .lockScreen : .screenSaver).isEmpty)
+    online = false
+    away = true
+    service.refresh()
+    await waitFor("healthy source held while displays sleep") { !service.isBusy }
+    XCTAssertEqual(service.isEnabled, !lockScreen)
+    XCTAssertEqual(service.screenSaverEnabled, lockScreen)
+    XCTAssertEqual(service.errorMessage != nil, lockScreen)
+    XCTAssertEqual(service.screenSaverError != nil, !lockScreen)
+    online = true
+    away = false
+    unavailable = nil
+    service.retry(lockScreen: lockScreen)
+    await waitFor("the missing source recovering on retry") { !service.isBusy }
+    XCTAssertTrue(service.isEnabled)
+    XCTAssertTrue(service.screenSaverEnabled)
+    XCTAssertNil(service.errorMessage)
+    XCTAssertNil(service.screenSaverError)
+    try await service.shutdown()
+  }
+
   /// The managed store as the app writes it, isolated per test through
   /// `WALLPAPER_MACHINE_HOME`.
   @discardableResult
@@ -183,7 +645,30 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
   }
 
   @MainActor
-  func testActivationFailureAlwaysHandsDesktopBackToPosterProvider() async throws {
+  func testCancelledDesktopHandoffCannotPublishNativeSelection() async throws {
+    let original = try Data(contentsOf: store)
+    let sleeper = ManualSleeper()
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [self.scene()] },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { _ in "one" })
+    service.beforeActivation = { try await sleeper.sleep(.seconds(1)) }
+    service.setEnabled(true)
+    await sleeper.waitUntilPending()
+    XCTAssertEqual(try Data(contentsOf: store), original)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
+    service.setEnabled(false)
+    await waitFor("cancelled native handoff") { !service.isBusy }
+    XCTAssertFalse(service.isEnabled)
+    XCTAssertFalse(service.ownsDesktopProvider)
+    XCTAssertEqual(try Data(contentsOf: store), original)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
+    try await service.shutdown()
+  }
+
+  @MainActor
+  func testActivationFailureKeepsPostersSuspendedWhenRestorationFails() async throws {
     try XCTSkipIf(CGDisplayIsOnline(CGMainDisplayID()) == 0, "No online main display")
     let service = LockScreenWallpaperService(prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [self.scene()] },
     selection: LockScreenWallpaperSelection(
@@ -197,14 +682,14 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     service.setEnabled(true)
     await waitFor("the failed activation to settle") { !service.isBusy }
     XCTAssertEqual(before, 1)
-    XCTAssertEqual(after, 1)
-    XCTAssertFalse(service.ownsDesktopProvider)
+    XCTAssertEqual(after, 0)
+    XCTAssertTrue(service.ownsDesktopProvider)
     XCTAssertFalse(service.isEnabled)
     XCTAssertNotNil(service.errorMessage)
   }
 
   @MainActor
-  func testDisableWithFailedRestorationStillHandsDesktopBack() async throws {
+  func testDisableWithFailedRestorationHandsDesktopBackOnlyAfterRetry() async throws {
     try XCTSkipIf(CGDisplayIsOnline(CGMainDisplayID()) == 0, "No online main display")
     var failReload = false
     let service = LockScreenWallpaperService(prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [self.scene()] },
@@ -230,11 +715,76 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     failReload = true
     service.setEnabled(false)
     await waitFor("deactivation to finish") { !service.isBusy }
+    XCTAssertEqual(after, 0)
+    XCTAssertTrue(service.ownsDesktopProvider)
+    XCTAssertNotNil(service.errorMessage)
+    XCTAssertTrue(service.claimsDesktopPicture)
+    XCTAssertTrue(service.locksDesktopPictureChoice)
+
+    failReload = false
+    service.setEnabled(false)
+    await waitFor("restoration retry to finish") { !service.isBusy }
     XCTAssertEqual(after, 1)
     XCTAssertFalse(service.ownsDesktopProvider)
-    XCTAssertNotNil(service.errorMessage)
-    XCTAssertFalse(service.claimsDesktopPicture, "handed back, so the posters may start again")
+    XCTAssertFalse(service.claimsDesktopPicture)
     XCTAssertFalse(service.locksDesktopPictureChoice)
+    XCTAssertNil(service.errorMessage)
+  }
+
+  @MainActor
+  func testRacedRestorationKeepsNativeDesktopAndOriginalsUntilRetry() async throws {
+    var record = scene()
+    record.displayId = 1
+    var raceRestoration = false
+    let selection = LockScreenWallpaperSelection(
+      storeURL: store, journalURL: journal, reload: {},
+      persistJournal: { url, data in
+        try LockScreenWallpaperSelection.persistJournalFile(url, data)
+        if raceRestoration {
+          var root = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: Data(contentsOf: self.store), format: nil)
+              as? [String: Any])
+          root["Unrelated"] = UUID().uuidString
+          try self.write(root)
+        }
+      })
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      selection: selection, exchange: exchange, defaults: defaults,
+      scheduleMonitor: scheduleMonitor, displayUUID: { _ in "one" })
+    var handedBack = false
+    service.afterDeactivation = {
+      XCTAssertEqual(try self.selectedProvider("Desktop"), "display-one-desktop")
+      handedBack = true
+    }
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+    service.setEnabled(true)
+    await waitFor("native desktop activation") { service.isEnabled && !service.isBusy }
+    // macOS copied the native choice into a new Space. Restoring it must extend
+    // the recovery journal before the store write, where the competing writer runs.
+    var active = try XCTUnwrap(
+      PropertyListSerialization.propertyList(from: Data(contentsOf: store), format: nil)
+        as? [String: Any])
+    var spaces = try XCTUnwrap(active["Spaces"] as? [String: Any])
+    spaces["created-after-activation"] = ["Displays": try XCTUnwrap(active["Displays"])]
+    active["Spaces"] = spaces
+    try write(active)
+    raceRestoration = true
+    service.setEnabled(false)
+    await waitFor("raced native restoration") { !service.isBusy }
+    XCTAssertEqual(try selectedProvider("Desktop"), LockScreenConfiguration.extensionIdentifier)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
+    XCTAssertTrue(service.claimsDesktopPicture)
+    XCTAssertFalse(handedBack)
+    XCTAssertNotNil(service.errorMessage)
+
+    raceRestoration = false
+    service.setEnabled(false)
+    await waitFor("native restoration retry") { !service.isBusy }
+    XCTAssertTrue(handedBack)
+    XCTAssertFalse(service.claimsDesktopPicture)
+    XCTAssertNil(service.errorMessage)
   }
 
   /// Any snapshot refreshes the service, so refreshes arrive while the first frame is awaited.
@@ -315,7 +865,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("both lock screens ready") { service.isEnabled && !service.isBusy }
 
@@ -368,7 +918,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     displayUUID: { online.contains($0) ? [1: "one", 2: "two"][$0] : nil })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("external-primary lock screens ready") { service.isEnabled && !service.isBusy }
     let manifest = exchange.appendingPathComponent(LockScreenConfiguration.fileName)
@@ -431,7 +981,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     selection: LockScreenWallpaperSelection(
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor)
-    try service.start()
+    try await service.start()
     XCTAssertTrue(timers.isEmpty)
     service.refresh()
     await waitFor("off refresh") { !service.isBusy }
@@ -484,7 +1034,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     selection: LockScreenWallpaperSelection(
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor)
-    try service.start()
+    try await service.start()
     XCTAssertTrue(service.isRequested)
     XCTAssertEqual(timers.count, 1)
     let first = try XCTUnwrap(timers.first)
@@ -506,7 +1056,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
   /// The poster sync stays away from the desktop picture exactly while the lock screen is asked
   /// for and able to take it; the Settings switch stays locked from the ask until the handback.
   @MainActor
-  func testTheLockScreenClaimsTheDesktopPictureOnlyWhileItCanTakeIt() throws {
+  func testTheLockScreenClaimsTheDesktopPictureOnlyWhileItCanTakeIt() async throws {
     func makeService() -> LockScreenWallpaperService {
       LockScreenWallpaperService(prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [] },
         selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
@@ -515,20 +1065,20 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     let off = makeService()
     XCTAssertFalse(off.claimsDesktopPicture, "Off, the posters keep the desktop")
     XCTAssertFalse(off.locksDesktopPictureChoice)
-    try off.start()
+    try await off.start()
     XCTAssertFalse(off.claimsDesktopPicture)
     XCTAssertFalse(off.locksDesktopPictureChoice)
 
     defaults.set(true, forKey: preference)
     let requested = makeService()
-    try requested.start()
+    try await requested.start()
     XCTAssertTrue(requested.isRequested)
     XCTAssertTrue(requested.claimsDesktopPicture, "Asked for and able to start: posters wait for it")
     XCTAssertTrue(requested.locksDesktopPictureChoice)
 
     try Data("invalid journal".utf8).write(to: journal)
     let failed = makeService()
-    XCTAssertThrowsError(try failed.start())
+    await XCTAssertThrowsErrorAsync(try await failed.start())
     XCTAssertNotNil(failed.errorMessage)
     XCTAssertFalse(failed.claimsDesktopPicture, "A lock screen that could not start leaves the desktop to the posters")
     XCTAssertTrue(failed.locksDesktopPictureChoice, "but the choice stays locked until it is turned off")
@@ -542,7 +1092,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     selection: LockScreenWallpaperSelection(
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor)
-    XCTAssertThrowsError(try service.start())
+    await XCTAssertThrowsErrorAsync(try await service.start())
     XCTAssertTrue(timers.isEmpty)
     XCTAssertNotNil(service.errorMessage)
     try FileManager.default.removeItem(at: journal)
@@ -560,7 +1110,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     selection: LockScreenWallpaperSelection(
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor)
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("published scene awaiting readiness") {
       service.ownsDesktopProvider && FileManager.default.fileExists(atPath: self.journal.path)
@@ -589,7 +1139,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     selection: LockScreenWallpaperSelection(
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor)
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("first generation awaiting readiness") {
       service.ownsDesktopProvider && FileManager.default.fileExists(atPath: self.journal.path)
@@ -618,7 +1168,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
         if failReload { throw LockScreenWallpaperFailure(message: "restoration failed") }
       }),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor)
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("activation waiting for readiness") {
       service.ownsDesktopProvider && FileManager.default.fileExists(atPath: self.journal.path)
@@ -654,7 +1204,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       displayUUID: { _ in "one" })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     service.setScreenSaverEnabled(true)
     await waitFor("both native modes enabled") { service.isEnabled && service.screenSaverEnabled }
@@ -684,7 +1234,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     let service = LockScreenWallpaperService(prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [] },
       selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
       exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor)
-    try service.start()
+    try await service.start()
     do {
       try await service.shutdown {
         throw CocoaError(.fileWriteNoPermission)
@@ -740,7 +1290,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       })
     var responder = readinessResponder(processID: 999_901)
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
     let first = try publishedRevision()
@@ -762,6 +1312,76 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     XCTAssertEqual(cancelled, [999_901, 999_902])
   }
 
+  @MainActor
+  func testAnExitedRoleIsNotRearmedWhileAnotherRoleStillServesTheDisplay() async throws {
+    try await checkIndependentRendererExit(replaced: false)
+  }
+
+  @MainActor
+  func testALiveReplacementOfTheSameContentRoleAvoidsUnnecessaryRepublication() async throws {
+    try await checkIndependentRendererExit(replaced: true)
+  }
+
+  @MainActor
+  private func checkIndependentRendererExit(replaced: Bool) async throws {
+    let ended: Int32 = 999_920
+    let survivor = getpid()
+    var watches: [Int32: @MainActor () -> Void] = [:]
+    var armed: [Int32: Int] = [:]
+    var cancelled: [Int32] = []
+    var record = scene()
+    record.displayId = 1
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {
+        do {
+          let configuration = try self.publishedConfiguration()
+          let contents: [LockScreenContent] = [.desktop, .lockScreen]
+          for content in contents {
+            for scene in configuration.scenes(for: content) {
+              let state = LockScreenReadiness(
+                revision: configuration.revision, displayID: scene.displayID,
+                processID: content == .desktop ? survivor : ended, content: content)
+              try JSONEncoder().encode(state).write(to: self.exchange.appendingPathComponent(
+                LockScreenReadiness.fileName(displayID: scene.displayID, content: content)), options: .atomic)
+            }
+          }
+        } catch { XCTFail(error.localizedDescription) }
+      }, scenes: { [record] }, wallpaperScenes: { _ in [record] },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor, displayUUID: { _ in "one" },
+      readinessTimeout: 1, watchProcessExit: { pid, callback in
+        armed[pid, default: 0] += 1
+        watches[pid] = callback
+        return { cancelled.append(pid) }
+      })
+    service.setWallpaper("independent", lockScreen: true)
+    service.setEnabled(true)
+    await waitFor("initial desktop-backed readiness") { !service.isBusy }
+    XCTAssertTrue(service.isEnabled, service.errorMessage ?? service.status)
+    let revision = try publishedRevision()
+    let lockedFile = exchange.appendingPathComponent(
+      LockScreenReadiness.fileName(displayID: 1, content: .lockScreen))
+    let exited = try XCTUnwrap(watches[ended])
+    XCTAssertEqual(armed[ended], 1)
+    if replaced {
+      let locked = LockScreenReadiness(revision: revision, displayID: 1, processID: survivor, content: .lockScreen)
+      try JSONEncoder().encode(locked).write(to: lockedFile, options: .atomic)
+    }
+    exited()
+    await waitFor("renderer exit handled") { !service.isBusy }
+    XCTAssertEqual(armed[ended], 1, "a retained acknowledgement must not re-arm an already handled exit")
+    XCTAssertTrue(service.isEnabled, service.errorMessage ?? service.status)
+    XCTAssertNil(service.errorMessage)
+    XCTAssertEqual(try publishedRevision(), revision)
+    XCTAssertEqual(cancelled, [ended])
+    XCTAssertEqual(armed[survivor], 1)
+    let settled = try publishedRevision()
+    exited()
+    XCTAssertFalse(service.isBusy)
+    XCTAssertEqual(try publishedRevision(), settled)
+    try await service.shutdown()
+  }
+
   /// A renderer that keeps dying is not restarted for ever: past the limit the lock screen is
   /// handed back to macOS with an error and a Retry, as for any other failure.
   @MainActor
@@ -780,7 +1400,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     var pid: Int32 = 999_910
     var responder = readinessResponder(processID: pid)
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
     for recovery in 1...LockScreenWallpaperService.rendererRecoveryLimit {
@@ -830,7 +1450,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       })
     var responder = readinessResponder(processID: renderers.serving)
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
     for change in 1...(LockScreenWallpaperService.rendererRecoveryLimit + 2) {
@@ -911,7 +1531,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
         return { watches.removeValue(forKey: process) }
       })
     updatingService = service
-    try service.start()
+    try await service.start()
     service.setScreenSaverEnabled(true)
     service.setEnabled(true)
     await waitFor("initial frame") { !service.isBusy && service.isEnabled }
@@ -950,7 +1570,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     var pid: Int32 = 999_920
     var responder = readinessResponder(processID: pid)
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
     let endings =
@@ -1004,7 +1624,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       displaysAreAway: { away })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
     let selected = try Data(contentsOf: store)
@@ -1051,7 +1671,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
     let timer = try XCTUnwrap(timers.last)
@@ -1092,7 +1712,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       displayUUID: { [1: "one"][$0] })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
     let timer = try XCTUnwrap(timers.last)
@@ -1128,7 +1748,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
       displayUUID: { [1: "one"][$0] }, runningExtensionBundles: { [] }, readinessTimeout: 1)
     let responder = readinessResponder()
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
     let timer = try XCTUnwrap(timers.last)
@@ -1163,6 +1783,230 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     XCTAssertFalse(try storeOwnsDisplayOne())
   }
 
+  /// Rapidly switching desktop wallpapers while previous updates hit transient store races must
+  /// supersede the older retry instead of sharing its failure budget and disabling both modes.
+  @MainActor
+  func testSwitchingWallpapersResetsTransientRetryBudgetAndSupersedesPendingRetry() async throws {
+    var record = scene()
+    record.displayId = 1
+    var failReload = false
+    var reloads = 0
+    let service = LockScreenWallpaperService(prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      selection: LockScreenWallpaperSelection(
+        storeURL: store, journalURL: journal,
+        reload: {
+          reloads += 1
+          if failReload {
+            throw LockScreenWallpaperFailure(
+              message: "The system wallpaper changed during native selection. Please retry; no concurrent changes were overwritten.",
+              reason: .transient)
+          }
+        }),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { [1: "one"][$0] })
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+    try await service.start()
+    service.setEnabled(true)
+    service.setScreenSaverEnabled(true)
+    await waitFor("both modes enabled") { service.isEnabled && service.screenSaverEnabled && !service.isBusy }
+
+    failReload = true
+    for step in 1...(LockScreenWallpaperService.transientRetrySkips.count + 2) {
+      record.propertiesJson = #"{"step":\#(step)}"#
+      let before = reloads
+      service.refresh()
+      await waitFor("switch \(step) transient failure") { !service.isBusy && reloads > before }
+      XCTAssertNil(service.errorMessage, "switch \(step) must not disable lock screen")
+      XCTAssertNil(service.screenSaverError, "switch \(step) must not disable screen saver")
+      XCTAssertTrue(service.isEnabled)
+      XCTAssertTrue(service.screenSaverEnabled)
+    }
+
+    failReload = false
+    let failedRevision = try publishedRevision()
+    try XCTUnwrap(timers.last).fire()
+    await waitFor("final wallpaper settled") { !service.isBusy && (try? self.publishedRevision()) != failedRevision }
+    XCTAssertNil(service.errorMessage)
+    XCTAssertNil(service.screenSaverError)
+    XCTAssertTrue(service.isEnabled)
+    XCTAssertTrue(service.screenSaverEnabled)
+    XCTAssertTrue(try storeOwnsDisplayOne())
+  }
+
+  /// Unrelated snapshot refreshes with the same desired scenes must not bypass transient back-off
+  /// and burn through the retry budget ahead of the monitor's schedule.
+  @MainActor
+  func testUnrelatedRefreshDuringTransientBackoffDoesNotBurnRetryBudget() async throws {
+    var record = scene()
+    record.displayId = 1
+    var failReload = false
+    var reloads = 0
+    let service = LockScreenWallpaperService(prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      selection: LockScreenWallpaperSelection(
+        storeURL: store, journalURL: journal,
+        reload: {
+          reloads += 1
+          if failReload {
+            throw LockScreenWallpaperFailure(message: "agent relaunching", reason: .transient)
+          }
+        }),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { [1: "one"][$0] })
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+    try await service.start()
+    service.setEnabled(true)
+    await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
+    let timer = try XCTUnwrap(timers.last)
+
+    failReload = true
+    record.propertiesJson = #"{"speed":2}"#
+    let initialReloads = reloads
+    service.refresh()
+    await waitFor("first transient failure") { !service.isBusy && reloads == initialReloads + 1 }
+
+    // Unrelated snapshot refreshes while awaiting the monitor's retry must not burn attempts.
+    for _ in 0..<(LockScreenWallpaperService.transientRetrySkips.count + 2) {
+      service.refresh()
+      await waitFor("unrelated refresh settled") { !service.isBusy }
+    }
+    XCTAssertEqual(reloads, initialReloads + 1, "unrelated refreshes must wait for the monitor's back-off")
+    XCTAssertNil(service.errorMessage)
+    XCTAssertTrue(service.isEnabled)
+
+    // The monitor's scheduled retry still runs and recovers once the transient condition clears.
+    failReload = false
+    timer.fire()
+    await waitFor("monitor retry succeeded") { !service.isBusy && reloads == initialReloads + 2 }
+    XCTAssertNil(service.errorMessage)
+    XCTAssertTrue(service.isEnabled)
+    XCTAssertTrue(try storeOwnsDisplayOne())
+  }
+
+  /// An activation that exhausts its immediate store-race attempts wrote nothing, so it is
+  /// retried by the monitor like a committed one. Errors on both rows must not stop that monitor.
+  @MainActor
+  func testFirstActivationRetriesAStoreRaceInsteadOfFailing() async throws {
+    var record = scene()
+    record.displayId = 1
+    var external = fixture()
+    external["Unrelated"] = "WallpaperAgent wrote this"
+    var failScenes = true
+    var races = 0
+    let service = LockScreenWallpaperService(prepareExtension: {}, notifyConfigurationChanged: {},
+      scenes: {
+        if failScenes { throw LockScreenWallpaperFailure(message: "not ready") }
+        return [record]
+      },
+      selection: LockScreenWallpaperSelection(
+        storeURL: store, journalURL: journal, reload: {},
+        persistJournal: { url, data in
+          try LockScreenWallpaperSelection.persistJournalFile(url, data)
+          if races < 3 {
+            races += 1
+            external["Unrelated"] = "WallpaperAgent write \(races)"
+            try self.write(external)
+          }
+        }),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { [1: "one"][$0] })
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+    try await service.start()
+    service.setEnabled(true)
+    service.setScreenSaverEnabled(true)
+    await waitFor("both rows failed") {
+      service.errorMessage != nil && service.screenSaverError != nil && !service.isBusy
+    }
+    failScenes = false
+    service.retry(lockScreen: true)
+    await waitFor("the exhausted immediate attempts") { races == 3 && !service.isBusy }
+    XCTAssertNil(service.errorMessage)
+    XCTAssertNil(service.screenSaverError)
+    XCTAssertFalse(service.isEnabled, "the raced attempt wrote nothing")
+    XCTAssertFalse(try storeOwnsDisplayOne())
+    try XCTUnwrap(timers.last).fire()
+    await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
+    XCTAssertNil(service.errorMessage)
+    XCTAssertTrue(try storeOwnsDisplayOne())
+  }
+
+  /// Turning a committed mode off is not retried: a race there reports and restores at once, so
+  /// the switched-off mode does not stay selected through the back-off.
+  @MainActor
+  func testTurningAModeOffDuringAStoreRaceStillRestoresAtOnce() async throws {
+    var record = scene()
+    record.displayId = 1
+    var raceReload = false
+    let service = LockScreenWallpaperService(prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      selection: LockScreenWallpaperSelection(
+        storeURL: store, journalURL: journal,
+        reload: {
+          if raceReload {
+            raceReload = false
+            throw LockScreenWallpaperFailure(message: "agent relaunching", reason: .transient)
+          }
+        }),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { [1: "one"][$0] })
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+    try await service.start()
+    service.setEnabled(true)
+    service.setScreenSaverEnabled(true)
+    await waitFor("both modes on") { service.isEnabled && service.screenSaverEnabled && !service.isBusy }
+    raceReload = true
+    service.setScreenSaverEnabled(false)
+    await waitFor("the raced switch") { !raceReload && !service.isBusy }
+    XCTAssertNotNil(service.errorMessage)
+    XCTAssertEqual(try selectedProvider("Idle"), "display-one-idle")
+  }
+
+  @MainActor
+  func testDisablingSaverBeforeFirstFrameDoesNotDeferExhaustedStoreRaces() async throws {
+    var record = scene()
+    record.displayId = 1
+    var raceNextWrite = false
+    var races = 0
+    let service = LockScreenWallpaperService(prepareExtension: {}, notifyConfigurationChanged: {},
+      scenes: { [record] },
+      selection: LockScreenWallpaperSelection(
+        storeURL: store, journalURL: journal, reload: {},
+        persistJournal: { url, data in
+          try LockScreenWallpaperSelection.persistJournalFile(url, data)
+          if raceNextWrite {
+            races += 1
+            if races == 3 { raceNextWrite = false }
+            var current = try XCTUnwrap(PropertyListSerialization.propertyList(
+              from: Data(contentsOf: self.store), format: nil) as? [String: Any])
+            current["Unrelated"] = "WallpaperAgent write \(races)"
+            try self.write(current)
+          }
+        }),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { [1: "one"][$0] })
+    try await service.start()
+    service.setEnabled(true)
+    service.setScreenSaverEnabled(true)
+    await waitFor("selection awaiting its first frame") {
+      service.isBusy && (try? self.selectedProvider("Idle")) == LockScreenConfiguration.extensionIdentifier
+    }
+    XCTAssertFalse(service.isEnabled)
+    // New global metadata requires updating the recovery union before the disable writes.
+    var current = try XCTUnwrap(PropertyListSerialization.propertyList(
+      from: Data(contentsOf: store), format: nil) as? [String: Any])
+    current["AllSpacesAndDisplays"] = ["Type": "individual", "Unrelated": "new-metadata"]
+    try write(current)
+    raceNextWrite = true
+    service.setScreenSaverEnabled(false)
+    await waitFor("the raced disable") { races == 3 && !service.isBusy }
+    XCTAssertNotNil(service.errorMessage)
+    XCTAssertEqual(try selectedProvider("Idle"), "display-one-idle")
+    XCTAssertFalse(service.screenSaverEnabled)
+    try await service.shutdown()
+  }
+
   @MainActor
   func testUnchangedMonitorTickDoesNotRepublishAndResolvedUUIDRecovers() async throws {
     var builtIn = scene()
@@ -1185,7 +2029,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
     let manifest = exchange.appendingPathComponent(LockScreenConfiguration.fileName)
@@ -1247,7 +2091,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
         try bytes.write(to: url, options: .atomic)
         publications += 1
       }, contentRevision: { contentRevision })
-    try service.start()
+    try await service.start()
     service.setScreenSaverEnabled(true)
     await waitFor("initial web publication") { !service.isBusy }
     let initial = try publishedConfiguration()
@@ -1285,7 +2129,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     displayUUID: { online.contains($0) ? [1: "one"][$0] : nil })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("lock screen ready") { service.isEnabled && !service.isBusy }
     try setGlobalWallpaperLinked()
@@ -1333,7 +2177,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { [1: "one", 2: "two"][$0] })
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("first publication") {
       service.ownsDesktopProvider && FileManager.default.fileExists(atPath: self.journal.path)
@@ -1384,7 +2228,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor)
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("enabled with published assets") { service.isEnabled }
 
@@ -1421,7 +2265,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor)
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("first publication") { service.isEnabled }
 
@@ -1489,7 +2333,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { _ in "one" })
     service.beforeActivation = { XCTFail("Saver-only selection must not take the desktop") }
-    try service.start()
+    try await service.start()
     service.setScreenSaverEnabled(true)
     await waitFor("idle selection without a readiness responder") { !service.isBusy }
     XCTAssertTrue(service.screenSaverEnabled)
@@ -1515,6 +2359,94 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
   }
 
   @MainActor
+  func testUnrecoverableManualDesktopDoesNotDisableTheScreenSaver() async throws {
+    var native = fixture()
+    let manual = choice(LockScreenConfiguration.extensionIdentifier)
+    native["AllSpacesAndDisplays"] = [String: Any]()
+    native["SystemDefault"] = ["Type": "individual", "Desktop": manual, "Idle": choice("system-idle")]
+    native["Spaces"] = [String: Any]()
+    native["Displays"] = ["one": ["Type": "individual", "Desktop": manual, "Idle": choice("display-idle")]]
+    try write(native)
+    var record = scene()
+    record.displayId = 1
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { _ in "one" })
+    try await service.start()
+    service.setScreenSaverEnabled(true)
+    await waitFor("screen saver selected") { !service.isBusy }
+    service.setEnabled(true)
+    await waitFor("lock-screen failure with retained screen saver") { !service.isBusy }
+
+    XCTAssertFalse(service.isEnabled)
+    XCTAssertNotNil(service.errorMessage)
+    XCTAssertTrue(service.screenSaverEnabled)
+    XCTAssertNil(service.screenSaverError)
+    XCTAssertFalse(try publishedConfiguration().lockScreenEnabled)
+    XCTAssertTrue(try publishedConfiguration().screenSaverEnabled)
+    XCTAssertEqual(try selectedProvider("Desktop"), LockScreenConfiguration.extensionIdentifier)
+    XCTAssertEqual(try selectedProvider("Idle"), LockScreenConfiguration.extensionIdentifier)
+
+    let monitor = try XCTUnwrap(timers.last)
+    monitor.fire()
+    await waitFor("screen saver refresh after desktop failure") { !service.isBusy }
+    XCTAssertTrue(service.screenSaverEnabled)
+    XCTAssertNotNil(service.errorMessage)
+    service.retry(lockScreen: true)
+    await waitFor("explicit retry keeps screen saver") { !service.isBusy }
+    XCTAssertTrue(service.screenSaverEnabled)
+    XCTAssertNotNil(service.errorMessage)
+
+    service.setScreenSaverEnabled(false)
+    await waitFor("screen saver restored") { !service.isBusy }
+    XCTAssertEqual(try selectedProvider("Idle"), "display-idle")
+    XCTAssertEqual(try selectedProvider("Desktop"), LockScreenConfiguration.extensionIdentifier)
+  }
+
+  @MainActor
+  func testSavedNativeModesActivateAfterRecoveringAnOrphanedDesktop() async throws {
+    let picture = root.appendingPathComponent("system.heic")
+    try Data("system picture".utf8).write(to: picture)
+    let orphan: [String: Any] = ["Content": ["Choices": [[
+      "Provider": LockScreenConfiguration.extensionIdentifier,
+      "Configuration": Data("current:old-process".utf8),
+    ]]]]
+    let original: [String: Any] = ["SystemDefault": ["Type": "individual",
+      "Desktop": orphan, "Idle": choice("system-idle")], "Spaces": [String: Any](),
+      "Displays": ["one": ["Type": "individual", "Desktop": orphan, "Idle": choice("display-idle")]]]
+    try write(original)
+    defaults.set(true, forKey: preference)
+    defaults.set(true, forKey: "WallpaperMachineUseWallpaperAsScreenSaver")
+    var record = scene()
+    record.displayId = 1
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      selection: LockScreenWallpaperSelection(
+        storeURL: store, journalURL: journal, reload: {}, systemDefaultPicture: picture),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { _ in "one" })
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+    try await service.start()
+    XCTAssertEqual(try selectedProvider("Desktop"), "com.apple.wallpaper.choice.image")
+    let recovered = try PropertyListSerialization.propertyList(from: Data(contentsOf: store), format: nil) as? NSDictionary
+
+    service.refresh()
+    await waitFor("saved modes activate after orphan recovery") { !service.isBusy }
+    XCTAssertTrue(service.isEnabled)
+    XCTAssertTrue(service.screenSaverEnabled)
+    XCTAssertNil(service.errorMessage)
+    XCTAssertNil(service.screenSaverError)
+    XCTAssertTrue(service.ownsDesktopProvider)
+
+    try await service.shutdown()
+    XCTAssertEqual(try PropertyListSerialization.propertyList(from: Data(contentsOf: store), format: nil) as? NSDictionary,
+      recovered)
+  }
+
+  @MainActor
   func testSystemDefaultLinkedWallpaperActivatesBothModesAndRestoresOnShutdown() async throws {
     for saverOnly in [false, true] {
       var record = scene()
@@ -1531,7 +2463,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
         exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
         displayUUID: { _ in "one" })
       let responder = readinessResponder()
-      try service.start()
+      try await service.start()
       service.setScreenSaverEnabled(true)
       if !saverOnly { service.setEnabled(true) }
       await waitFor("native default wallpaper activation") { !service.isBusy }
@@ -1563,7 +2495,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
       displayUUID: { _ in online ? "one" : nil })
       let responder = readinessResponder()
-      try service.start()
+      try await service.start()
       service.setScreenSaverEnabled(true)
       await waitFor("saver selected") { !service.isBusy }
       service.setEnabled(true)
@@ -1625,7 +2557,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { _ in "one" })
-    try service.start()
+    try await service.start()
     service.setScreenSaverEnabled(true)
     await waitFor("web saver selected") { !service.isBusy }
     XCTAssertTrue(service.screenSaverEnabled)
@@ -1669,7 +2601,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       displayUUID: { _ in "one" })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     service.setScreenSaverEnabled(true)
     await waitFor("web lock screen and saver") {
@@ -1707,7 +2639,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { _ in "one" })
-    try service.start()
+    try await service.start()
     service.setScreenSaverEnabled(true)
     await waitFor("rejected web entry") { !service.isBusy }
     XCTAssertFalse(service.screenSaverEnabled)
@@ -1724,7 +2656,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { _ in "one" })
-    try service.start()
+    try await service.start()
     service.setScreenSaverEnabled(true)
     await waitFor("saver selected") { !service.isBusy }
     XCTAssertTrue(service.screenSaverEnabled)
@@ -1749,7 +2681,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { _ in "one" })
-    try service.start()
+    try await service.start()
     service.setScreenSaverEnabled(true)
     await waitFor("saver selected") { !service.isBusy }
     service.setEnabled(true)
@@ -1786,7 +2718,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { _ in "one" }, runningExtensionBundles: { [] }, readinessTimeout: 0.2)
     service.afterDeactivation = { desktopReturned = true }
-    try service.start()
+    try await service.start()
     service.refresh()
     await waitFor("restored lock activation timeout") { !service.isBusy }
     XCTAssertTrue(service.isRequested)
@@ -1824,7 +2756,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     XCTAssertNil(service.screenSaverError)
 
     answerLock = true
-    service.refresh(retryingLockScreen: true)
+    service.retry(lockScreen: true)
     await waitFor("explicit lock retry") { !service.isBusy }
     XCTAssertTrue(service.isEnabled)
     XCTAssertTrue(service.screenSaverEnabled)
@@ -1851,7 +2783,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { _ in online ? "one" : nil }, runningExtensionBundles: { [] },
     readinessTimeout: 0.2)
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     service.setScreenSaverEnabled(true)
     await waitFor("lock timeout retaining saver") { !service.isBusy }
@@ -1860,7 +2792,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     let retained = try publishedConfiguration()
 
     online = false
-    service.refresh(retryingLockScreen: true)
+    service.retry(lockScreen: true)
     await waitFor("lock retry waiting for display identity") { !service.isBusy }
     XCTAssertEqual(try publishedConfiguration(), retained)
     XCTAssertFalse(service.isEnabled)
@@ -1907,7 +2839,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { _ in "one" }, expectedExtensionBundle: bundle,
     runningExtensionBundles: { [] }, readinessTimeout: 0.2)
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     service.setScreenSaverEnabled(true)
     await waitFor("shared extension rejection") { !service.isBusy }
@@ -1938,7 +2870,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { _ in "one" }, runningExtensionBundles: { [] }, readinessTimeout: 0)
-    try service.start()
+    try await service.start()
     service.setScreenSaverEnabled(true)
     await waitFor("initial saver selection") { !service.isBusy }
     service.setEnabled(true)
@@ -1996,7 +2928,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       }
       try data.write(to: url, options: .atomic)
     }, runningExtensionBundles: { [] }, readinessTimeout: 0)
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     service.setScreenSaverEnabled(true)
     await waitFor("failed saver-only fallback") { !service.isBusy }
@@ -2031,7 +2963,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       displayUUID: { _ in "one" })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("\(type) published") { service.isEnabled && !service.isBusy }
     let published = try XCTUnwrap(publishedConfiguration().scenes.first)
@@ -2148,7 +3080,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("first publication") { service.isEnabled && !service.isBusy }
     let first = try publishedConfiguration()
@@ -2395,7 +3327,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     XCTAssertNotNil(service.errorMessage)
     XCTAssertFalse(service.canRefreshAutomatically)
     XCTAssertEqual(try selectedProvider("Desktop"), "display-one-desktop")
-    service.refresh(retryingLockScreen: true)
+    service.retry(lockScreen: true)
     await waitFor("explicit retry") { !service.isBusy }
     XCTAssertEqual(preparations, 4, "An explicit retry allows one new recovery attempt")
     XCTAssertFalse(service.isEnabled)
@@ -2433,7 +3365,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       events.append("enable")
       off = false
     }, scenes: { [record] })
-    try service.start()
+    try await service.start()
     let monitor = try XCTUnwrap(timers.first)
     monitor.fire()
     await waitFor("activation stopped by the switched-off renderer") { !service.isBusy }
@@ -2475,7 +3407,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       enables += 1
       if stubborn { throw self.switchedOff("the renderer stayed switched off") }
     }, scenes: { [record] })
-    try service.start()
+    try await service.start()
     service.setScreenSaverEnabled(true)
     await waitFor("activation stopped") { !service.isBusy }
     XCTAssertEqual(service.screenSaverError, "the renderer is switched off")
@@ -2643,7 +3575,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     runningExtensionBundles: { XCTFail("Should fail before the timeout"); return [] })
     var handedBack = false
     service.afterDeactivation = { handedBack = true }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("configuration failure rollback", timeout: 3) { !service.isBusy }
     XCTAssertTrue(loadFailed)
@@ -2670,7 +3602,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { _ in "one" }, expectedExtensionBundle: bundle)
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("diagnostic") {
       FileManager.default.fileExists(atPath: self.exchange.appendingPathComponent(LockScreenExtensionStatus.fileName).path)
@@ -2721,7 +3653,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
     exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
     displayUUID: { _ in "one" }, expectedExtensionBundle: bundle)
-    try service.start()
+    try await service.start()
     service.setScreenSaverEnabled(true)
     await waitFor("saver selection") { !service.isBusy }
     XCTAssertTrue(service.screenSaverEnabled)
@@ -2806,7 +3738,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("first publication") { service.isEnabled && !service.isBusy }
     let first = try publishedConfiguration()
@@ -2836,7 +3768,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       displayUUID: { _ in "one" })
     let responder = readinessResponder()
     defer { responder.cancel() }
-    try service.start()
+    try await service.start()
     service.setEnabled(true)
     await waitFor("\(type) published") { service.isEnabled && !service.isBusy }
     let published = try XCTUnwrap(publishedConfiguration().scenes.first)
@@ -2893,5 +3825,267 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       type: "video", file: "../escape.mp4", makeFile: false)
     XCTAssertEqual(outside.plainVideo, true)
     XCTAssertNil(outside.nativeVideoFile)
+  }
+
+  /// Scenes and web pages publish the current effective render scale (carrying battery/Low Power/heat
+  /// reductions) and web pages publish the resolved lowercase BCP-47 language; plain videos omit both.
+  /// Changing effective render scale or language republishes a new configuration revision.
+  @MainActor
+  func testPublishedScenesCarryEffectiveRenderScaleAndWebLanguageAndRepublishOnChange() async throws {
+    try Data(#"{"type":"scene","title":"t","file":"scene.pkg"}"#.utf8).write(
+      to: project.appendingPathComponent("project.json"))
+    var record = scene()
+    record.displayId = 1
+    var currentScale = 0.75
+    var currentLanguage = "zh-Hans"
+    var contentRev: UInt64 = 0
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { _ in "one" },
+      contentRevision: { contentRev },
+      renderScale: { currentScale },
+      language: { currentLanguage })
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+    try await service.start()
+    service.setEnabled(true)
+    await waitFor("scene with render scale published") { service.isEnabled && !service.isBusy }
+    let firstConfig = try publishedConfiguration()
+    let firstScene = try XCTUnwrap(firstConfig.scenes.first)
+    XCTAssertEqual(firstScene.renderScale, 0.75)
+    XCTAssertEqual(firstScene.effectiveRenderScale, 0.75)
+    XCTAssertNil(firstScene.language, "scenes carry no web language key")
+
+    // Effective render scale drops under thermal/battery reduction (clamped to 0.25...1.0).
+    currentScale = 0.1
+    service.refresh()
+    await waitFor("updated render scale published") {
+      !service.isBusy && (try? self.publishedConfiguration().revision) != firstConfig.revision
+    }
+    let loweredScene = try XCTUnwrap(try publishedConfiguration().scenes.first)
+    XCTAssertEqual(loweredScene.renderScale, 0.25)
+    XCTAssertEqual(loweredScene.effectiveRenderScale, 0.25)
+
+    // Web wallpaper carries both effective render scale and normalized app language.
+    try Data(#"{"type":"web","title":"t","file":"index.html"}"#.utf8).write(
+      to: project.appendingPathComponent("project.json"))
+    try Data("<html></html>".utf8).write(to: project.appendingPathComponent("index.html"))
+    contentRev += 1
+    currentScale = 0.5
+    service.refresh()
+    await waitFor("web scene published") {
+      !service.isBusy && (try? self.publishedConfiguration().scenes.first?.webEntryFile) == "index.html"
+    }
+    let webConfig = try publishedConfiguration()
+    let webScene = try XCTUnwrap(webConfig.scenes.first)
+    XCTAssertEqual(webScene.renderScale, 0.5)
+    XCTAssertEqual(webScene.language, "zh-cn")
+
+    // Changing app language republishes web configuration with the new normalized tag.
+    currentLanguage = "ja"
+    service.refresh()
+    await waitFor("updated web language published") {
+      !service.isBusy && (try? self.publishedConfiguration().revision) != webConfig.revision
+    }
+    XCTAssertEqual(try publishedConfiguration().scenes.first?.language, "ja-jp")
+
+    // Plain video omits renderScale and language.
+    try Data(#"{"type":"video","title":"t","file":"a.mp4"}"#.utf8).write(
+      to: project.appendingPathComponent("project.json"))
+    contentRev += 1
+    service.refresh()
+    await waitFor("video scene published") {
+      !service.isBusy && (try? self.publishedConfiguration().scenes.first?.plainVideo) == true
+    }
+    let videoScene = try XCTUnwrap(try publishedConfiguration().scenes.first)
+    XCTAssertNil(videoScene.renderScale)
+    XCTAssertNil(videoScene.language)
+    try await service.shutdown()
+  }
+
+  /// Reproduces #343 Part A: a transient placeholder display that vanished can leave revisioned
+  /// extension entries across multiple Spaces in `Index.plist` with no entry in the live journal.
+  /// Shutdown must recover those orphans so desktop poster restoration succeeds instead of failing
+  /// with `.nativeProviderPending`.
+  @MainActor
+  func testShutdownRecoversOrphanedVanishedDisplaySpaceEntriesBeforeDesktopRestoration() async throws {
+    let posters = root.appendingPathComponent("Posters", isDirectory: true)
+    let originalPicture = root.appendingPathComponent("user-wallpaper.png")
+    try Data("original".utf8).write(to: originalPicture)
+
+    var record = scene()
+    record.displayId = 1
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { _ in "one" })
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+
+    try await service.start()
+
+    // Install a desktop poster before lock-screen activation, matching a real session.
+    let target = DesktopPictureTarget(display: "1", space: "space-a")
+    let workspace = StoreBackedDesktopWorkspace(
+      storeURL: store,
+      pictures: [target: DesktopPicture(url: originalPicture, scaling: 0, allowClipping: false, fill: [0, 0, 0, 1])])
+    let ledger = try DesktopWallpaperLedger(folder: posters, workspace: workspace)
+    try await ledger.apply(image: Data("poster-frame".utf8), target: target)
+    let sync = try DesktopWallpaperSync(
+      folder: posters, workspace: workspace, surfaces: { [] }, frameCenter: NotificationCenter(),
+      settleDelays: [])
+    XCTAssertTrue(DesktopWallpaperLedger.needsRecovery(in: posters))
+
+    service.setEnabled(true)
+    await waitFor("lock screen active on external display") { service.isEnabled && !service.isBusy }
+
+    // Inject orphaned revisioned Desktop entries for a vanished placeholder display across 8 Spaces
+    // that is absent from both the live journal and archive.
+    var mutated = try XCTUnwrap(
+      PropertyListSerialization.propertyList(from: Data(contentsOf: store), format: nil) as? [String: Any])
+    var spaces = try XCTUnwrap(mutated["Spaces"] as? [String: Any])
+    let orphan: [String: Any] = [
+      "Content": [
+        "Choices": [[
+          "Provider": LockScreenConfiguration.extensionIdentifier,
+          "Configuration": Data("current:vanished-placeholder-rev".utf8),
+          "Files": [String](),
+        ]],
+        "Shuffle": "$null",
+      ],
+      "LastSet": Date(timeIntervalSince1970: 2),
+    ]
+    for index in 1...8 {
+      let spaceID = "space-\(index)"
+      var space = (spaces[spaceID] as? [String: Any]) ?? [
+        "Default": node("aerial-\(index)"),
+        "Displays": [String: Any](),
+      ]
+      var spaceDisplays = (space["Displays"] as? [String: Any]) ?? [:]
+      spaceDisplays["vanished-placeholder-4"] = [
+        "Type": "individual",
+        "Desktop": orphan,
+        "Idle": choice("aerial-idle-\(index)"),
+      ]
+      space["Displays"] = spaceDisplays
+      spaces[spaceID] = space
+    }
+    mutated["Spaces"] = spaces
+    try write(mutated)
+
+    // Quit must clean up the vanished display's orphaned entries so desktop restoration succeeds.
+    try await service.shutdown {
+      try await sync.restoreForTermination(wait: {})
+    }
+
+    let restoredBytes = try Data(contentsOf: store)
+    XCTAssertFalse(try DesktopWallpaperStoreRestoration.containsNativeDesktop(in: restoredBytes))
+    let restoredRoot = try XCTUnwrap(
+      PropertyListSerialization.propertyList(from: restoredBytes, format: nil) as? [String: Any])
+    let restoredSpaces = try XCTUnwrap(restoredRoot["Spaces"] as? [String: [String: Any]])
+    for index in 1...8 {
+      let displays = try XCTUnwrap(restoredSpaces["space-\(index)"]?["Displays"] as? [String: [String: Any]])
+      let vanished = try XCTUnwrap(displays["vanished-placeholder-4"])
+      let desktopChoices = ((vanished["Desktop"] as? [String: Any])?["Content"] as? [String: Any])?["Choices"]
+        as? [[String: Any]]
+      XCTAssertEqual(desktopChoices?.first?["Provider"] as? String, "aerial-\(index)-desktop")
+    }
+    XCTAssertEqual(workspace.pictures[target]?.url, originalPicture)
+    XCTAssertFalse(DesktopWallpaperLedger.needsRecovery(in: posters))
+  }
+
+  /// Disabling Animate lock screen while keeping the screen saver on hands the desktop back to
+  /// poster sync; any orphaned revisioned Desktop selections from a vanished display must be
+  /// recovered so poster sync does not keep failing with `.nativeProviderPending`.
+  @MainActor
+  func testDisablingLockScreenWhileScreenSaverStaysOnRecoversOrphanedDesktopEntries() async throws {
+    var record = scene()
+    record.displayId = 1
+    let service = LockScreenWallpaperService(
+      prepareExtension: {}, notifyConfigurationChanged: {}, scenes: { [record] },
+      selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
+      exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
+      displayUUID: { _ in "one" })
+    let responder = readinessResponder()
+    defer { responder.cancel() }
+
+    try await service.start()
+    service.setEnabled(true)
+    service.setScreenSaverEnabled(true)
+    await waitFor("both native modes active") { service.isEnabled && service.screenSaverEnabled && !service.isBusy }
+
+    var mutated = try XCTUnwrap(
+      PropertyListSerialization.propertyList(from: Data(contentsOf: store), format: nil) as? [String: Any])
+    var spaces = try XCTUnwrap(mutated["Spaces"] as? [String: Any])
+    let orphan: [String: Any] = [
+      "Content": [
+        "Choices": [[
+          "Provider": LockScreenConfiguration.extensionIdentifier,
+          "Configuration": Data("current:vanished-placeholder-rev".utf8),
+          "Files": [String](),
+        ]],
+        "Shuffle": "$null",
+      ],
+      "LastSet": Date(timeIntervalSince1970: 2),
+    ]
+    var space = try XCTUnwrap(spaces["space-a"] as? [String: Any])
+    var spaceDisplays = try XCTUnwrap(space["Displays"] as? [String: Any])
+    spaceDisplays["vanished-placeholder-4"] = [
+      "Type": "individual",
+      "Desktop": orphan,
+      "Idle": choice("vanished-idle"),
+    ]
+    space["Displays"] = spaceDisplays
+    spaces["space-a"] = space
+    mutated["Spaces"] = spaces
+    try write(mutated)
+
+    service.setEnabled(false)
+    await waitFor("lock screen disabled with screen saver retained") { !service.isBusy && !service.isEnabled }
+
+    XCTAssertTrue(service.screenSaverEnabled)
+    XCTAssertEqual(try selectedProvider("Idle"), LockScreenConfiguration.extensionIdentifier)
+    XCTAssertEqual(try selectedProvider("Desktop"), "display-one-desktop")
+    XCTAssertFalse(
+      try DesktopWallpaperStoreRestoration.containsNativeDesktop(in: Data(contentsOf: store)),
+      "Handing the desktop back must leave no orphaned revisioned Desktop entry behind")
+    try await service.shutdown()
+  }
+}
+
+@MainActor
+private final class StoreBackedDesktopWorkspace: DesktopPictureWorkspace {
+  let storeURL: URL
+  var pictures: [DesktopPictureTarget: DesktopPicture]
+
+  init(storeURL: URL, pictures: [DesktopPictureTarget: DesktopPicture]) {
+    self.storeURL = storeURL
+    self.pictures = pictures
+  }
+
+  func targets() -> [DesktopPictureTarget] {
+    pictures.keys.sorted { ($0.display + ($0.space ?? "")) < ($1.display + ($1.space ?? "")) }
+  }
+
+  func currentPicture(target: DesktopPictureTarget) -> DesktopPicture? { pictures[target] }
+
+  func setPicture(_ picture: DesktopPicture, target: DesktopPictureTarget) async throws {
+    pictures[target] = picture
+  }
+
+  func referencedPictureURLs(targets: [DesktopPictureTarget]) -> Set<URL> {
+    Set(pictures.values.map(\.url))
+  }
+
+  func storeContents() throws -> Data? {
+    guard FileManager.default.fileExists(atPath: storeURL.path) else { return nil }
+    return try Data(contentsOf: storeURL)
+  }
+
+  func replaceStore(_ data: Data, expected: Data) throws {
+    try data.write(to: storeURL, options: .atomic)
   }
 }

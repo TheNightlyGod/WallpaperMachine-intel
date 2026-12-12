@@ -24,7 +24,7 @@ use objc2_foundation::NSPoint;
 pub use snapshot::EngineSnapshotPublisher;
 
 use crate::{
-    DisplayDesc, DisplayIdentity, EngineError,
+    DisplayDesc, DisplayIdentity, EngineError, RendererSwitch,
     display::{
         callback::{DisplayChangeRegistration, DisplayRefreshTarget},
         state::DisplayStateModel,
@@ -34,7 +34,7 @@ use crate::{
         AudioCaptureError, AudioFrameConsumer, AudioResponseBlock, AudioResponseResampler,
         AudioVolume, InterleavedStereoF32, MonoPcmF32,
     },
-    owe::backend::{AudioSpectrum128, OweBackend},
+    owe::backend::{AudioSpectrum128, AudioSpectrumFull, OweBackend},
     project::{ScalingMode, SceneDesc, SceneFraming, SceneHandle, SceneResult, SerdeValudeExt},
     window::{MouseButtonEdges, MouseButtonTracker, MouseButtons, NormalizedMousePosition},
 };
@@ -61,6 +61,7 @@ pub struct DisplaySnapshotEntry {
 pub struct SceneWindowEntry {
     pub display_id: u32,
     pub handle: SceneHandle,
+    pub load_id: u64,
     /// The descriptor the scene runs.
     pub desc: SceneDesc,
     /// The window server's number for the scene's window; `None` without one.
@@ -76,6 +77,7 @@ impl SceneWindowEntry {
         Self {
             display_id: runtime.display_id(),
             handle,
+            load_id: runtime.load_id(),
             desc: runtime.desc.clone(),
             window_number: runtime.window_number(),
             parked,
@@ -702,74 +704,18 @@ impl WallpaperEngine {
         self.backend.set_counters_enabled(enabled)
     }
 
-    /// Turns scene render optimisation on or off for the renderer process.
-    ///
-    /// On by default. It reuses the previous frame's pixels for render targets
-    /// whose inputs have not changed and removes copy passes proven redundant;
-    /// it does not change resolution, frame rate or animation timing.
+    /// Turns one of the renderer's process-wide switches on or off, for every
+    /// scene. Each [`RendererSwitch`] says what it changes.
     ///
     /// # Errors
     ///
     /// Returns an error if the renderer rejects the call.
-    pub fn set_scene_optimization_enabled(&self, enabled: bool) -> Result<(), EngineError> {
-        self.backend.set_scene_optimization_enabled(enabled)
-    }
-
-    /// Turns whole-scene on-demand updating on or off for every scene.
-    ///
-    /// A scene that can be shown to have nothing advancing on its own stops
-    /// its frame clock entirely and waits for an event. This is not a frame
-    /// rate setting: a scene that cannot be shown to be still keeps its
-    /// existing cadence, at full quality.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the renderer rejects the call.
-    pub fn set_scene_on_demand_enabled(&self, enabled: bool) -> Result<(), EngineError> {
-        self.backend.set_scene_on_demand_enabled(enabled)
-    }
-
-    /// Turns direct NV12 plane sampling on or off inside native Metal scenes.
-    ///
-    /// Off by default. A material whose shader could be translated to sample
-    /// the decoder's planes then does so and produces no full-frame colour
-    /// conversion. It is a selection between two programs that were both
-    /// compiled with the scene's graph, never a reason to change backend.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the renderer rejects the call.
-    pub fn set_scene_video_plane_sampling_enabled(&self, enabled: bool) -> Result<(), EngineError> {
-        self.backend.set_scene_video_plane_sampling_enabled(enabled)
-    }
-
-    /// Turns SDR display framing on or off inside native Metal scenes.
-    ///
-    /// Off by default. An SDR scene at Display resolution whose canvas
-    /// overhangs the display (Fill, or original size, crops it) then draws
-    /// only the part the display shows instead of the whole layout cropped.
-    /// It is not byte-identical to drawing the whole layout. A running scene
-    /// takes the change at its next frame, sizing its targets again in place;
-    /// nothing is rebuilt. `WALLPAPER_MACHINE_SDR_FRAMING` overrides it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the renderer rejects the call.
-    pub fn set_scene_display_framing_enabled(&self, enabled: bool) -> Result<(), EngineError> {
-        self.backend.set_scene_display_framing_enabled(enabled)
-    }
-
-    /// Brings a scene drawn below full resolution back to full size with
-    /// MetalFX instead of a bilinear stretch, for every scene.
-    ///
-    /// Off by default. Nothing changes at render scale 1. A scene picks it up
-    /// at its next presented frame; nothing is rebuilt.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the renderer rejects the call.
-    pub fn set_metalfx_upscaling_enabled(&self, enabled: bool) -> Result<(), EngineError> {
-        self.backend.set_metalfx_upscaling_enabled(enabled)
+    pub fn set_renderer_switch(
+        &self,
+        switch: RendererSwitch,
+        enabled: bool,
+    ) -> Result<(), EngineError> {
+        self.backend.set_renderer_switch(switch, enabled)
     }
 
     /// Chooses how many pixels a 2D scene is rasterized with: the canvas it
@@ -814,6 +760,30 @@ impl WallpaperEngine {
     /// Returns an error if the renderer rejects the call.
     pub fn current_audio_spectrum(&self) -> Result<Option<AudioSpectrum128>, EngineError> {
         self.backend.current_audio_spectrum()
+    }
+
+    /// Updates the process-wide 30 Hz audio-response FFT tuning atomics
+    /// (sensitivity, noise floor dB, and exponential smoothing) without
+    /// restarting audio capture or any scene.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the renderer rejects the call.
+    pub fn set_audio_response_tuning(
+        &self,
+        tuning: crate::AudioResponseTuning,
+    ) -> Result<(), EngineError> {
+        self.backend.set_audio_response_tuning(tuning)
+    }
+
+    /// Latest full-resolution (224-band, unclamped) system-audio spectrum, or
+    /// `None` when no analysis has run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the renderer rejects the call.
+    pub fn current_audio_spectrum_full(&self) -> Result<Option<AudioSpectrumFull>, EngineError> {
+        self.backend.current_audio_spectrum_full()
     }
 
     /// Reads renderer work counters for every open scene, plus the process-wide
@@ -1766,10 +1736,10 @@ mod tests {
             let token = actor.state.display_records[0].runtime.as_ref().unwrap().renderer_instance();
             let mut unusable = desc.display.clone();
             unusable.width = 0;
-            actor.apply_display_report(unusable.clone(), vec![unusable]).unwrap();
+            actor.apply_display_report(Ok(crate::display::plan_refresh(unusable.clone(), vec![unusable]))).unwrap();
             assert_eq!(actor.state.display_records[0].model.live_display.as_ref(), Some(&desc.display));
             assert!(Arc::ptr_eq(&token, &actor.state.display_records[0].runtime.as_ref().unwrap().renderer_instance()));
-            actor.apply_display_report(desc.display.clone(), vec![desc.display.clone()]).unwrap();
+            actor.apply_display_report(Ok(crate::display::plan_refresh(desc.display.clone(), vec![desc.display.clone()]))).unwrap();
             assert_eq!(actor.state.display_records[0].handle, Some(handle));
             assert!(Arc::ptr_eq(&token, &actor.state.display_records[0].runtime.as_ref().unwrap().renderer_instance()));
         });
@@ -1782,10 +1752,10 @@ mod tests {
         let mut secondary = DisplayDesc::new(203, 1800, -71, 2192, 0, 2.0);
         secondary.identity.uuid = Some("physical-secondary".into());
         let mut actor = make_actor(EngineState::default());
-        actor.apply_display_report(primary.clone(), vec![primary.clone(), secondary.clone()]).unwrap();
+        actor.apply_display_report(Ok(crate::display::plan_refresh(primary.clone(), vec![primary.clone(), secondary.clone()]))).unwrap();
         assert_eq!(actor.state.snapshot().displays.iter().map(|e| e.desc.display_id).collect::<Vec<_>>(), vec![87]);
         secondary.height = 1232;
-        actor.apply_display_report(primary.clone(), vec![primary, secondary.clone()]).unwrap();
+        actor.apply_display_report(Ok(crate::display::plan_refresh(primary.clone(), vec![primary, secondary.clone()]))).unwrap();
         let entries = actor.state.snapshot().displays;
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].desc, secondary);

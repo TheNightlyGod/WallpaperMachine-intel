@@ -11,6 +11,8 @@ pub(crate) mod operation_contract_test_support;
 #[cfg(test)]
 mod operation_contract_tests;
 #[cfg(test)]
+mod scene_control_tests;
+#[cfg(test)]
 mod small_library_contract_tests;
 mod types;
 
@@ -20,18 +22,20 @@ use std::{
     time::Duration,
 };
 
+pub(crate) use error::engine_error;
 pub use error::{BridgeError, BridgeErrorKind};
 use first_frame_handoff::FirstFrameHandoff;
 pub(crate) use first_frame_handoff::{FirstFrameDelivery, FirstFrameTarget};
 use futures_util::Future;
 pub use types::{
-    BridgeAppSnapshot, BridgeAudioSpectrum, BridgeComboOption, BridgeDirectoryMode,
+    BridgeAppSnapshot, BridgeAudioSpectrum, BridgeAudioSpectrumFull, BridgeComboOption,
+    BridgeDirectoryMode,
     BridgeDisplayConfigRow, BridgeDisplayMode, BridgeDisplayMutationBundle,
     BridgeDisplaySettingsRow, BridgeEngineOptionEdit, BridgeEngineOptionId, BridgeEngineOptionRow,
     BridgeEngineOptionValues, BridgeRgb, BridgeEngineOptions, BridgeFileFilter, BridgeFraming,
     BridgeLibraryScanStatus, BridgeLibrarySnapshot,
     BridgeLockScreenScene, BridgeLogLevel, BridgeLogStatus, BridgeMonitorInfoRow, BridgeWallpaperPreview,
-    BridgeNativeVideoWallpaper, BridgeMediaSnapshot,
+    BridgeNativeVideoWallpaper, BridgeMediaSnapshot, BridgeSystemMediaScene,
     BridgeMonitorInformationSnapshot, BridgePlaybackState, BridgeBatteryMode, BridgePropertyDescriptor,
     BridgePropertyEdit, BridgePropertyKind, BridgePropertyValue, BridgeQualityThrottleCause,
     BridgeRendererCountersReport,
@@ -64,8 +68,7 @@ impl From<BridgeBatteryMode> for crate::config::BatteryModeCfg {
     }
 }
 use wallpaper_core::{
-    DisplaySelector, FirstFrameCallback, WallpaperAssignment, WallpaperEngine,
-    media::audio::AudioVolume,
+    DisplaySelector, FirstFrameCallback, RendererSwitch, WallpaperAssignment, WallpaperEngine,
     project::{ScalingMode, SceneHandle, SceneResult},
 };
 
@@ -84,33 +87,35 @@ use crate::{
         messages::{
             ApplyWallpaperOptions, Bootstrap, CancelWallpaperOptions, ClearShaderCache,
             EditEngineOption, EditProperty, EjectWallpaperFromDisplay, GetAllSnapshots, GetAppSnapshot,
-            GetLibrarySnapshot, GetLockScreenScenes, GetWallpaperPreview, GetMonitorInformationSnapshot,
+            GetLibrarySnapshot, GetLockScreenScenes, GetNativeWallpaperScenes, GetWallpaperPreview, GetMonitorInformationSnapshot,
             GetSceneProbeRequest, GetSettingsSnapshot, GetWallpaperOptionsSnapshot, GetWebWallpapers,
             GetNativeVideoWallpapers, PollMousePosition, RendererCounters,
             RefreshDisplays, RefreshLibrary, ReleaseHeldWallpaper, RestoreAllEngineOptionDefaults,
             RestoreAllPropertyDefaults, RestoreEngineOptionDefault, RestorePropertyDefault,
             SelectWallpaper,
-            SetAudioResponseEnabled, SetDisplayConfigEnabled, SetDisplayEnabled, SetDisplayMode,
+            SetAudioResponseEnabled, SetAudioResponseTargetApp, SetAudioResponseTuning,
+            SetDisplayConfigEnabled, SetDisplayEnabled, SetDisplayMode,
+            SetDisplayVolume, SetDisplayMuted,
             PreviewDisplayPosition, PreviewWallpaperProperties, SetDisplayPosition,
             SetDisplayParkedWallpapers, SetDisplayPresentationSuspended,
             SetFilter, SetGlobalPlayback, SetLaunchAtLogin, SetMirrorMuted, SetMirrorScalingFactor,
             SetMirrorScalingMode, SetMirrorTarget, SetMirrorTargetFps, SetMirrorVolume, SetMuted,
             SetAudioGain, SetAudioSuppressed, SetBatteryMode, SetBatteryQualityProfile,
             SetFrameRateCap, SetLabelLanguages, SetMediaIntegrationEnabled,
-            SetMetalFxUpscalingEnabled, SetPresentationUnloaded, SetPresentationSuspended,
+            SetPresentationUnloaded, SetPresentationSuspended,
             SetPropertyPath,
             SetQualityThrottle, SetRenderScale,
             SetVerboseLogging,
-            SetRendererCountersEnabled, SetScalingFactor, SetScalingMode,
-            SetSceneOnDemandEnabled, SetSceneOptimizationEnabled, SetSceneQuality,
-            SetSceneDisplayFramingEnabled, SetSceneResolution, SetSceneVideoPlaneSamplingEnabled,
+            SetRendererCountersEnabled, SetRendererSwitch, SetScalingFactor, SetScalingMode,
+            SetSceneQuality, SetSceneResolution,
             SetTargetFps, SetVolume,
+            SetLockScreenAudioDemand, SetWallpaperRenderScale, SetWallpaperSceneQuality,
             SetWebAudioSubscribed, Shutdown,
         },
         state::BridgeActorState,
     },
-    config::{ConfigStore, SceneResolutionCfg},
-    engine::{EngineFacade, LoadJournal, RealEngineFacade},
+    config::{AppConfig, ConfigStore, RendererSwitchConfig, SceneResolutionCfg},
+    engine::{EngineFacade, LoadJournal, RealEngineFacade, SceneControl},
     media::SystemMediaStore,
     paths::BridgePaths,
     power::PowerWatcher,
@@ -281,45 +286,7 @@ impl<E: crate::engine::EngineFacade> BridgeBuilder<E> {
 
         let config = &state.app_config;
         crate::logging::ApplicationLogger::set_verbose(config.diagnostics.verbose_logging);
-        log::info!("Requested render scale: {}", config.quality.render_scale);
-        log::info!("Requested battery mode: {:?}", config.power.on_battery);
-        log::info!(
-            "Requested battery profile: target FPS {}, render scale {}",
-            config.quality.battery.target_fps,
-            config.quality.battery.render_scale,
-        );
-        match config.quality.frame_rate_cap {
-            Some(cap) => log::info!("Requested frame-rate cap: {}", cap),
-            None => log::info!("Requested frame-rate cap: no cap"),
-        }
-        log::info!(
-            "Requested scene optimization: {}",
-            config.quality.scene_optimization_enabled,
-        );
-        log::info!(
-            "Requested on-demand rendering: {}",
-            config.quality.scene_on_demand_enabled,
-        );
-        log::info!(
-            "Requested scene resolution: {:?}",
-            config.quality.scene_resolution,
-        );
-        log::info!(
-            "Requested scene quality: {}",
-            config.quality.scene.to_scene().key(),
-        );
-        log::info!(
-            "Requested video-plane sampling: {}",
-            config.experimental.scene_video_plane_sampling,
-        );
-        log::info!(
-            "Requested SDR display framing: {}",
-            config.experimental.scene_display_framing,
-        );
-        log::info!(
-            "Requested MetalFX upscaling: {}",
-            config.quality.metalfx_upscaling_enabled,
-        );
+        log_requested_settings(config);
 
         let engine = ArcEngineFacade::new(engine);
         let pointer_control = std::sync::Arc::new(MousePollingControl::new());
@@ -397,15 +364,58 @@ impl<E: crate::engine::EngineFacade> BridgeBuilder<E> {
     }
 }
 
+/// Logs what the saved configuration asks of the renderer, as the bridge starts.
+fn log_requested_settings(config: &AppConfig) {
+    log::info!("Requested render scale: {}", config.quality.render_scale);
+    log::info!("Requested battery mode: {:?}", config.power.on_battery);
+    log::info!(
+        "Requested battery profile: target FPS {}, render scale {}",
+        config.quality.battery.target_fps,
+        config.quality.battery.render_scale,
+    );
+    match config.quality.frame_rate_cap {
+        Some(cap) => log::info!("Requested frame-rate cap: {}", cap),
+        None => log::info!("Requested frame-rate cap: no cap"),
+    }
+    for switch in RendererSwitch::ALL {
+        log::info!("Requested {}: {}", switch.label(), switch.saved(config));
+    }
+    log::info!(
+        "Requested scene resolution: {:?}",
+        config.quality.scene_resolution,
+    );
+    log::info!(
+        "Requested scene quality: {}",
+        config.quality.scene.to_scene().key(),
+    );
+    let audio_tuning = config.effective_audio_response_tuning();
+    log::info!(
+        "Requested audio response tuning: sensitivity={:.2}, noise_floor_db={:.1}, smoothing={:.2}, target_app={:?}",
+        audio_tuning.sensitivity,
+        audio_tuning.noise_floor_db,
+        audio_tuning.smoothing,
+        config.effective_audio_response_target_app(),
+    );
+}
+
+/// Raw `engine.openUserShortcut` event before `BridgeActor` resolves its owning
+/// wallpaper ID and media consent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawUserShortcut {
+    scene_handle: u64,
+    property: String,
+    value: String,
+}
+
 // Keep the actual admission callback independently exercisable without creating an actor.
 fn builder_shortcut_channel() -> (
     wallpaper_core::UserShortcutObserverCallback,
-    tokio::sync::mpsc::Receiver<BridgeUserShortcut>,
+    tokio::sync::mpsc::Receiver<RawUserShortcut>,
 ) {
     let (sender, receiver) = tokio::sync::mpsc::channel(8);
     let callback: wallpaper_core::UserShortcutObserverCallback =
         std::sync::Arc::new(move |scene, property, value| {
-            let event = BridgeUserShortcut {
+            let event = RawUserShortcut {
                 scene_handle: scene.raw(),
                 property,
                 value,
@@ -440,7 +450,7 @@ mod api_assembly_tests {
             (0, String::new(), "\0\n\t".to_owned()),
             (u64::MAX, "任意.property\0".to_owned(), " {\"raw\": true} ".to_owned()),
         ] {
-            let expected = BridgeUserShortcut {
+            let expected = RawUserShortcut {
                 scene_handle: handle,
                 property: property.clone(),
                 value: value.clone(),
@@ -469,7 +479,7 @@ mod api_assembly_tests {
         for handle in 0..8 {
             assert_eq!(
                 receiver.try_recv().unwrap(),
-                BridgeUserShortcut {
+                RawUserShortcut {
                     scene_handle: handle,
                     property: format!("property-{handle}"),
                     value: format!("value-{handle}"),
@@ -750,7 +760,7 @@ pub struct WallpaperBridge {
     /// Requests waiting for `next_user_shortcut`. Bounded, and outside the
     /// actor: awaiting one inside a message handler would stall the mailbox for
     /// every other request while nobody is pressing anything.
-    user_shortcuts: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<BridgeUserShortcut>>,
+    user_shortcuts: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<RawUserShortcut>>,
     /// One check after a wake at a time. Two overlapping checks would each find
     /// the same stalled scene and spend two rungs of its recovery ladder on one
     /// fault.
@@ -782,10 +792,6 @@ impl ArcEngineFacade {
 }
 
 impl EngineFacade for ArcEngineFacade {
-    fn update_media(&self, handle: wallpaper_core::project::SceneHandle, enabled: bool,
-        state: wallpaper_core::media::MediaPollResult) -> futures_util::future::BoxFuture<'static, Result<(), wallpaper_core::EngineError>> {
-        self.0.update_media(handle, enabled, state)
-    }
     fn reconcile_scenes(
         &self,
         scenes: Vec<wallpaper_core::project::SceneDesc>,
@@ -850,39 +856,26 @@ impl EngineFacade for ArcEngineFacade {
         self.0.set_renderer_counters_enabled(enabled)
     }
 
-    fn set_scene_optimization_enabled(
+    fn set_renderer_switch(
         &self,
+        switch: wallpaper_core::RendererSwitch,
         enabled: bool,
     ) -> Result<(), wallpaper_core::EngineError> {
-        self.0.set_scene_optimization_enabled(enabled)
+        self.0.set_renderer_switch(switch, enabled)
     }
 
-    fn set_scene_on_demand_enabled(
+    fn set_audio_response_tuning(
         &self,
-        enabled: bool,
+        tuning: wallpaper_core::AudioResponseTuning,
     ) -> Result<(), wallpaper_core::EngineError> {
-        self.0.set_scene_on_demand_enabled(enabled)
+        self.0.set_audio_response_tuning(tuning)
     }
 
-    fn set_scene_video_plane_sampling_enabled(
+    fn set_audio_response_target_app(
         &self,
-        enabled: bool,
-    ) -> Result<(), wallpaper_core::EngineError> {
-        self.0.set_scene_video_plane_sampling_enabled(enabled)
-    }
-
-    fn set_scene_display_framing_enabled(
-        &self,
-        enabled: bool,
-    ) -> Result<(), wallpaper_core::EngineError> {
-        self.0.set_scene_display_framing_enabled(enabled)
-    }
-
-    fn set_metalfx_upscaling_enabled(
-        &self,
-        enabled: bool,
-    ) -> Result<(), wallpaper_core::EngineError> {
-        self.0.set_metalfx_upscaling_enabled(enabled)
+        bundle_id: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
+        self.0.set_audio_response_target_app(bundle_id)
     }
 
     fn set_scene_resolution(
@@ -922,6 +915,12 @@ impl EngineFacade for ArcEngineFacade {
         self.0.current_audio_spectrum()
     }
 
+    fn current_audio_spectrum_full(
+        &self,
+    ) -> Result<Option<wallpaper_core::AudioSpectrumFull>, wallpaper_core::EngineError> {
+        self.0.current_audio_spectrum_full()
+    }
+
     fn renderer_counters(
         &self,
     ) -> Pin<
@@ -940,65 +939,6 @@ impl EngineFacade for ArcEngineFacade {
         self.0.renderer_counters()
     }
 
-    fn set_audio_volume(
-        &self,
-        handle: SceneHandle,
-        volume: AudioVolume,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_audio_volume(handle, volume)
-    }
-
-    fn set_audio_muted(
-        &self,
-        handle: SceneHandle,
-        muted: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_audio_muted(handle, muted)
-    }
-
-    fn set_audio_response_enabled(
-        &self,
-        handle: SceneHandle,
-        enabled: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_audio_response_enabled(handle, enabled)
-    }
-
-    fn set_media_integration_enabled(
-        &self,
-        handle: SceneHandle,
-        enabled: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_media_integration_enabled(handle, enabled)
-    }
-
-    fn submit_media_event_json(
-        &self,
-        handle: SceneHandle,
-        json: String,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.submit_media_event_json(handle, json)
-    }
-
-    fn apply_system_media_artwork(
-        &self,
-        handle: SceneHandle,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0
-            .apply_system_media_artwork(handle, width, height, rgba)
-    }
-
-    fn set_audio_capture_enabled(
-        &self,
-        handle: SceneHandle,
-        enabled: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_audio_capture_enabled(handle, enabled)
-    }
-
     fn set_audio_capture_demand(
         &self,
         demand: crate::engine::AudioCaptureDemand,
@@ -1006,36 +946,11 @@ impl EngineFacade for ArcEngineFacade {
         self.0.set_audio_capture_demand(demand)
     }
 
-    fn set_scaling_mode(
+    fn audio_capture_registered(
         &self,
         handle: SceneHandle,
-        mode: ScalingMode,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_scaling_mode(handle, mode)
-    }
-
-    fn set_scaling_factor(
-        &self,
-        handle: SceneHandle,
-        factor: f64,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_scaling_factor(handle, factor)
-    }
-
-    fn set_framing(
-        &self,
-        handle: SceneHandle,
-        framing: wallpaper_core::project::SceneFraming,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_framing(handle, framing)
-    }
-
-    fn preview_framing(
-        &self,
-        handle: SceneHandle,
-        framing: wallpaper_core::project::SceneFraming,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.preview_framing(handle, framing)
+    ) -> Pin<Box<dyn Future<Output = Result<bool, wallpaper_core::EngineError>> + Send>> {
+        self.0.audio_capture_registered(handle)
     }
 
     fn preview_property_override(
@@ -1063,50 +978,16 @@ impl EngineFacade for ArcEngineFacade {
         self.0.read_scene_traits(project_json)
     }
 
-    fn set_fps(
-        &self,
-        handle: SceneHandle,
-        fps: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_fps(handle, fps)
-    }
-
-    fn set_render_scale(
-        &self,
-        handle: SceneHandle,
-        scale: f32,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_render_scale(handle, scale)
-    }
-
     fn poll_mouse_position(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
         self.0.poll_mouse_position()
     }
 
-    fn set_mouse_position(
-        &self,
-        handle: SceneHandle,
-        x: f64,
-        y: f64,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_mouse_position(handle, x, y)
-    }
-
-    fn set_mouse_button(
-        &self,
-        handle: SceneHandle,
-        button: u32,
-        pressed: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<(), wallpaper_core::EngineError>> + Send>> {
-        self.0.set_mouse_button(handle, button, pressed)
-    }
-
     // The next three calls pass straight through: the wrapped engine's future
     // is returned as it is, with no extra await, mapping or logging.
-    fn set_mouse_entered(&self, handle: SceneHandle, entered: bool) -> ForwardedUnit {
-        self.0.set_mouse_entered(handle, entered)
+    fn control_scene(&self, handle: SceneHandle, control: SceneControl) -> ForwardedUnit {
+        self.0.control_scene(handle, control)
     }
 
     fn create_window_for_display(&self, selector: DisplaySelector) -> ForwardedHandle {
@@ -1162,6 +1043,17 @@ impl EngineFacade for ArcEngineFacade {
     }
 }
 
+impl WallpaperBridge {
+    /// Saves one renderer switch and pushes it, for the five uniffi switch setters.
+    async fn set_renderer_switch(
+        &self,
+        switch: RendererSwitch,
+        enabled: bool,
+    ) -> Result<BridgeSnapshotBundle, BridgeError> {
+        self.actor.ask(SetRendererSwitch { switch, enabled }).await
+    }
+}
+
 #[uniffi::export]
 impl WallpaperBridge {
     #[uniffi::constructor]
@@ -1172,8 +1064,7 @@ impl WallpaperBridge {
     pub fn new() -> Result<Self, BridgeError> {
         let paths = BridgePaths::new();
         crate::logging::ApplicationLogger::install(&paths)?;
-        let engine =
-            WallpaperEngine::new().map_err(|error| BridgeError::engine(error.to_string()))?;
+        let engine = WallpaperEngine::new().map_err(engine_error)?;
 
         BridgeBuilder::new(RealEngineFacade::new(engine))
             .with_config_store(ConfigStore::open(ConfigStore::default_root()))
@@ -1205,6 +1096,21 @@ impl WallpaperBridge {
     /// Returns an error when scene resolution or renderer-input conversion fails.
     pub async fn lock_screen_scenes(&self) -> Result<Vec<BridgeLockScreenScene>, BridgeError> {
         self.actor.ask(GetLockScreenScenes).await
+    }
+
+    /// Exports one installed wallpaper's saved configuration for every connected,
+    /// enabled, nonmirror display without changing desktop assignments or drafts.
+    /// Native hosts own presentation; only user pause and power policy apply.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown, unsupported or held wallpaper, unreadable
+    /// saved configuration, or invalid renderer inputs. No configuration is written.
+    pub async fn native_wallpaper_scenes(
+        &self,
+        wallpaper_id: String,
+    ) -> Result<Vec<BridgeLockScreenScene>, BridgeError> {
+        self.actor.ask(GetNativeWallpaperScenes { wallpaper_id }).await
     }
 
     /// Exports current draft inputs for an isolated preview, without selecting, applying,
@@ -1397,7 +1303,7 @@ impl WallpaperBridge {
             })
             .await?
             .map_err(|error| BridgeError::engine(format!("the scene probe stopped: {error}")))?
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
+            .map_err(engine_error)?;
         Ok(probe.into())
     }
 
@@ -1509,6 +1415,28 @@ impl WallpaperBridge {
                 muted,
             })
             .await
+    }
+
+    /// Saves the wallpaper's volume on one independent display.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown wallpaper/display, invalid volume or failed persistence.
+    pub async fn set_display_volume(
+        &self, wallpaper_id: String, display_id: String, volume: f32,
+    ) -> Result<BridgeWallpaperMutationBundle, BridgeError> {
+        self.actor.ask(SetDisplayVolume { wallpaper_id, display_id, volume }).await
+    }
+
+    /// Saves the wallpaper's mute choice on one independent display.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown wallpaper/display or failed persistence.
+    pub async fn set_display_muted(
+        &self, wallpaper_id: String, display_id: String, muted: bool,
+    ) -> Result<BridgeWallpaperMutationBundle, BridgeError> {
+        self.actor.ask(SetDisplayMuted { wallpaper_id, display_id, muted }).await
     }
 
     /// # Errors
@@ -2182,7 +2110,8 @@ impl WallpaperBridge {
         &self,
         enabled: bool,
     ) -> Result<BridgeSnapshotBundle, BridgeError> {
-        self.actor.ask(SetSceneOptimizationEnabled { enabled }).await
+        self.set_renderer_switch(RendererSwitch::SceneOptimization, enabled)
+            .await
     }
 
     /// Turns whole-scene on-demand updating on or off for the renderer
@@ -2204,7 +2133,8 @@ impl WallpaperBridge {
         &self,
         enabled: bool,
     ) -> Result<BridgeSnapshotBundle, BridgeError> {
-        self.actor.ask(SetSceneOnDemandEnabled { enabled }).await
+        self.set_renderer_switch(RendererSwitch::SceneOnDemand, enabled)
+            .await
     }
 
     /// Lets a native Metal scene's materials sample a video's NV12 planes
@@ -2226,8 +2156,7 @@ impl WallpaperBridge {
         &self,
         enabled: bool,
     ) -> Result<BridgeSnapshotBundle, BridgeError> {
-        self.actor
-            .ask(SetSceneVideoPlaneSamplingEnabled { enabled })
+        self.set_renderer_switch(RendererSwitch::VideoPlaneSampling, enabled)
             .await
     }
 
@@ -2253,8 +2182,7 @@ impl WallpaperBridge {
         &self,
         enabled: bool,
     ) -> Result<BridgeSnapshotBundle, BridgeError> {
-        self.actor
-            .ask(SetSceneDisplayFramingEnabled { enabled })
+        self.set_renderer_switch(RendererSwitch::DisplayFraming, enabled)
             .await
     }
 
@@ -2291,7 +2219,50 @@ impl WallpaperBridge {
         &self,
         enabled: bool,
     ) -> Result<BridgeSnapshotBundle, BridgeError> {
-        self.actor.ask(SetMetalFxUpscalingEnabled { enabled }).await
+        self.set_renderer_switch(RendererSwitch::MetalFxUpscaling, enabled)
+            .await
+    }
+
+    /// Tunes the process-wide 30 Hz audio-response spectrum analyser.
+    ///
+    /// Values are clamped to their supported ranges (`sensitivity` `0.25..=4.0`,
+    /// `noise_floor_db` `-72.0..=-24.0`, `smoothing` `0.0..=0.90`) and applied
+    /// through relaxed atomics without restarting capture or any wallpaper.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any value is non-finite, when the setting cannot be
+    /// saved, or when the renderer rejects the call.
+    pub async fn set_audio_response_tuning(
+        &self,
+        sensitivity: f32,
+        noise_floor_db: f32,
+        smoothing: f32,
+    ) -> Result<BridgeSnapshotBundle, BridgeError> {
+        self.actor
+            .ask(SetAudioResponseTuning {
+                sensitivity,
+                noise_floor_db,
+                smoothing,
+            })
+            .await
+    }
+
+    /// Selects an optional target application bundle identifier for per-app
+    /// system audio capture (`None` or empty captures all system audio excluding
+    /// this app).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the setting cannot be saved or when updating the
+    /// capture backend fails.
+    pub async fn set_audio_response_target_app(
+        &self,
+        bundle_id: Option<String>,
+    ) -> Result<BridgeSnapshotBundle, BridgeError> {
+        self.actor
+            .ask(SetAudioResponseTargetApp { bundle_id })
+            .await
     }
 
     /// Chooses how many pixels a 2D scene wallpaper is rasterized with.
@@ -2340,16 +2311,49 @@ impl WallpaperBridge {
     ///
     /// Returns an error when the renderer rejects the read.
     pub fn web_audio_spectrum(&self) -> Result<Option<BridgeAudioSpectrum>, BridgeError> {
-        let spectrum = self
-            .engine
-            .current_audio_spectrum()
-            .map_err(|error| BridgeError::engine(error.to_string()))?;
+        let spectrum = self.engine.current_audio_spectrum().map_err(engine_error)?;
 
         Ok(spectrum.map(|spectrum| BridgeAudioSpectrum {
             generation: spectrum.generation,
             stereo: spectrum.stereo,
             bins: spectrum.bins.to_vec(),
         }))
+    }
+
+    /// Full-resolution (224-band, unclamped) system-audio analysis for the
+    /// lock-screen / screen-saver extension, or `None` when none has been
+    /// produced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the renderer rejects the read.
+    pub fn lock_screen_audio_spectrum(
+        &self,
+    ) -> Result<Option<BridgeAudioSpectrumFull>, BridgeError> {
+        let spectrum = self
+            .engine
+            .current_audio_spectrum_full()
+            .map_err(engine_error)?;
+
+        Ok(spectrum.map(|spectrum| BridgeAudioSpectrumFull {
+            generation: spectrum.generation,
+            stereo: spectrum.stereo,
+            bands: spectrum.bands.to_vec(),
+        }))
+    }
+
+    /// Records or withdraws the lock-screen / screen-saver extension as an
+    /// active consumer of system audio capture.
+    ///
+    /// Keeps the single shared CoreAudio tap running even while desktop
+    /// presentation is suspended for screen lock, unless playback is paused by
+    /// the user or battery policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the renderer rejects the capture change.
+    pub async fn set_lock_screen_audio_demand(&self, active: bool) -> Result<(), BridgeError> {
+        self.actor.ask(SetLockScreenAudioDemand { active }).await
     }
 
     /// Records or withdraws one web page as a live consumer of the system
@@ -2396,6 +2400,55 @@ impl WallpaperBridge {
             .ask(SetMediaIntegrationEnabled {
                 wallpaper_id,
                 enabled,
+            })
+            .await
+    }
+
+    /// Sets or clears a per-wallpaper internal render scale override (`0.25..=1.0`).
+    ///
+    /// Passing `None` returns this wallpaper to the global render scale setting.
+    /// Battery and thermal throttling still clamp the effective scale via
+    /// `.min(...)`. Applied live to running scenes showing this wallpaper
+    /// without reparsing the project.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the wallpaper id is unknown, the setting cannot be
+    /// saved, or a running scene rejects the new scale.
+    pub async fn set_wallpaper_render_scale(
+        &self,
+        wallpaper_id: String,
+        scale: Option<f32>,
+    ) -> Result<BridgeWallpaperMutationBundle, BridgeError> {
+        self.actor
+            .ask(SetWallpaperRenderScale {
+                wallpaper_id,
+                scale,
+            })
+            .await
+    }
+
+    /// Sets or clears a per-wallpaper scene quality override (MSAA, shadows,
+    /// volumetrics, reflections, post-processing).
+    ///
+    /// Passing `None` returns this wallpaper to the global scene quality
+    /// setting. When this wallpaper is currently assigned to a display, running
+    /// scenes are reconciled with the updated quality.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the wallpaper id is unknown, the setting cannot be
+    /// saved, or reconciling scenes fails.
+    pub async fn set_wallpaper_scene_quality(
+        &self,
+        wallpaper_id: String,
+        quality: Option<BridgeSceneQuality>,
+    ) -> Result<BridgeWallpaperMutationBundle, BridgeError> {
+        let quality = quality.map(|value| crate::config::SceneQualityCfg::from_scene(value.into()));
+        self.actor
+            .ask(SetWallpaperSceneQuality {
+                wallpaper_id,
+                quality,
             })
             .await
     }
@@ -2479,36 +2532,60 @@ impl WallpaperBridge {
                 log::warn!("the user shortcut channel closed: every sender was dropped");
                 return Err(BridgeError::engine("the engine stopped reporting user shortcuts"));
             };
-            // Consent, not liveness: this asks whether the user allowed this
-            // wallpaper near their media, which does not stop being true
-            // because playback is paused or a display went dark.
-            // A momentary failure to read consent is not a reason to stop
-            // taking presses; the caller would have to treat it as the channel
-            // having closed, which is permanent.
-            let consented = match self.system_media_consent_handles().await {
-                Ok(handles) => handles,
+            let context = match self
+                .actor
+                .ask(crate::actor::messages::ResolveUserShortcutContext {
+                    scene_handle: event.scene_handle,
+                })
+                .await
+            {
+                Ok(context) => context,
                 Err(error) => {
-                    log::warn!("could not read media consent for a user shortcut: {error}");
+                    log::warn!("could not resolve context for a user shortcut: {error}");
                     continue;
                 }
             };
-            if consented.contains(&event.scene_handle) {
-                return Ok(event);
+            let Some(context) = context else {
+                log::info!(
+                    "ignored user shortcut {} from unknown scene handle {}",
+                    event.property,
+                    event.scene_handle
+                );
+                continue;
+            };
+            // Only media transport commands require Media Integration consent;
+            // user-approved `app:` and `shortcut:` actions remain authorized
+            // strictly by exact `(wallpaper_id, property, target)` approval on
+            // the host even when Media Integration is off.
+            let is_custom_user_action =
+                event.value.starts_with("app:") || event.value.starts_with("shortcut:");
+            if !is_custom_user_action && !context.media_integration_enabled {
+                log::info!(
+                    "ignored media user shortcut {} from wallpaper {} (handle {}), which has no media consent",
+                    event.property,
+                    context.wallpaper_id,
+                    event.scene_handle
+                );
+                continue;
             }
-            // A press is rare and deliberate, and being dropped here is
-            // indistinguishable from never having been reported at all.
-            log::info!(
-                "ignored user shortcut {} from scene handle {}, which has no media consent; consented: {:?}",
-                event.property,
-                event.scene_handle,
-                consented
-            );
+            return Ok(BridgeUserShortcut {
+                scene_handle: event.scene_handle,
+                wallpaper_id: context.wallpaper_id,
+                property: event.property,
+                value: event.value,
+            });
         }
     }
 
     pub async fn system_media_scene_handles(&self) -> Result<Vec<u64>, BridgeError> {
         self.actor
             .ask(crate::actor::messages::GetSystemMediaSceneHandles)
+            .await
+    }
+
+    pub async fn system_media_scenes(&self) -> Result<Vec<BridgeSystemMediaScene>, BridgeError> {
+        self.actor
+            .ask(crate::actor::messages::GetSystemMediaScenes)
             .await
     }
 
@@ -2789,6 +2866,15 @@ impl WallpaperBridge {
         }
     }
 
+    /// Controls whether newly created scene wallpaper windows order themselves
+    /// onto screen. While desktop windows are withdrawn (displays asleep,
+    /// screen locked, or hidden for Screen Time compatibility), windows created
+    /// for a reload stay ordered out until the host restores them.
+    #[allow(clippy::unused_self)]
+    pub fn set_desktop_windows_hidden(&self, hidden: bool) {
+        wallpaper_core::set_desktop_windows_hidden(hidden);
+    }
+
     /// # Errors
     ///
     /// Returns an error when the engine cannot shut down active scenes.
@@ -2964,6 +3050,7 @@ impl From<BridgeScalingMode> for ScalingMode {
             BridgeScalingMode::Match => Self::Fit,
             BridgeScalingMode::Fill => Self::Fill,
             BridgeScalingMode::MatchBlurred => Self::FitBlurred,
+            BridgeScalingMode::FillBlurred => Self::FillBlurred,
         }
     }
 }
@@ -2976,6 +3063,7 @@ impl From<ScalingMode> for BridgeScalingMode {
             ScalingMode::Fit => Self::Match,
             ScalingMode::Fill => Self::Fill,
             ScalingMode::FitBlurred => Self::MatchBlurred,
+            ScalingMode::FillBlurred => Self::FillBlurred,
         }
     }
 }

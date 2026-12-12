@@ -1,4 +1,5 @@
 use crate::BridgeError;
+use crate::api::engine_error;
 use crate::config::{MonitorCfg, MonitorSettingsCfg, SerializedSelector, WallpaperConfig};
 use crate::display::{DisplayDescExt, DisplaySelectorExt};
 use crate::engine::ActivationInputs;
@@ -67,7 +68,13 @@ pub(super) fn visit_selected<'a>(
     }
 
     for monitor in &inputs.app_config.monitors {
-        if !monitor.enabled || !monitor.mode.eq_ignore_ascii_case("mirror") {
+        if !monitor.enabled || !monitor.is_mirror() {
+            continue;
+        }
+        if inputs
+            .app_config
+            .selector_shadowed_by_live_primary(&monitor.selector, inputs.displays)
+        {
             continue;
         }
         let Some(display) = monitor
@@ -98,10 +105,6 @@ pub(super) fn visit_selected<'a>(
     }
 }
 
-fn engine_error(error: EngineError) -> BridgeError {
-    BridgeError::engine(error.to_string())
-}
-
 fn validated_volume(volume: f32) -> Result<AudioVolume, BridgeError> {
     AudioVolume::try_from(volume)
         .map_err(|error| engine_error(EngineError::InvalidInput(error.to_string())))
@@ -114,13 +117,14 @@ pub(super) fn build_configured_scene(
     wallpaper: &WallpaperConfig,
     display: DisplayDesc,
 ) -> Result<SceneDesc, BridgeError> {
-    let volume = validated_volume(wallpaper.audio.volume)?;
     let setting = super::render_settings::select_render_setting(
         &wallpaper.monitors,
         &monitor.selector,
         &display,
         inputs.displays,
     );
+    let audio = wallpaper.audio.for_display(setting);
+    let volume = validated_volume(audio.volume)?;
     let (scaling_mode, scaling_factor, framing, frame_rate) = match setting {
         Some(setting) => (
             setting.parse_scaling_mode(),
@@ -164,9 +168,14 @@ pub(super) fn build_configured_scene(
     .audio_response_enabled(wallpaper.audio.response_enabled)
     .media_integration_enabled(wallpaper.media_integration_enabled)
     .audio_volume(f32::from(volume))
-    .audio_muted(wallpaper.audio.muted)
+    .audio_muted(audio.muted)
     .force_shader_refresh(inputs.force_shader_refresh)
-    .quality(inputs.app_config.quality.scene.to_scene())
+    .quality(
+        wallpaper
+            .scene_quality
+            .unwrap_or(inputs.app_config.quality.scene)
+            .to_scene(),
+    )
     .scene_storage_dir(
         inputs
             .paths
@@ -174,8 +183,7 @@ pub(super) fn build_configured_scene(
             .to_string_lossy()
             .into_owned(),
     )
-    // Wallpaper Engine's per-wallpaper options, as saved for this wallpaper.
-    .user_options(wallpaper.engine_options.to_scene());
+    .user_options(inputs.engine_options_for(wallpaper_id, wallpaper).to_scene());
     if let Some(properties) = properties {
         builder = builder.property_override_json(properties);
     }
@@ -742,6 +750,8 @@ mod tests {
         wallpaper.audio.volume = 0.23;
         wallpaper.audio.muted = true;
         wallpaper.monitors.push(MonitorRender {
+            volume: None,
+            muted: None,
             selector: live(311),
             scaling_mode: "fit".into(),
             scaling_factor: 1.7,
@@ -863,6 +873,8 @@ mod tests {
         wallpaper.audio.muted = true;
         wallpaper.media_integration_enabled = true;
         wallpaper.monitors.push(MonitorRender {
+            volume: None,
+            muted: None,
             selector: live(311),
             scaling_mode: "FiT".into(),
             scaling_factor: 1.75,
@@ -1796,5 +1808,59 @@ mod tests {
             inputs.target_frame_rates(),
             BTreeMap::from([(311, 120), (312, 48)])
         );
+    }
+
+    #[test]
+    fn ar24_saved_mirror_matching_live_primary_is_shadowed_by_independent_primary_role() {
+        for target_is_secondary in [false, true] {
+            let mut data = Data::new(vec![
+                display(311, 60, "ext-a"),
+                display(312, 120, "ext-b"),
+            ]);
+            let ext_a_selector = identity(&uuid("ext-a"));
+            let ext_b_selector = identity(&uuid("ext-b"));
+            data.config.monitors = vec![
+                MonitorCfg {
+                    selector: SerializedSelector::Primary,
+                    enabled: true,
+                    mode: "independent".into(),
+                    wallpaper: None,
+                    mirror_target: None,
+                },
+                mirror(
+                    ext_a_selector,
+                    if target_is_secondary {
+                        ext_b_selector.clone()
+                    } else {
+                        SerializedSelector::Primary
+                    },
+                ),
+            ];
+            data.add(ext_b_selector, "owner");
+
+            let (direct, mirrors) = decisions(&data.inputs());
+            assert_eq!(direct.len(), 1);
+            assert_eq!(direct[0].2.desc.display_id, 312);
+            assert!(
+                mirrors.is_empty(),
+                "saved mirror on live primary must be shadowed by independent primary role (target_is_secondary={target_is_secondary})"
+            );
+            assert_eq!(
+                data.inputs()
+                    .build()
+                    .unwrap()
+                    .iter()
+                    .map(|scene| scene.display.display_id)
+                    .collect::<Vec<_>>(),
+                [312]
+            );
+            assert_eq!(
+                data.inputs().target_frame_rates(),
+                BTreeMap::from([(312, 60)])
+            );
+            assert!(data.inputs().build_web().unwrap().is_empty());
+            assert!(data.inputs().build_native_video().unwrap().is_empty());
+            assert!(data.inputs().render_backends().videos.is_empty());
+        }
     }
 }

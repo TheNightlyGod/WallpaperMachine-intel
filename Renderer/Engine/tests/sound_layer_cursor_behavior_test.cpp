@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -522,6 +523,147 @@ export function init(value) {
     std::size_t next = 100;
     while (next < pcm.size() && pcm[next] == 0.0f) ++next;
     EXPECT_EQ(next, 3100u) << "three seconds of silence after the first file";
+}
+
+TEST(ScriptSoundLayers, NonNumericOrNonFiniteVolumeWriteLeavesSoundVolumeUnchanged)
+{
+    Stage stage(400, 200);
+    WPSoundStream::Config config;
+    config.mode        = PlaybackMode::Loop;
+    config.startsilent = false;
+    config.volume      = 0.8f;
+    auto stream = std::make_shared<WPSoundStream>(
+        std::vector<WPSoundStream::StreamFactory> {
+            [](const audio::SoundStream::Desc&) -> std::shared_ptr<audio::SoundStream> {
+                return std::make_shared<ToneStream>(1000);
+            } },
+        config);
+    stream->PassDesc(audio::SoundStream::Desc { .channels = 1, .sampleRate = 1000 });
+    stage->RegisterSoundLayer("bgm", stream);
+    stage.AddNode("plain", 0, 0, 1, 1);
+
+    // Every invalid write must keep the authored volume (0.8) and keep PCM audible,
+    // without raising a script error.
+    stage.AddScriptedNode("driver", 0, 0, 1, 1, { { "value", true }, { "script", R"JS(
+var phase = 0;
+export function update(value) {
+  var bgm = thisScene.getLayer('bgm');
+  var plain = thisScene.getLayer('plain');
+  if (phase === 0) {
+    phase = 1;
+    plain.volume = 0.7;
+    var invalid = [shared.volume, undefined, NaN, Infinity, -Infinity, null, '', '   ', 'loud', {}, [], Symbol('v')];
+    for (var i = 0; i < invalid.length; ++i) {
+      bgm.volume = invalid[i];
+      plain.volume = invalid[i];
+    }
+    if (Math.abs(bgm.volume - 0.8) > 1e-5) throw new Error('authored volume changed to ' + bgm.volume);
+    if (plain.volume !== 0.7) throw new Error('plain layer volume changed to ' + plain.volume);
+  } else if (phase === 1) {
+    phase = 2;
+    bgm.volume = 0.4;
+    if (Math.abs(bgm.volume - 0.4) > 1e-5) throw new Error('valid write failed: ' + bgm.volume);
+    bgm.volume = shared.volume;
+    bgm.volume = NaN;
+    bgm.volume = Infinity;
+    bgm.volume = -Infinity;
+    bgm.volume = null;
+    if (Math.abs(bgm.volume - 0.4) > 1e-5) throw new Error('previous script volume lost: ' + bgm.volume);
+  } else if (phase === 2) {
+    phase = 3;
+    bgm.volume = 0;
+    if (bgm.volume !== 0) throw new Error('explicit 0 failed: ' + bgm.volume);
+    bgm.volume = '0.6';
+    if (Math.abs(bgm.volume - 0.6) > 1e-5) throw new Error('numeric string failed: ' + bgm.volume);
+    bgm.volume = ' 0.25 ';
+    if (Math.abs(bgm.volume - 0.25) > 1e-5) throw new Error('padded string failed: ' + bgm.volume);
+    bgm.volume = false;
+    if (bgm.volume !== 0) throw new Error('boolean false failed: ' + bgm.volume);
+    bgm.volume = true;
+    if (bgm.volume !== 1) throw new Error('boolean true failed: ' + bgm.volume);
+    bgm.volume = -0.5;
+    if (bgm.volume !== 0) throw new Error('negative clamp failed: ' + bgm.volume);
+    bgm.volume = -1e308;
+    if (bgm.volume !== 0) throw new Error('large negative clamp failed: ' + bgm.volume);
+    bgm.volume = 2.5;
+    if (bgm.volume !== 1) throw new Error('upper clamp failed: ' + bgm.volume);
+    bgm.volume = 1e308;
+    if (bgm.volume !== 1) throw new Error('large positive clamp failed: ' + bgm.volume);
+    bgm.volume = 0.35;
+  }
+  return value;
+}
+)JS" } });
+
+    stage.Tick();
+    EXPECT_EQ(stage->scriptErrorCount(), 0u);
+    EXPECT_TRUE(stage.Playing("bgm"));
+    EXPECT_FLOAT_EQ(stage->SoundLayerVolume("bgm"), 0.8f);
+    std::vector<float> pcm(8, 0.0f);
+    ASSERT_EQ(stream->NextPcmData(pcm.data(), static_cast<uint32_t>(pcm.size())), pcm.size());
+    EXPECT_NEAR(pcm[0], 0.8f, 1e-5f) << "PCM stays scaled at the authored volume";
+
+    stage.Tick();
+    EXPECT_EQ(stage->scriptErrorCount(), 0u);
+    EXPECT_FLOAT_EQ(stage->SoundLayerVolume("bgm"), 0.4f);
+    ASSERT_EQ(stream->NextPcmData(pcm.data(), static_cast<uint32_t>(pcm.size())), pcm.size());
+    EXPECT_NEAR(pcm[0], 0.4f, 1e-5f);
+
+    stage.Tick();
+    EXPECT_EQ(stage->scriptErrorCount(), 0u);
+    EXPECT_FLOAT_EQ(stage->SoundLayerVolume("bgm"), 0.35f);
+
+    // Direct C++ callers also ignore non-finite volumes instead of jumping to full gain.
+    EXPECT_FALSE(stage->SetSoundLayerVolume("bgm", std::numeric_limits<float>::quiet_NaN()));
+    EXPECT_FALSE(stage->SetSoundLayerVolume("bgm", std::numeric_limits<float>::infinity()));
+    EXPECT_FALSE(stage->SetSoundLayerVolume("bgm", -std::numeric_limits<float>::infinity()));
+    EXPECT_FLOAT_EQ(stage->SoundLayerVolume("bgm"), 0.35f);
+}
+
+TEST(ScriptSoundLayers, SoundMemberNumericSettersIgnoreInvalidValuesAndKeepPlainProperties)
+{
+    Stage stage(400, 200);
+    WPSoundStream::Config config;
+    config.mintime     = 1.5f;
+    config.maxtime     = 4.5f;
+    config.attenuation = 0.75f;
+    config.mindistance = 12.0f;
+    auto stream = std::make_shared<WPSoundStream>(
+        std::vector<WPSoundStream::StreamFactory> {
+            [](const audio::SoundStream::Desc&) -> std::shared_ptr<audio::SoundStream> {
+                return std::make_shared<MuteStream>();
+            } },
+        config);
+    stage->RegisterSoundLayer("sfx", stream);
+    stage.AddNode("plain", 0, 0, 1, 1);
+
+    stage.AddScriptedNode("driver", 0, 0, 1, 1, { { "value", true }, { "script", R"JS(
+export function init(value) {
+  var sfx = thisScene.getLayer('sfx');
+  var plain = thisScene.getLayer('plain');
+  var bad = [undefined, NaN, Infinity, -Infinity, null, '', '   ', 'bad', {}, [], Symbol('m')];
+  for (var i = 0; i < bad.length; ++i) {
+    sfx.mintime = bad[i];
+    sfx.maxtime = bad[i];
+    sfx.attenuation = bad[i];
+    sfx.mindistance = bad[i];
+  }
+  if (sfx.mintime !== 1.5 || sfx.maxtime !== 4.5 || sfx.attenuation !== 0.75 || sfx.mindistance !== 12) {
+    throw new Error('sound numeric members mutated');
+  }
+  var tag = Symbol('plain');
+  plain.maxtime = tag;
+  if (plain.maxtime !== tag) throw new Error('non-sound layer lost plain property');
+  return value;
+}
+)JS" } });
+
+    stage.Tick();
+    EXPECT_EQ(stage->scriptErrorCount(), 0u);
+    EXPECT_DOUBLE_EQ(*stage->SoundLayerMember("sfx", "mintime"), 1.5);
+    EXPECT_DOUBLE_EQ(*stage->SoundLayerMember("sfx", "maxtime"), 4.5);
+    EXPECT_DOUBLE_EQ(*stage->SoundLayerMember("sfx", "attenuation"), 0.75);
+    EXPECT_DOUBLE_EQ(*stage->SoundLayerMember("sfx", "mindistance"), 12.0);
 }
 
 } // namespace

@@ -8,8 +8,8 @@ struct SharePayload: Equatable, Sendable {
   var message: String
 }
 
-/// Sharing a wallpaper or the app, and the About star and Discord links. Every link is built here from fixed
-/// parts and a Workshop id, so nothing a wallpaper or Steam says becomes a URL.
+/// Sharing a wallpaper or the app, and the About star, sponsor and Discord links. Every link is built
+/// here from fixed parts and a Workshop id, so nothing a wallpaper or Steam says becomes a URL.
 extension PanelController {
   /// The website's home page in the panel's language (the Chinese page for either Chinese).
   var websiteURL: URL {
@@ -56,5 +56,15 @@ extension PanelController {
       throw WallpaperActionError(message: L("The link could not be opened. Please try again."))
     }
     store.supportPrompt?.recordDiscordChosen()
+  }
+
+  /// **Sponsor on Open Collective** in Settings › About, the support prompt and the sponsor prompt:
+  /// MMFoundation's Open Collective, through the external-link allowlist and the `openSupportURL`
+  /// seam. Opening it answers the sponsor prompt, so it never comes up afterwards.
+  func sponsorOnOpenCollective() async throws {
+    guard ExternalLink.open(ExternalLink.openCollective, using: openSupportURL) else {
+      throw WallpaperActionError(message: L("The link could not be opened. Please try again."))
+    }
+    store.supportPrompt?.recordSponsorChosen()
   }
 }

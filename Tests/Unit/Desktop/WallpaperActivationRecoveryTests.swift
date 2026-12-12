@@ -121,6 +121,40 @@ final class WallpaperActivationRecoveryTests: XCTestCase {
         }
     }
 
+    /// A Workshop item installed before imports checked for it, with a Windows program where its
+    /// scene should be, is refused before any display changes: nothing is handed to the renderer,
+    /// on Apply and on Apply changes alike.
+    func testASceneWithNothingToLoadIsRefusedBeforeAnythingReachesTheRenderer() async throws {
+        let folder = home.appendingPathComponent("Library/failing", isDirectory: true)
+        try Data(#"{"type":"scene","title":"Program","file":"app_wallpaper.exe"}"#.utf8)
+            .write(to: folder.appendingPathComponent("project.json"))
+        try Data("MZ".utf8).write(to: folder.appendingPathComponent("app_wallpaper.exe"))
+        let bridge = ApplyFailureBridge(noPointer: .init())
+        bridge.applyError = nil
+        let store = BridgeStore(bridge: bridge)
+        try await store.refreshAllAsync()
+
+        for applyChanges in [false, true] {
+            do {
+                if applyChanges {
+                    try await store.applyWallpaperOptionsAsync(wallpaperId: "failing")
+                } else {
+                    try await store.activateWallpaperAsync(id: "failing", displayId: "primary")
+                }
+                XCTFail("a scene with nothing to load was applied")
+            } catch {
+                XCTAssertEqual(error as? WallpaperPlaybackPreflight.Failure, .missingSceneEntry)
+            }
+            XCTAssertEqual(
+                store.monitorInformationSnapshot.rows.first?.wallpaperId, "",
+                "the display keeps what it had")
+            XCTAssertEqual(bridge.applyRequests.count, 0, "nothing reached the renderer")
+            XCTAssertFalse(store.activationNeedsRefresh)
+            XCTAssertNil(store.activatingWallpaperID)
+            XCTAssertNil(store.applyingWallpaperID)
+        }
+    }
+
     func testVideoDecoderFailurePreservesErrorAndAllowsRetry() async throws {
         for applyChanges in [false, true] {
             // A file the format check accepts (the app's own reader plays this Matroska clip) can

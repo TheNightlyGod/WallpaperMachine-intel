@@ -109,6 +109,12 @@ pub(crate) fn active_resources<'a>(
     })
 }
 
+struct ActiveResources {
+    descriptors: Vec<DescriptorBinding>,
+    blocks: Vec<UniformBlock>,
+    slots: BTreeSet<u8>,
+}
+
 /// Reflects the entry point of `kind` of a validated module.
 pub fn reflect_module(
     kind: StageKind,
@@ -119,8 +125,31 @@ pub fn reflect_module(
     let Some(index) = selected_entry(kind, module) else {
         return Err(ReflectionError::NoEntryPoint { stage: kind.name() });
     };
-    let mask = StageMask::of(kind);
+    let ActiveResources { descriptors, blocks, slots } = collect_active_resources(kind, module, info, index)?;
+    let vertex_inputs = if kind == StageKind::Vertex { inputs_of(module, index, names)? } else { Vec::new() };
+    let reflection = Reflection {
+        descriptor_bindings: descriptors,
+        uniform_blocks: blocks,
+        vertex_inputs,
+        active_texture_slots: slots,
+        vertex_position: if kind == StageKind::Vertex { coverage::vertex_position(module, index, names) } else { None },
+        fragment_always_writes: kind == StageKind::Fragment && coverage::fragment_always_writes(module, index),
+        read_uniforms: reads::read_members(module, index),
+        projected_outputs: if kind == StageKind::Vertex { coverage::projected_outputs(module, index) } else { Vec::new() },
+        framebuffer_fetch: if kind == StageKind::Fragment { coverage::framebuffer_fetch(module, index) } else { None },
+        fragment_colour: if kind == StageKind::Fragment { coverage::fragment_colour(module, info, index) } else { None },
+    };
+    reflection.check_limits()?;
+    Ok(reflection)
+}
 
+fn collect_active_resources(
+    kind: StageKind,
+    module: &Module,
+    info: &ModuleInfo,
+    index: usize,
+) -> Result<ActiveResources, ReflectionError> {
+    let mask = StageMask::of(kind);
     let mut descriptors = Vec::new();
     let mut blocks = Vec::new();
     let mut slots = BTreeSet::new();
@@ -163,40 +192,27 @@ pub fn reflect_module(
         let (image, comparison) = handle_shape(module, var.ty);
         descriptors.push(DescriptorBinding { name, set, binding, descriptor, stages: mask, count, image, comparison });
     }
+    Ok(ActiveResources { descriptors, blocks, slots })
+}
 
-    /// The image shape and comparison flag of a handle type, through a binding array.
-    fn handle_shape(module: &Module, ty: naga::Handle<naga::Type>) -> (crate::reflection::ImageShape, bool) {
-        use crate::reflection::ImageShape;
-        match &module.types[ty].inner {
-            TypeInner::Image { dim, arrayed, class } => {
-                let shape = match (dim, arrayed, class) {
-                    (naga::ImageDimension::D2, false, naga::ImageClass::Depth { multi: false }) => ImageShape::Depth2D,
-                    (naga::ImageDimension::D2, false, naga::ImageClass::Sampled { multi: true, .. }) => ImageShape::D2Ms,
-                    (naga::ImageDimension::D2, false, naga::ImageClass::Sampled { multi: false, .. }) => ImageShape::D2,
-                    (naga::ImageDimension::D3, false, naga::ImageClass::Sampled { multi: false, .. }) => ImageShape::D3,
-                    _ => ImageShape::Other,
-                };
-                (shape, false)
-            }
-            TypeInner::Sampler { comparison } => (ImageShape::D2, *comparison),
-            TypeInner::BindingArray { base, .. } => handle_shape(module, *base),
-            _ => (ImageShape::D2, false),
+/// The image shape and comparison flag of a handle type, through a binding array.
+fn handle_shape(module: &Module, ty: naga::Handle<naga::Type>) -> (crate::reflection::ImageShape, bool) {
+    use crate::reflection::ImageShape;
+    match &module.types[ty].inner {
+        TypeInner::Image { dim, arrayed, class } => {
+            let shape = match (dim, arrayed, class) {
+                (naga::ImageDimension::D2, false, naga::ImageClass::Depth { multi: false }) => ImageShape::Depth2D,
+                (naga::ImageDimension::D2, false, naga::ImageClass::Sampled { multi: true, .. }) => ImageShape::D2Ms,
+                (naga::ImageDimension::D2, false, naga::ImageClass::Sampled { multi: false, .. }) => ImageShape::D2,
+                (naga::ImageDimension::D3, false, naga::ImageClass::Sampled { multi: false, .. }) => ImageShape::D3,
+                _ => ImageShape::Other,
+            };
+            (shape, false)
         }
+        TypeInner::Sampler { comparison } => (ImageShape::D2, *comparison),
+        TypeInner::BindingArray { base, .. } => handle_shape(module, *base),
+        _ => (ImageShape::D2, false),
     }
-
-    let vertex_inputs = if kind == StageKind::Vertex { inputs_of(module, index, names)? } else { Vec::new() };
-    let reflection = Reflection {
-        descriptor_bindings: descriptors,
-        uniform_blocks: blocks,
-        vertex_inputs,
-        active_texture_slots: slots,
-        vertex_position: if kind == StageKind::Vertex { coverage::vertex_position(module, index, names) } else { None },
-        fragment_always_writes: kind == StageKind::Fragment && coverage::fragment_always_writes(module, index),
-        read_uniforms: reads::read_members(module, index),
-        fragment_colour: if kind == StageKind::Fragment { coverage::fragment_colour(module, info, index) } else { None },
-    };
-    reflection.check_limits()?;
-    Ok(reflection)
 }
 
 /// The number of scalar components of one element of a type (D R56).

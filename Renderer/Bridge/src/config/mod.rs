@@ -1,4 +1,5 @@
 pub mod app;
+mod renderer_switch;
 pub mod store;
 pub mod wallpaper;
 pub mod writer;
@@ -6,9 +7,11 @@ pub mod writer;
 pub use app::{
     AppConfig, BatteryModeCfg, FilterCfg, GeneralCfg, MonitorCfg, MonitorSettingsCfg, PowerCfg,
     MsaaCfg, PostProcessingCfg, QualityCfg, QualityInForce, QualityLevelCfg, QualityProfileCfg,
-    SceneQualityCfg, SceneResolutionCfg, SerializedSelector, UiCfg,
-    WindowGeom, clamp_render_scale,
+    SceneQualityCfg, SceneResolutionCfg, SerializedSelector, UiCfg, WindowGeom,
+    clamp_audio_response_noise_floor_db, clamp_audio_response_sensitivity,
+    clamp_audio_response_smoothing, clamp_render_scale, normalize_audio_response_target_app,
 };
+pub(crate) use renderer_switch::RendererSwitchConfig;
 pub use store::{ConfigLoad, ConfigStore};
 pub use wallpaper::{
     AudioCfg, EngineOptionId, EngineOptionsCfg, FramingCfg, MEDIA_INTEGRATION_DEFAULT,
@@ -35,6 +38,8 @@ fn scaling_mode(raw: &str) -> wallpaper_core::project::ScalingMode {
         ScalingMode::Fit
     } else if raw.eq_ignore_ascii_case("fit_blurred") {
         ScalingMode::FitBlurred
+    } else if raw.eq_ignore_ascii_case("fill_blurred") {
+        ScalingMode::FillBlurred
     } else {
         ScalingMode::Fill
     }

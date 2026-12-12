@@ -172,8 +172,21 @@ fn expression_forms_work_in_directives() {
 }
 
 #[test]
+fn defined_tests_presence_in_shader_conditions() {
+    let source = "#if SHADOW_PCSS_ENABLED && !defined(GRADIENT_SAMPLER)\nshadow\n#elif defined GRADIENT_SAMPLER\ngradient\n#else\nnone\n#endif\n";
+    let pcss_enabled = [combo("SHADOW_PCSS_ENABLED", "1")];
+    assert_eq!(lines(&eval_with(source, &pcss_enabled)).last(), Some(&"shadow"));
+    let with_gradient = [combo("SHADOW_PCSS_ENABLED", "1"), combo("GRADIENT_SAMPLER", "0")];
+    assert_eq!(lines(&eval_with(source, &with_gradient)).last(), Some(&"gradient"));
+    assert_eq!(eval(source), "none\n");
+
+    let source = "#define F(x) x\n#if defined(F) && !defined(MISSING)\nfunction\n#endif\n#undef F\n#if defined F\nbad\n#endif\n";
+    assert_eq!(lines(&eval(source)), ["#define F(x) x", "function", "#undef F"]);
+}
+
+#[test]
 fn unsupported_expressions_fail_when_active_and_pass_inside_an_inactive_parent() {
-    for expr in ["defined(X)", "A + 1", "A & B", "-1", "0x10", "1u", "A ? B : C", "(A", "A B"] {
+    for expr in ["defined()", "A + 1", "A & B", "-1", "0x10", "1u", "A ? B : C", "(A", "A B"] {
         let m = message(&format!("#if {expr}\n#endif\n"));
         assert!(m.contains("#if expression is unsupported"), "{expr}: {m}");
         // Inside an inactive parent the same text is never read.

@@ -43,7 +43,7 @@ fn go(e: &Expr, name: &str, width: u8, facts: &mut UseFacts) {
     match &e.kind {
         ExprKind::Ident(n) if n == name => facts.read_whole = true,
         ExprKind::Member(base, field) => {
-            if matches!(&base.kind, ExprKind::Ident(n) if n == name) {
+            if matches!(&base.peel().kind, ExprKind::Ident(n) if n == name) {
                 facts.max_component = facts.max_component.max(swizzle_need(field, width));
             } else {
                 go(base, name, width, facts);

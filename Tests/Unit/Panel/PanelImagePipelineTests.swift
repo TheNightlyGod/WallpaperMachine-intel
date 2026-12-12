@@ -47,6 +47,7 @@ private final class GatedFetcher: WorkshopThumbnailFetching, @unchecked Sendable
 final class PanelImagePipelineTests: XCTestCase {
   private var home: URL!
   private var library: URL { home.appendingPathComponent("Library", isDirectory: true) }
+  private var stills: URL { home.appendingPathComponent("Stills", isDirectory: true) }
 
   override func setUpWithError() throws {
     home = FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -62,6 +63,7 @@ final class PanelImagePipelineTests: XCTestCase {
     steam: (any WorkshopThumbnailFetching)? = nil, pixiv: (any WorkshopThumbnailFetching)? = nil
   ) -> PanelImagePipeline {
     let library = library
+    let stills = stills
     return PanelImagePipeline(
       thumbnailCache: WorkshopThumbnailCache(
         directory: home.appendingPathComponent("steam"), fetcher: steam ?? PreviewFetcher { _ in try Self.png(width: 1600, height: 900) }),
@@ -71,7 +73,7 @@ final class PanelImagePipelineTests: XCTestCase {
         directory: home.appendingPathComponent("covers"), fetcher: LibraryPreviewFetcher(root: library),
         keepsAnimation: false),
       propertyImages: PropertyImageCache(),
-      libraryRoot: { library })
+      libraryRoot: { library }, stillRoot: { stills })
   }
 
   private func writePreview(_ name: String, in folder: URL? = nil, width: Int = 1600, height: Int = 900) throws -> URL {
@@ -234,6 +236,52 @@ final class PanelImagePipelineTests: XCTestCase {
     } catch { XCTAssertTrue(error is CancellationError, "the view that left is told it was cancelled") }
   }
 
+  /// A still of "ocean" in the store's folder, and its bytes.
+  private func writeStill() throws -> (file: URL, jpeg: Data) {
+    let jpeg = try WallpaperStillStore.scaled(try Self.png(width: 1600, height: 900))
+    try FileManager.default.createDirectory(at: stills, withIntermediateDirectories: true)
+    let still = stills.appendingPathComponent(WallpaperStillStore.fileName(for: "ocean"))
+    try jpeg.write(to: still)
+    return (still, jpeg)
+  }
+
+  func testAWallpaperStillIsDecodedForTheViewUnderItsStamp() async throws {
+    let still = try writeStill().file
+    let pipeline = pipeline()
+
+    let image = try await pipeline.image(for: .wallpaperStill(file: still, stamp: 1), maxPixelSize: 800)
+    XCTAssertEqual(image.pixelSize, CGSize(width: 800, height: 450), "decoded for the view, not at the still's size")
+    XCTAssertNotNil(pipeline.cachedImage(for: .wallpaperStill(file: still, stamp: 1), maxPixelSize: 800))
+    XCTAssertNil(pipeline.cachedImage(for: .wallpaperStill(file: still, stamp: 2), maxPixelSize: 800),
+                 "a replaced still under a new stamp is another image")
+  }
+
+  func testAWallpaperStillIsReadOnlyFromTheStoresOwnFolder() async throws {
+    let (still, jpeg) = try writeStill()
+    let name = still.lastPathComponent
+    let pipeline = pipeline()
+
+    // Not the store's: a file in a folder under it, one beside it, a picture of another kind, a
+    // link out of it and a preview in the library.
+    let nested = stills.appendingPathComponent("more/\(name)")
+    let outside = home.appendingPathComponent("Elsewhere/\(name)")
+    for file in [nested, outside] {
+      try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try jpeg.write(to: file)
+    }
+    let png = stills.appendingPathComponent("picture.png")
+    try Self.png(width: 64, height: 64).write(to: png)
+    let link = stills.appendingPathComponent("link.jpg")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+    let preview = try writePreview("9/preview.jpg")
+    for file in [nested, outside, png, link, preview, stills.appendingPathComponent("missing.jpg")] {
+      do {
+        _ = try await pipeline.image(for: .wallpaperStill(file: file, stamp: 1), maxPixelSize: 800)
+        XCTFail("\(file.path) is not one of the store's stills")
+      } catch { XCTAssertEqual(error as? PanelImagePipeline.Failure, .refused, file.path) }
+    }
+  }
+
   func testAnimationsComeOnlyFromSourcesThatCanMoveAndFitTheBudget() async throws {
     let gif = library.appendingPathComponent("7/preview.gif")
     try FileManager.default.createDirectory(at: gif.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -251,6 +299,7 @@ final class PanelImagePipelineTests: XCTestCase {
       (.libraryPreview(file: outside), .refused),
       (.libraryCover(file: gif, stamp: 1), .notAnimated),
       (.pixivThumbnail(URL(string: "https://i.pximg.net/a.jpg")!), .notAnimated),
+      (.wallpaperStill(file: gif, stamp: 1), .notAnimated),
     ] {
       do {
         _ = try await pipeline.animation(for: source)

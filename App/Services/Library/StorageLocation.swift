@@ -33,13 +33,23 @@ struct StorageLocation: Codable, Equatable, Sendable {
 
     static func recordURL(support: URL) -> URL { support.appendingPathComponent(fileName) }
 
+    static func choice(support: URL) throws -> StorageLocation? {
+        do {
+            let location = try JSONDecoder().decode(Self.self, from: Data(contentsOf: recordURL(support: support)))
+            guard location.path.hasPrefix("/"), !location.id.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            return location
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
+    }
+
     static func resolve(support: URL) -> Resolution {
-        let file = recordURL(support: support)
-        guard FileManager.default.fileExists(atPath: file.path) else { return .support }
-        guard let data = try? Data(contentsOf: file),
-              let location = try? JSONDecoder().decode(StorageLocation.self, from: data),
-              location.path.hasPrefix("/"), !location.id.isEmpty else { return .unavailable(nil) }
-        return marker(at: location.url) == location.id ? .chosen(location.url) : .unavailable(location)
+        do {
+            guard let location = try choice(support: support) else { return .support }
+            return marker(at: location.url) == location.id ? .chosen(location.url) : .unavailable(location)
+        } catch {
+            return .unavailable(nil)
+        }
     }
 
     /// Records `location`, or the app-support folder for nil. Atomic: a crash leaves the old

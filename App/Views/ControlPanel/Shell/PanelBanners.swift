@@ -12,29 +12,8 @@ struct PanelBanners: View {
     let message = controller.errors.message ?? controller.errors.downloadMessage
     let drive = controller.libraryDriveMessage
     let held = controller.heldWallpapers
-    let update = AppUpdateNotice(store: controller.updater)
-    let showsUpdate = update != nil && !controller.updater.isDeferred
-      && (controller.updater.state.availableVersion == nil
-        || controller.updater.state.availableVersion != controller.updater.skippedVersion)
-    let hasContent = message != nil || drive != nil || !held.isEmpty || showsUpdate
+    let hasContent = message != nil || drive != nil || !held.isEmpty
     VStack(spacing: 8) {
-      if showsUpdate, let update {
-        BannerRow(systemImage: "arrow.down.circle", tint: Color.accentColor, message: update.title) {
-          Button("View update") {
-            controller.launch(PanelActionCoordinator.key("openUpdates")) {
-              try await controller.openSettings(.about)
-            }
-          }
-          Button(update.kind == .installed ? L("Dismiss") : L("Remind Me Later")) {
-            controller.launch(PanelActionCoordinator.key("deferUpdate")) {
-              if update.kind == .installed { try await controller.dismissRecentUpdate() }
-              else { try await controller.postponeUpdate() }
-            }
-          }
-        }
-        .controlSize(.small)
-        .accessibilityIdentifier("app-update-banner")
-      }
       if let message {
         ErrorBanner(message: message) { controller.dismissError() }
       }
@@ -65,13 +44,15 @@ private struct ErrorBanner: View {
       systemImage: "exclamationmark.triangle.fill", tint: theme.surface.danger.color,
       message: message
     ) {
+      // The frame and the hit shape belong to the label: outside it, a plain button still takes
+      // clicks only on the glyph's own pixels.
       Button(action: dismiss) {
         Image(systemName: "xmark").font(.system(size: 10.5, weight: .bold))
+          .frame(width: 24, height: 24)
+          .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .foregroundStyle(theme.surface.danger.color)
-      .frame(width: 22, height: 22)
-      .contentShape(Rectangle())
       .help(L("Dismiss error"))
       .accessibilityLabel(Text(verbatim: L("Dismiss error")))
       .accessibilityIdentifier("dismiss-error")
@@ -161,11 +142,12 @@ private struct BannerRow<Trailing: View>: View {
     .padding(.horizontal, 12)
     .padding(.vertical, 8)
     .frame(minWidth: 0)
-    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    .overlay {
-      RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .strokeBorder(tint.opacity(0.3), lineWidth: 0.5)
-    }
+    .background(tint.opacity(0.12), in: shape)
+    .overlay { shape.strokeBorder(tint.opacity(0.3), lineWidth: 0.5) }
     .accessibilityElement(children: .contain)
+  }
+
+  private var shape: RoundedRectangle {
+    RoundedRectangle(cornerRadius: PanelCardSurface.cornerRadius, style: .continuous)
   }
 }

@@ -76,10 +76,20 @@ enum ClientPaths {
     /// The posters installed as the macOS desktop picture and the journal of the originals they
     /// replaced (docs/features/desktop-picture.md).
     static var desktopPostersURL: URL { supportURL.appendingPathComponent("DesktopPosters") }
+    /// The lock screen's journal of the native selections it replaced (docs/features/lock-screen.md).
+    static var lockScreenURL: URL { supportURL.appendingPathComponent("LockScreen") }
     /// What running scenes last reported about being drawn, for the Compatibility card.
     static var sceneDrawVerdictsURL: URL { supportURL.appendingPathComponent("SceneDrawVerdicts.json") }
     /// Each wallpaper's measured energy use.
     static var energyRatingsURL: URL { supportURL.appendingPathComponent("EnergyRatings.json") }
+    /// Each wallpaper's recorded activation count and active duration.
+    static var usageStatsURL: URL { supportURL.appendingPathComponent("UsageStats.json") }
+    /// Event-driven read-only snapshot of active wallpapers, playback, mute and presentation mode
+    /// for external tools such as Raycast, SketchyBar or Stream Deck.
+    static var automationStatusURL: URL { supportURL.appendingPathComponent("status.json") }
+    /// The folders the library follows and what each link imported (docs/features/linked-folders.md).
+    /// Local to this Mac: backups and sync folders leave it out.
+    static var linkedFoldersURL: URL { supportURL.appendingPathComponent(LinkedFolderStore.fileName) }
     /// A wallpaper's saved settings file: its properties, framing and engine options.
     static func wallpaperSettingsURL(wallpaperID: String) -> URL {
         supportURL.appendingPathComponent("wallpapers", isDirectory: true).appendingPathComponent(wallpaperID + ".json")
@@ -94,6 +104,10 @@ enum ClientPaths {
     static var spacePosterCacheURL: URL { cacheURL.appendingPathComponent("SpacePosters", isDirectory: true) }
     /// The settled poster each wallpaper last had on each display, for a wallpaper that comes back.
     static var settledPosterCacheURL: URL { cacheURL.appendingPathComponent("SettledPosters", isDirectory: true) }
+    /// A still of each wallpaper as it last looked on a desktop, for pictures larger than its preview.
+    static var wallpaperStillCacheURL: URL { cacheURL.appendingPathComponent("WallpaperStills", isDirectory: true) }
+    /// Cached post-download/post-import background compatibility pre-check verdicts.
+    static var compatibilityCacheURL: URL { cacheURL.appendingPathComponent("CompatibilityCache.json") }
     /// The saved Steam sign-in. Kept out of backups so a token never travels to a backup drive.
     static func steamSessionURL(in support: URL = supportURL) -> URL {
         support.appendingPathComponent("SteamSession", isDirectory: true)

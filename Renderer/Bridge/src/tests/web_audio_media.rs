@@ -438,6 +438,92 @@ async fn the_spectrum_a_page_reads_is_the_one_the_renderer_produced() {
 }
 
 #[tokio::test]
+async fn lock_screen_audio_demand_keeps_capture_open_while_desktop_is_suspended() {
+    use crate::engine::AudioCaptureDemand;
+    let engine = FakeEngineFacade::default();
+    let bridge = web_bridge(&engine).await;
+
+    // Desktop locked: presentation is suspended, no desktop audio consumer runs.
+    bridge.set_presentation_suspended(true).await.unwrap();
+    assert_eq!(audio_consumers(&bridge).await, 0);
+
+    // Extension reports an active lock-screen audio consumer: tap opens even
+    // while desktop presentation stays suspended.
+    bridge.set_lock_screen_audio_demand(true).await.unwrap();
+    assert_eq!(
+        engine.audio_capture_demands().last().copied(),
+        Some(AudioCaptureDemand {
+            suspended: false,
+            external_consumers: true,
+        })
+    );
+    assert_eq!(audio_consumers(&bridge).await, 1);
+
+    // User pause overrides lock-screen audio demand and closes the tap.
+    bridge.pause_all().await.unwrap();
+    assert_eq!(
+        engine.audio_capture_demands().last().copied(),
+        Some(AudioCaptureDemand {
+            suspended: true,
+            external_consumers: false,
+        })
+    );
+    assert_eq!(audio_consumers(&bridge).await, 0);
+
+    // Resuming playback while lock-screen demand is still active re-opens the tap.
+    bridge.play_all().await.unwrap();
+    assert_eq!(
+        engine.audio_capture_demands().last().copied(),
+        Some(AudioCaptureDemand {
+            suspended: false,
+            external_consumers: true,
+        })
+    );
+    assert_eq!(audio_consumers(&bridge).await, 1);
+
+    // Dropping lock-screen demand closes the tap again.
+    bridge.set_lock_screen_audio_demand(false).await.unwrap();
+    assert_eq!(
+        engine.audio_capture_demands().last().copied(),
+        Some(AudioCaptureDemand {
+            suspended: true,
+            external_consumers: false,
+        })
+    );
+    assert_eq!(audio_consumers(&bridge).await, 0);
+}
+
+#[tokio::test]
+async fn lock_screen_full_spectrum_preserves_all_224_unclamped_bands() {
+    let engine = FakeEngineFacade::default();
+    let bridge = web_bridge(&engine).await;
+
+    assert!(bridge.lock_screen_audio_spectrum().unwrap().is_none());
+
+    let mut bands = [0.0_f32; wallpaper_core::AudioSpectrumFull::BAND_COUNT];
+    bands[0] = 1.45;
+    bands[64] = 0.8;
+    bands[128] = 1.25;
+    bands[192] = 0.6;
+    bands[223] = 0.35;
+    engine.set_audio_spectrum_full(Some(wallpaper_core::AudioSpectrumFull {
+        generation: 99,
+        stereo: true,
+        bands,
+    }));
+
+    let exported = bridge.lock_screen_audio_spectrum().unwrap().unwrap();
+    assert_eq!(exported.generation, 99);
+    assert!(exported.stereo);
+    assert_eq!(exported.bands.len(), 224);
+    assert_eq!(exported.bands[0], 1.45);
+    assert_eq!(exported.bands[64], 0.8);
+    assert_eq!(exported.bands[128], 1.25);
+    assert_eq!(exported.bands[192], 0.6);
+    assert_eq!(exported.bands[223], 0.35);
+}
+
+#[tokio::test]
 async fn web_wallpapers_report_their_media_integration_consent() {
     let engine = FakeEngineFacade::default();
     let bridge = web_bridge(&engine).await;
@@ -745,6 +831,53 @@ async fn scene_media_handles_follow_consent_so_nothing_reads_the_player_without_
         bridge.system_media_scene_handles().await.unwrap().is_empty(),
         "turning the setting back off stops the source again"
     );
+}
+
+#[tokio::test]
+async fn media_scene_instances_follow_reloads_consent_and_presentation() {
+    let engine = FakeEngineFacade::default();
+    let mut display = display_snapshot(7);
+    display.handle = Some(SceneHandle::new(11));
+    engine.set_snapshot(vec![display]);
+    let bridge = BridgeBuilder::new(engine.clone())
+        .with_state(crate::actor::state::BridgeActorState::default()).build().unwrap();
+    bridge.inject_scene_wallpaper_config_for_test("100", "Scene").await;
+    bridge.set_display_config_enabled("100".into(), "7".into(), true).await.unwrap();
+    bridge.apply_wallpaper_options("100".into(), true).await.unwrap();
+    let mut scene = wallpaper_core::SceneWindowEntry {
+        display_id: 7,
+        handle: SceneHandle::new(11),
+        load_id: 101,
+        desc: engine.rendered_scenes()[0].clone(),
+        window_number: Some(17),
+        parked: false,
+        ready: true,
+    };
+    engine.set_scene_windows(vec![scene.clone()]);
+    let first = bridge.system_media_scenes().await.unwrap();
+    assert_eq!(first, vec![crate::api::BridgeSystemMediaScene { handle: 11, load_id: 101 }]);
+
+    scene.load_id = 102;
+    engine.set_scene_windows(vec![scene.clone()]);
+    let replacement = bridge.system_media_scenes().await.unwrap();
+    assert_ne!(replacement, first);
+    assert_eq!(replacement[0].handle, first[0].handle);
+
+    bridge.set_display_presentation_suspended("7".into(), true).await.unwrap();
+    assert!(bridge.system_media_scenes().await.unwrap().is_empty());
+    bridge.set_display_presentation_suspended("7".into(), false).await.unwrap();
+    assert_eq!(bridge.system_media_scenes().await.unwrap(), replacement);
+
+    bridge.set_media_integration_enabled("100".into(), false).await.unwrap();
+    assert!(bridge.system_media_scenes().await.unwrap().is_empty());
+    bridge.set_media_integration_enabled("100".into(), true).await.unwrap();
+    assert_eq!(bridge.system_media_scenes().await.unwrap(), replacement);
+
+    scene.parked = true;
+    engine.set_scene_windows(vec![scene]);
+    assert!(bridge.system_media_scenes().await.unwrap().is_empty());
+    engine.set_scene_windows(Vec::new());
+    assert!(bridge.system_media_scenes().await.unwrap().is_empty());
 }
 
 /// Consent says a wallpaper *may* receive media. It does not say anything is
@@ -1209,6 +1342,119 @@ async fn metalfx_upscaling_defaults_off_and_survives_a_restart() {
         restarted_engine.metalfx_upscaling_calls().last().copied(),
         Some(true),
         "a saved opt-in has to be pushed back into the renderer"
+    );
+}
+
+#[tokio::test]
+async fn audio_response_tuning_and_target_app_clamp_propagate_live_and_survive_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = crate::config::ConfigStore::open(temp.path().to_path_buf());
+    let engine = FakeEngineFacade::default();
+    let bridge = BridgeBuilder::new(engine.clone())
+        .with_config_store(store.clone())
+        .build()
+        .unwrap();
+
+    let initial = bridge.settings_snapshot().await.unwrap();
+    assert_eq!(initial.audio_response_sensitivity, 1.0);
+    assert_eq!(initial.audio_response_noise_floor_db, -48.0);
+    assert_eq!(initial.audio_response_smoothing, 0.0);
+    assert_eq!(initial.audio_response_target_app, None);
+
+    // Non-finite inputs are rejected cleanly without mutating state.
+    assert!(
+        bridge
+            .set_audio_response_tuning(f32::NAN, -48.0, 0.0)
+            .await
+            .is_err()
+    );
+    assert!(engine.audio_response_tuning_calls().is_empty());
+
+    // Out-of-range finite values clamp and propagate immediately without reopening scenes.
+    let clamped = bridge
+        .set_audio_response_tuning(9.5, -100.0, 1.5)
+        .await
+        .unwrap()
+        .settings;
+    assert_eq!(clamped.audio_response_sensitivity, 4.0);
+    assert_eq!(clamped.audio_response_noise_floor_db, -72.0);
+    assert_eq!(clamped.audio_response_smoothing, 0.90);
+    assert_eq!(
+        engine.audio_response_tuning_calls().last().copied(),
+        Some(wallpaper_core::AudioResponseTuning {
+            sensitivity: 4.0,
+            noise_floor_db: -72.0,
+            smoothing: 0.90,
+        })
+    );
+
+    let tuned = bridge
+        .set_audio_response_tuning(1.5, -54.0, 0.4)
+        .await
+        .unwrap()
+        .settings;
+    assert_eq!(tuned.audio_response_sensitivity, 1.5);
+    assert_eq!(tuned.audio_response_noise_floor_db, -54.0);
+    assert_eq!(tuned.audio_response_smoothing, 0.4);
+
+    // Target app trims whitespace and collapses blank strings to None.
+    let targeted = bridge
+        .set_audio_response_target_app(Some("  com.spotify.client  ".to_owned()))
+        .await
+        .unwrap()
+        .settings;
+    assert_eq!(
+        targeted.audio_response_target_app.as_deref(),
+        Some("com.spotify.client")
+    );
+    assert_eq!(
+        engine.audio_response_target_app_calls().last(),
+        Some(&Some("com.spotify.client".to_owned()))
+    );
+    assert!(
+        engine.rendered_scenes().is_empty(),
+        "audio response tuning and target app must never reopen scenes"
+    );
+
+    drop(bridge);
+    let restarted_engine = FakeEngineFacade::default();
+    let restarted = BridgeBuilder::new(restarted_engine.clone())
+        .with_config_store(store)
+        .build()
+        .unwrap();
+    let loaded = restarted.settings_snapshot().await.unwrap();
+    assert_eq!(loaded.audio_response_sensitivity, 1.5);
+    assert_eq!(loaded.audio_response_noise_floor_db, -54.0);
+    assert_eq!(loaded.audio_response_smoothing, 0.4);
+    assert_eq!(
+        loaded.audio_response_target_app.as_deref(),
+        Some("com.spotify.client")
+    );
+    restarted.bootstrap().await.unwrap();
+    assert_eq!(
+        restarted_engine.audio_response_tuning_calls().last().copied(),
+        Some(wallpaper_core::AudioResponseTuning {
+            sensitivity: 1.5,
+            noise_floor_db: -54.0,
+            smoothing: 0.4,
+        }),
+        "saved tuning must be pushed back into the C++ atomics on launch"
+    );
+    assert_eq!(
+        restarted_engine.audio_response_target_app_calls().last(),
+        Some(&Some("com.spotify.client".to_owned())),
+        "saved target app must be pushed to the capture lane on launch"
+    );
+
+    let cleared = restarted
+        .set_audio_response_target_app(Some("   ".to_owned()))
+        .await
+        .unwrap()
+        .settings;
+    assert_eq!(cleared.audio_response_target_app, None);
+    assert_eq!(
+        restarted_engine.audio_response_target_app_calls().last(),
+        Some(&None)
     );
 }
 

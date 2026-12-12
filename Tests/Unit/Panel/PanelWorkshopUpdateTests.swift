@@ -15,6 +15,26 @@ final class PanelWorkshopUpdateTests: MediaPanelTestCase {
       videoCount: UInt64(ids.count), webpageCount: 0, unknownCount: 0)
   }
 
+  func testOpeningTheInstalledInspectorLoadsDetailsAndRefreshesItsCachedRow() async throws {
+    let details = WorkshopItem(id: "123", title: "Remote title", creator: "Creator", summary: "", previewURL: nil,
+                               tags: ["Video", "3840 x 2160", "Nature", "Everyone"], size: 1, subscriptions: 0)
+    let updates = WorkshopUpdateStore(defaults: try TemporaryDefaults.make(for: self).defaults, fetch: { _ in [details] })
+    let panel = try makeBrowsingPanel(service: WorkshopDetailsStub().service, updates: updates)
+    panel.store.librarySnapshot = installed(["123"])
+    panel.store.appSnapshot.selectedWallpaperId = "123"
+    let controller = panel.controller
+    XCTAssertNil(controller.libraryRow(id: "123")?.resolution)
+    controller.start()
+    try await controller.navigate(.wallpaper)
+    _ = controller.inspectorOptions(for: "123")
+    try await waitFor { !updates.isLoadingDetails && updates.details["123"] != nil }
+    let row = try XCTUnwrap(controller.libraryRow(id: "123"))
+    XCTAssertEqual(row.resolution, "3840 x 2160")
+    XCTAssertEqual(row.tags, details.tags)
+    XCTAssertFalse(row.isUpdateAvailable)
+    controller.stop()
+  }
+
   func testOnlyAnInstalledWallpaperThatItsAuthorChangedCanBeUpdated() async throws {
     // Installed two hours ago; its author changed it an hour ago.
     let changed = WorkshopItem(
@@ -59,6 +79,40 @@ final class PanelWorkshopUpdateTests: MediaPanelTestCase {
     XCTAssertEqual(controller.downloadRequestRows.first?.stage, .setup)
     try await controller.updateAllWorkshopItems()
     XCTAssertEqual(panel.workshop.downloadRequests.count, 1, "asking again keeps the one request")
+  }
+
+  /// Settings' **View in Installed** switches to Installed filtered to wallpapers with available
+  /// updates, clearing any prior search or conflicting filter so none of them are hidden.
+  func testShowInstalledUpdatesNavigatesToInstalledFilteredToUpdates() async throws {
+    let changed = WorkshopItem(
+      id: "123", title: "Changed", creator: "Creator", summary: "", previewURL: nil, tags: ["Video"],
+      size: 1, subscriptions: 0, timeUpdated: Date().addingTimeInterval(-3600))
+    let updates = WorkshopUpdateStore(
+      defaults: try TemporaryDefaults.make(for: self).defaults, fetch: { _ in [changed] })
+    let panel = try makeBrowsingPanel(service: WorkshopDetailsStub().service, updates: updates)
+    let controller = panel.controller
+    let folder = panel.root.appendingPathComponent("Library/123")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let manifest = folder.appendingPathComponent("project.json")
+    try Data("{}".utf8).write(to: manifest)
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date().addingTimeInterval(-7200)], ofItemAtPath: manifest.path)
+    panel.store.librarySnapshot = installed(["123", "456"])
+    try await controller.checkWorkshopUpdates()
+    try await waitFor { !updates.isChecking }
+
+    controller.library.setText("nonexistent")
+    controller.library.setRequired(LibraryFilterCatalog.favoriteTag, true)
+    try await controller.navigate(.settings)
+    XCTAssertEqual(controller.navigation.selection, .settings)
+
+    try await controller.showInstalledUpdates()
+    XCTAssertEqual(controller.navigation.selection, .wallpaper)
+    XCTAssertEqual(controller.library.filter.text, "")
+    XCTAssertEqual(controller.library.filter.requiredTags, [LibraryFilterCatalog.updateTag])
+    XCTAssertEqual(controller.library.filter.excludedTags, [])
+    XCTAssertNil(controller.library.filter.collectionID)
+    XCTAssertEqual(controller.library.visibleRows.map(\.id), ["123"])
   }
 
   /// Reinstalling downloads an installed wallpaper again, so it needs a wallpaper that is installed
@@ -112,6 +166,43 @@ final class PanelWorkshopUpdateTests: MediaPanelTestCase {
     gate.answer(false)
     await asking.value
     XCTAssertFalse(controller.isStoreBusy)
+  }
+
+  func testDismissingAnUpdateHidesItsNoticeAndReducesTheUpdateCount() async throws {
+    let remoteUpdated = Date().addingTimeInterval(-3600)
+    let changed = WorkshopItem(
+      id: "123", title: "Changed", creator: "Creator", summary: "", previewURL: nil, tags: ["Video"],
+      size: 1, subscriptions: 0, timeUpdated: remoteUpdated)
+    let updates = WorkshopUpdateStore(
+      defaults: try TemporaryDefaults.make(for: self).defaults, fetch: { _ in [changed] })
+    let panel = try makeBrowsingPanel(service: WorkshopDetailsStub().service, updates: updates)
+    let controller = panel.controller
+    let folder = panel.root.appendingPathComponent("Library/123")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let manifest = folder.appendingPathComponent("project.json")
+    try Data("{}".utf8).write(to: manifest)
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date().addingTimeInterval(-7200)], ofItemAtPath: manifest.path)
+    panel.store.librarySnapshot = installed(["123", "456"])
+
+    try await controller.checkWorkshopUpdates()
+    try await waitFor { !updates.isChecking }
+    XCTAssertEqual(controller.workshopUpdates.count, 1)
+    XCTAssertEqual(controller.workshopUpdateNotice(for: "123")?.canDismiss, true)
+
+    do {
+      try await controller.dismissWorkshopUpdate(id: "456")
+      XCTFail("an installed item with no available update cannot be dismissed")
+    } catch is InvalidControlValue {}
+    do {
+      try await controller.dismissWorkshopUpdate(id: "999")
+      XCTFail("an item that is not installed cannot be dismissed")
+    } catch is WallpaperActionError {}
+
+    try await controller.dismissWorkshopUpdate(id: "123")
+    XCTAssertEqual(controller.workshopUpdates.count, 0)
+    XCTAssertNil(controller.workshopUpdateNotice(for: "123"))
+    XCTAssertEqual(updates.dismissedUpdateDate(for: "123"), remoteUpdated)
   }
 }
 

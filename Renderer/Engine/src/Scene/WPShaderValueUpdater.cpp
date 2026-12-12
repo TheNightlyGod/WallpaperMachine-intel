@@ -273,12 +273,20 @@ ShaderValue Vec(std::initializer_list<float> values) {
 /// The first four lanes of `slot`'s family in a table of 13 names, or null past it.
 bool SlotInRange(uint32_t slot) { return slot < 13; }
 
-uint64_t HashFloats(uint64_t hash, const float* values, std::size_t count) {
-    const auto* bytes = reinterpret_cast<const unsigned char*>(values);
-    for (std::size_t i = 0; i < count * sizeof(float); ++i) {
+/// Remaining normalized parallax travel at or below which easing snaps to the
+/// target cursor position (sub-pixel even on 4K canvases, and well above float32 ULP).
+constexpr float kParallaxSettleEpsilon = 1e-4f;
+
+uint64_t HashBytes(uint64_t hash, const void* data, std::size_t size) {
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    for (std::size_t i = 0; i < size; ++i) {
         hash = (hash ^ bytes[i]) * 0x100000001b3ULL;
     }
     return hash;
+}
+
+uint64_t HashFloats(uint64_t hash, const float* values, std::size_t count) {
+    return HashBytes(hash, values, count * sizeof(float));
 }
 
 bool ReadsAudioSpectrum(const WPUniformInfo& info) {
@@ -394,17 +402,39 @@ void WPShaderValueUpdater::FrameBegin() {
     // `cameraparallaxdelay: 0`) follows the cursor at once.
     m_mousePosLast = m_mousePos;
     m_mousePos     = m_mousePosInput;
-    const std::array<float, 2> target { std::clamp(m_mousePosInput[0], 0.0f, 1.0f),
-                                        std::clamp(m_mousePosInput[1], 0.0f, 1.0f) };
+    const std::array<float, 2> target {
+        std::isfinite(m_mousePosInput[0]) ? std::clamp(m_mousePosInput[0], 0.0f, 1.0f)
+                                          : m_parallaxPos[0],
+        std::isfinite(m_mousePosInput[1]) ? std::clamp(m_mousePosInput[1], 0.0f, 1.0f)
+                                          : m_parallaxPos[1],
+    };
     double step = 1.0;
     if (m_parallax.delay > 0.0f) {
         const double frame_time = m_scene != nullptr ? m_scene->frameTime : 0.0;
         step = std::clamp((1.0 - m_parallax.delay / 3.0) * 10.0 * frame_time, 0.0, 1.0);
     }
     for (std::size_t axis = 0; axis < 2; ++axis) {
-        m_parallaxPos[axis] = static_cast<float>(
-            algorism::lerp(step, m_parallaxPos[axis], target[axis]));
+        const float prev = m_parallaxPos[axis];
+        float       next = static_cast<float>(algorism::lerp(step, prev, target[axis]));
+        if (step > 0.0 && (std::abs(target[axis] - next) <= kParallaxSettleEpsilon ||
+                           (next == prev && prev != target[axis]))) {
+            next = target[axis];
+        }
+        m_parallaxPos[axis] = next;
     }
+}
+
+bool WPShaderValueUpdater::ParallaxEasingActive() const {
+    if (! m_parallax.enable || ! m_user_parallax || m_parallax.mouseinfluence == 0.0f ||
+        m_parallax.delay <= 0.0f || m_parallax.delay >= 3.0f) {
+        return false;
+    }
+    for (std::size_t axis = 0; axis < 2; ++axis) {
+        if (! std::isfinite(m_mousePosInput[axis])) continue;
+        const float target = std::clamp(m_mousePosInput[axis], 0.0f, 1.0f);
+        if (m_parallaxPos[axis] != target) return true;
+    }
+    return false;
 }
 
 void WPShaderValueUpdater::FrameEnd() {}
@@ -484,7 +514,7 @@ bool WPShaderValueUpdater::ParallaxMovesDraw(const WPUniformInfo& info, const Sc
         m_parallax.mouseinfluence == 0.0f) {
         return false;
     }
-    if (! (info.has_M || info.has_MVP || info.has_MI || info.has_MVPI)) return false;
+    if (! (info.has_M || info.has_AM || info.has_MVP || info.has_MI || info.has_MVPI)) return false;
     const SceneCamera* camera = CameraNamed(camera_name);
     if (camera == nullptr || camera_name == "effect" || camera->IsLayerLocal()) return false;
     // Without node data nothing says how deep the draw is.
@@ -572,6 +602,50 @@ uint64_t WPShaderValueUpdater::PointerStateHash(SceneNode* node, uint32_t materi
         const std::array<float, 4> state { depth[0], depth[1], m_parallax.amount,
                                          m_parallax.mouseinfluence };
         fold(state.data(), state.size());
+    }
+    return sampled ? (hash == 0 ? 1 : hash) : 0;
+}
+
+std::optional<uint64_t> WPShaderValueUpdater::ParallaxStateHash(
+    SceneNode* node, uint32_t material_slot, const std::string& camera_override) const {
+    if (m_scene == nullptr || node == nullptr) return std::nullopt;
+    const auto* info = FindUniformInfo(node, material_slot);
+    if (info == nullptr) return std::nullopt;
+    uint64_t hash    = 0xcbf29ce484222325ULL;
+    bool     sampled = false;
+    if (info->has_PARALLAXPOSITION) {
+        std::array<float, 2> position { 0.5f, 0.5f };
+        if (m_parallax.enable && m_user_parallax) {
+            position = { 0.5f + (m_parallaxPos[0] - 0.5f) * m_parallax.mouseinfluence,
+                         0.5f - (m_parallaxPos[1] - 0.5f) * m_parallax.mouseinfluence };
+        }
+        for (float& value : position) {
+            if (value == 0.0f) value = 0.0f;
+        }
+        const uint32_t tag = 1u;
+        hash               = HashBytes(hash, &tag, sizeof(tag));
+        hash               = HashFloats(hash, position.data(), position.size());
+        sampled            = true;
+    }
+    const auto& camera_name = camera_override.empty() ? node->Camera() : camera_override;
+    const auto* material =
+        node->Mesh() != nullptr ? node->Mesh()->MaterialForSlot(material_slot) : nullptr;
+    const bool               compose = material != nullptr && SamplesScreenBackground(*material);
+    const WPShaderValueData* data    = FindNodeData(node, material_slot);
+    if (ParallaxMovesDraw(*info, node, camera_name, data, compose, nullptr)) {
+        const SceneCamera* draw_camera = CameraNamed(camera_name);
+        const SceneCamera* view_camera =
+            compose && m_scene->activeCamera != nullptr ? m_scene->activeCamera : draw_camera;
+        if (view_camera == nullptr) return std::nullopt;
+        const Vector2d offset = DrawParallaxOffset(node, *view_camera, data, compose);
+        const std::array<double, 2> displacement {
+            offset.x() == 0.0 ? 0.0 : offset.x(),
+            offset.y() == 0.0 ? 0.0 : offset.y(),
+        };
+        const uint32_t tag = 2u;
+        hash               = HashBytes(hash, &tag, sizeof(tag));
+        hash               = HashBytes(hash, displacement.data(), sizeof(displacement));
+        sampled            = true;
     }
     return sampled ? (hash == 0 ? 1 : hash) : 0;
 }
@@ -843,7 +917,7 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* node, uint32_t material_slo
                 const Matrix4f matrix = pose[bone].matrix();
                 std::memcpy(packed.data() + bone * 16, matrix.data(), 16 * sizeof(float));
             }
-            write(G_BONES, ShaderValue(packed.data(), packed.size()));
+            write(G_BONES, packed);
         }
     }
     // A SKINNING_ALPHA puppet's per-bone alpha from the same evaluation (0x140206430 points
@@ -852,7 +926,7 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* node, uint32_t material_slo
         auto& layer = const_cast<WPShaderValueData*>(data)->puppet_layer;
         layer.genFrame(m_scene->elapsingTime);
         const auto alpha = layer.boneAlpha();
-        if (! alpha.empty()) write(G_BONESALPHA, ShaderValue(alpha.data(), alpha.size()));
+        if (! alpha.empty()) write(G_BONESALPHA, alpha);
     }
     if (info->has_MORPH && data != nullptr && data->puppet_layer.hasPuppet()) {
         auto& layer = const_cast<WPShaderValueData*>(data)->puppet_layer;
@@ -868,7 +942,7 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* node, uint32_t material_slo
     }
     if (info->has_BLENDMAP) {
         if (const auto weights = TextureChannelWeights(node); ! weights.empty()) {
-            write(G_BLENDMAP, ShaderValue(weights.data(), weights.size()));
+            write(G_BLENDMAP, weights);
         }
     }
 
@@ -935,7 +1009,7 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* node, uint32_t material_slo
                 }
             }
         }
-        write(G_VIEWPORTVIEWPROJECTIONS, ShaderValue(matrices.data(), matrices.size()));
+        write(G_VIEWPORTVIEWPROJECTIONS, matrices);
     }
 
     // The native draw loop publishes the offset before drawing the object.
@@ -1040,18 +1114,21 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* node, uint32_t material_slo
             if (! SlotInRange(static_cast<uint32_t>(slot)) || slot >= info->texs.size()) continue;
             const auto target = m_scene->renderTargets.find(target_name);
             if (target == m_scene->renderTargets.end()) continue;
-            const float width  = static_cast<float>(target->second.width);
-            const float height = static_cast<float>(target->second.height);
+            const auto& buffer = target->second;
             const auto& flags  = info->texs[slot];
             if (flags.has_resolution) {
-                write(WE_GLTEX_RESOLUTION_NAMES[slot], Vec({ width, height, width, height }));
+                const float w = static_cast<float>(buffer.use_authored_resolution ? buffer.authored_width : buffer.width);
+                const float h = static_cast<float>(buffer.use_authored_resolution ? buffer.authored_height : buffer.height);
+                write(WE_GLTEX_RESOLUTION_NAMES[slot], std::array { w, h, w, h });
             }
             if (flags.has_mipmap) {
                 write(WE_GLTEX_MIPMAPINFO_NAMES[slot],
-                      ShaderValue(static_cast<float>(target->second.mipmap_level)));
+                      ShaderValue(static_cast<float>(buffer.mipmap_level)));
             }
-            if (flags.has_texel && target->second.width > 0 && target->second.height > 0) {
-                write(WE_GLTEX_TEXEL_NAMES[slot], Vec({ 1.0f / width, 1.0f / height, width, height }));
+            if (flags.has_texel && buffer.width > 0 && buffer.height > 0) {
+                const float w = static_cast<float>(buffer.width);
+                const float h = static_cast<float>(buffer.height);
+                write(WE_GLTEX_TEXEL_NAMES[slot], std::array { 1.0f / w, 1.0f / h, w, h });
             }
         }
     }
@@ -1145,10 +1222,10 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* node, uint32_t material_slo
     // ---- lights
     if (info->has_LP || info->has_LCP || info->has_LCR) {
         const auto& legacy = PackedLights(false).legacy;
-        write(G_LP, ShaderValue(legacy.positions.data(), legacy.positions.size()));
-        write(G_LCP, ShaderValue(legacy.colors.data(), legacy.colors.size()));
+        write(G_LP, legacy.positions);
+        write(G_LCP, legacy.colors);
         if (info->has_LCR) {
-            write(G_LCR, ShaderValue(legacy.color_radius.data(), legacy.color_radius.size()));
+            write(G_LCR, legacy.color_radius);
         }
     }
     if (info->has_LIGHTS_V1) {
@@ -1168,7 +1245,7 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* node, uint32_t material_slo
         } };
         for (const auto& [name, values] : arrays) {
             if (values->empty()) continue;
-            write(name, ShaderValue(values->data(), values->size()));
+            write(name, *values);
         }
     }
 
@@ -1182,7 +1259,7 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* node, uint32_t material_slo
         } };
         for (const auto& [name, values] : arrays) {
             if (values->empty()) continue;
-            write(name, ShaderValue(values->data(), values->size()));
+            write(name, *values);
         }
     }
 
@@ -1194,7 +1271,7 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* node, uint32_t material_slo
         ForEachBoundSpectrum(*info, snapshot, [&](std::string_view name, std::span<const float> bands) {
             m_audioPack.assign(bands.size() * 4, 0.0f);
             for (std::size_t i = 0; i < bands.size(); ++i) m_audioPack[i * 4] = bands[i];
-            write(name, ShaderValue(m_audioPack.data(), m_audioPack.size()));
+            write(name, m_audioPack);
         });
     }
 }

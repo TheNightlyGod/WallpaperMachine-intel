@@ -286,7 +286,7 @@ def preconditions(suspend_vm: bool, allow_battery: bool = False) -> list[str]:
             print(f"{MARK.warn} on battery power: every window of this run measures on it")
         else:
             problems.append("not on AC power (pass --allow-battery to measure on battery)")
-    if re.search(r"^\s*lowpowermode\s+1\b", output(["pmset", "-g"]) or "", re.MULTILINE):
+    if re.search(r"^\s*(?:lowpowermode|powermode)\s+1\b", output(["pmset", "-g"]) or "", re.MULTILINE):
         problems.append("Low Power Mode is on")
     therm = output(["pmset", "-g", "therm"]) or ""
     limit = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", therm)

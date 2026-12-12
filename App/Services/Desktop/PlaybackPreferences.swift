@@ -5,6 +5,27 @@ enum DisplaySleepAction: String, Codable, CaseIterable, Sendable {
     case stop
 }
 
+/// How the previous wallpaper's held picture leaves once the new wallpaper has drawn.
+enum SwitchTransitionStyle: String, Codable, CaseIterable, Sendable {
+    /// Replaces the held picture immediately with no animation.
+    case none
+    /// Cross-fades the held picture out (the default).
+    case fade
+    /// Slides the held picture off the display.
+    case slide
+    /// Zooms the held picture gently while fading it out.
+    case zoomFade
+    /// Wipes the held picture away across the display.
+    case wipe
+
+    /// Forward-compatible decoding: an unrecognized style from a newer build falls back to `.fade`.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = Self(rawValue: raw) ?? .fade
+    }
+}
+
 enum OtherAudioAction: String, Codable, CaseIterable, Sendable {
     case keepRunning
     /// Keep playing, each wallpaper at a share of its own volume
@@ -42,8 +63,22 @@ enum OtherAppInFrontAction: String, Codable, CaseIterable, Sendable {
 
 /// What a wallpaper does while other windows cover its display's working area.
 enum DesktopCoveredAction: String, Codable, CaseIterable, Sendable {
+    /// The covered display alone holds its last frame.
     case pause
+    /// Every wallpaper keeps playing, silenced, once windows cover each display that shows one.
+    case mute
+    /// Every wallpaper keeps playing at a share of its own volume
+    /// (`PlaybackPreferences.otherAudioVolume`, the level other-app sound uses too) once windows
+    /// cover each display that shows one.
+    case reduceVolume
     case keepRunning
+
+    /// Whether it acts on sound instead of presentation. Wallpaper sound is one channel for every
+    /// display, so these act only once no wallpaper is left in view uncovered.
+    var actsOnSound: Bool { self == .mute || self == .reduceVolume }
+
+    /// Whether the coverage probes have to measure the working areas for it.
+    var watchesCoverage: Bool { self != .keepRunning }
 }
 
 /// What wallpapers do while a condition of the whole Mac holds: Low Power Mode, macOS
@@ -118,6 +153,7 @@ enum AppRuleAction: String, Codable, CaseIterable, Sendable {
     case pause
     case mute
     case stop
+    case switchWallpaper
 }
 
 struct AppRule: Codable, Equatable, Identifiable, Sendable {
@@ -126,6 +162,55 @@ struct AppRule: Codable, Equatable, Identifiable, Sendable {
     var name: String
     var condition: AppRuleCondition
     var action: AppRuleAction
+    /// Chosen wallpaper or saved playlist when `action == .switchWallpaper`.
+    var wallpaperTarget: WallpaperAutomationTarget?
+    /// Display ID to target when `action == .switchWallpaper`; nil applies to all displays.
+    var displayID: String?
+
+    init(
+        id: UUID,
+        bundleIdentifier: String,
+        name: String,
+        condition: AppRuleCondition,
+        action: AppRuleAction,
+        wallpaperTarget: WallpaperAutomationTarget? = nil,
+        displayID: String? = nil
+    ) {
+        self.id = id
+        self.bundleIdentifier = bundleIdentifier
+        self.name = name
+        self.condition = condition
+        self.action = action
+        self.wallpaperTarget = wallpaperTarget
+        self.displayID = displayID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, bundleIdentifier, name, condition, action, wallpaperTarget, displayID
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        bundleIdentifier = try values.decode(String.self, forKey: .bundleIdentifier)
+        name = try values.decode(String.self, forKey: .name)
+        condition = try values.decode(AppRuleCondition.self, forKey: .condition)
+        action = try values.decode(AppRuleAction.self, forKey: .action)
+        wallpaperTarget = try values.decodeIfPresent(WallpaperAutomationTarget.self, forKey: .wallpaperTarget)
+        displayID = try values.decodeIfPresent(String.self, forKey: .displayID)
+        if let wallpaperTarget, !wallpaperTarget.isValid {
+            throw DecodingError.dataCorruptedError(
+                forKey: .wallpaperTarget, in: values, debugDescription: "Invalid app-rule wallpaper target")
+        }
+        if let displayID, !Self.validDisplayID(displayID) {
+            throw DecodingError.dataCorruptedError(
+                forKey: .displayID, in: values, debugDescription: "Invalid app-rule display identifier")
+        }
+    }
+
+    nonisolated static func validDisplayID(_ id: String) -> Bool {
+        !id.isEmpty && id.count <= 2048 && !id.contains("\0")
+    }
 }
 
 /// UserDefaults-backed playback rules for display sleep, other-app audio (and the volume wallpapers
@@ -159,7 +244,10 @@ final class PlaybackPreferences {
     private static let periodicDesktopPictureKey = "WallpaperMachine.refreshDesktopPicturePeriodically"
     private static let writeDesktopPictureKey = "WallpaperMachine.writeDesktopPicture"
     nonisolated static let playOnlyOnActiveDisplayKey = "WallpaperMachine.playOnlyOnActiveDisplay"
+    nonisolated static let hideWindowsForScreenTimeKey = "WallpaperMachine.hideWindowsForScreenTime"
     private static let wallpapersMutedKey = "WallpaperMachine.wallpapersMuted"
+    nonisolated static let switchTransitionStyleKey = "WallpaperMachine.switchTransitionStyle"
+    nonisolated static let switchTransitionDurationKey = "WallpaperMachine.switchTransitionDuration"
 
     /// The charge levels the user can pick for the low-battery rule, in percent.
     nonisolated static let lowBatteryThresholds = [10, 20, 30]
@@ -170,6 +258,10 @@ final class PlaybackPreferences {
     /// The times without input the user can pick for the inactivity rule, in minutes.
     nonisolated static let inactivityMinuteChoices = [5, 10, 15, 30, 60]
     nonisolated static let defaultInactivityMinutes = 10
+    /// The wallpaper switch transition animation style and duration range (in seconds).
+    nonisolated static let defaultSwitchTransitionStyle = SwitchTransitionStyle.fade
+    nonisolated static let switchTransitionDurationRange: ClosedRange<TimeInterval> = 0.15...2.0
+    nonisolated static let defaultSwitchTransitionDuration: TimeInterval = 0.2
 
     private let defaults: UserDefaults
 
@@ -191,7 +283,8 @@ final class PlaybackPreferences {
     }
 
     /// The share of its own saved volume each wallpaper plays at, in percent, while another app
-    /// plays sound and `otherAudioAction` is Reduce volume. A whole number in
+    /// plays sound and `otherAudioAction` is Reduce volume, or windows cover the desktop and
+    /// `desktopCoveredAction` is Reduce volume: one level for both. A whole number in
     /// `otherAudioVolumeRange`: a stored value outside it, or one that is not a whole number,
     /// which only a hand edit or a damaged file can leave, reads as the default; setting one is
     /// ignored. It never rewrites a wallpaper's own volume.
@@ -218,6 +311,8 @@ final class PlaybackPreferences {
         set { store(newValue.rawValue, forKey: Self.otherAppInFrontKey) }
     }
 
+    /// Pause unless chosen otherwise. Mute and Reduce volume keep wallpapers playing and change
+    /// only their sound.
     var desktopCoveredAction: DesktopCoveredAction {
         get { storedEnum(Self.desktopCoveredKey, default: .pause) }
         set { store(newValue.rawValue, forKey: Self.desktopCoveredKey) }
@@ -294,6 +389,19 @@ final class PlaybackPreferences {
         }
     }
 
+    /// Off by default. While another app is in front, or while the Mac is inactive or globally
+    /// paused/stopped, withdraws all desktop wallpaper windows behind the macOS desktop picture so
+    /// macOS Screen Time stops attributing active window time to WallpaperMachine. Never changes
+    /// the user's own Play/Pause.
+    var hidesWindowsForScreenTime: Bool {
+        get { defaults.bool(forKey: Self.hideWindowsForScreenTimeKey) }
+        set {
+            guard newValue != hidesWindowsForScreenTime else { return }
+            defaults.set(newValue, forKey: Self.hideWindowsForScreenTimeKey)
+            postChange()
+        }
+    }
+
     /// Off by default. Silences every wallpaper, in addition to whatever a wallpaper's own saved
     /// mute and volume say, which it never rewrites: turning it off lets each play as it was
     /// saved. It composes with the mute app rules, Focus filters and other-app audio rather than
@@ -331,6 +439,34 @@ final class PlaybackPreferences {
         }
     }
 
+    /// How the held picture leaves when switching wallpapers (`.fade` by default). An unknown
+    /// stored value falls back to `.fade`. Reduce Motion always cuts immediately regardless.
+    var switchTransitionStyle: SwitchTransitionStyle {
+        get { storedEnum(Self.switchTransitionStyleKey, default: Self.defaultSwitchTransitionStyle) }
+        set { store(newValue.rawValue, forKey: Self.switchTransitionStyleKey) }
+    }
+
+    /// How long the switch transition animation lasts, in seconds (`0.15`–`2.0`, default `0.2`).
+    /// A stored value outside the range, non-finite, or not a number (including a Boolean) reads
+    /// as the default; setting one is ignored.
+    var switchTransitionDuration: TimeInterval {
+        get {
+            guard let number = defaults.object(forKey: Self.switchTransitionDurationKey) as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID()
+            else { return Self.defaultSwitchTransitionDuration }
+            let value = number.doubleValue
+            guard value.isFinite, Self.switchTransitionDurationRange.contains(value) else {
+                return Self.defaultSwitchTransitionDuration
+            }
+            return value
+        }
+        set {
+            guard newValue.isFinite, Self.switchTransitionDurationRange.contains(newValue) else { return }
+            defaults.set(newValue, forKey: Self.switchTransitionDurationKey)
+            postChange()
+        }
+    }
+
     private(set) var appRules: [AppRule]
     /// Saved rules this build could not read (a newer build's action, say), as they were saved.
     /// They are written back with the others, so editing one rule never erases them.
@@ -364,6 +500,22 @@ final class PlaybackPreferences {
         persistRules()
     }
 
+    func updateRule(id: UUID, wallpaperTarget: WallpaperAutomationTarget?) throws {
+        guard let index = appRules.firstIndex(where: { $0.id == id }) else { throw UnknownRule() }
+        if let wallpaperTarget, !wallpaperTarget.isValid { return }
+        guard appRules[index].wallpaperTarget != wallpaperTarget else { return }
+        appRules[index].wallpaperTarget = wallpaperTarget
+        persistRules()
+    }
+
+    func updateRule(id: UUID, displayID: String?) throws {
+        guard let index = appRules.firstIndex(where: { $0.id == id }) else { throw UnknownRule() }
+        if let displayID, !AppRule.validDisplayID(displayID) { return }
+        guard appRules[index].displayID != displayID else { return }
+        appRules[index].displayID = displayID
+        persistRules()
+    }
+
     func removeRule(id: UUID) {
         let count = appRules.count
         appRules.removeAll { $0.id == id }
@@ -378,7 +530,8 @@ final class PlaybackPreferences {
             Self.displaySleepKey, Self.otherAudioKey, Self.otherAudioVolumeKey, Self.otherAppInFrontKey, Self.desktopCoveredKey, Self.appRulesKey,
             Self.lowPowerModeKey, Self.thermalKey, Self.lowBatteryActionKey, Self.lowBatteryThresholdKey,
             Self.inactivityActionKey, Self.inactivityMinutesKey, Self.periodicDesktopPictureKey, Self.writeDesktopPictureKey, Self.playOnlyOnActiveDisplayKey,
-            Self.wallpapersMutedKey,
+            Self.hideWindowsForScreenTimeKey,
+            Self.wallpapersMutedKey, Self.switchTransitionStyleKey, Self.switchTransitionDurationKey,
         ] {
             defaults.removeObject(forKey: key)
         }

@@ -1,4 +1,6 @@
 // Clean-room implementation from the WallpaperMachine spec r1b-core-display.md; written without access to the original source.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use objc2::{
     MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
     runtime::AnyObject,
@@ -33,8 +35,29 @@ define_class!(
         fn constrain_frame_rect(&self, frame: NSRect, _screen: Option<&NSScreen>) -> NSRect {
             frame
         }
+
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
+        }
     }
 );
+
+/// Process-wide flag controlled by the host while desktop windows are withdrawn
+/// (displays asleep, screen locked, or hidden for Screen Time compatibility).
+/// Windows opened while this is set stay ordered out until the host restores them.
+static DESKTOP_WINDOWS_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Controls whether newly created desktop wallpaper windows order themselves
+/// onto the screen on creation.
+pub fn set_desktop_windows_hidden(hidden: bool) {
+    DESKTOP_WINDOWS_HIDDEN.store(hidden, Ordering::Release);
+}
 
 /// Background exposed before the first frame or while a drawable is unavailable.
 /// Default to black so display wake and surface recreation cannot flash white.
@@ -345,7 +368,9 @@ fn open_native(display: &DisplayDesc, style: PlaceholderStyle, preloaded: Option
         if preloaded.is_some() { LayerInstall::Preload } else { LayerInstall::Open },
         preloaded.as_deref(),
     );
-    window.orderFrontRegardless();
+    if !DESKTOP_WINDOWS_HIDDEN.load(Ordering::Acquire) {
+        window.orderFrontRegardless();
+    }
     let number = window.windowNumber();
 
     Ok(NativeWindow {
@@ -1261,10 +1286,10 @@ mod pointer_contract;
 #[cfg(test)]
 mod tests {
     use super::{
-        LAYER_INSTALLED_NOTIFICATION, LayerInstall, MouseButtonEdges, MouseButtonState,
-        MouseButtonTracker, MouseButtons, PlaceholderStyle,
-        WallpaperWindow, announce_layer_installed, content_frame, window_counts_as_desktop,
-        window_frame,
+        DESKTOP_WINDOWS_HIDDEN, LAYER_INSTALLED_NOTIFICATION, LayerInstall, MouseButtonEdges,
+        MouseButtonState, MouseButtonTracker, MouseButtons, PlaceholderStyle, WallpaperWindow,
+        announce_layer_installed, content_frame, set_desktop_windows_hidden,
+        window_counts_as_desktop, window_frame,
     };
     use crate::{DisplayDesc, EngineError};
     use objc2::{rc::Retained, runtime::AnyObject};
@@ -1660,5 +1685,13 @@ mod tests {
             MouseButtonEdges::from_level_state(MouseButtons::from_mask(0b10)),
             MouseButtonEdges::from_masks(0b10, 0b10, 0)
         );
+    }
+
+    #[test]
+    fn desktop_windows_hidden_flag_toggles_cleanly() {
+        set_desktop_windows_hidden(true);
+        assert!(DESKTOP_WINDOWS_HIDDEN.load(Ordering::Acquire));
+        set_desktop_windows_hidden(false);
+        assert!(!DESKTOP_WINDOWS_HIDDEN.load(Ordering::Acquire));
     }
 }

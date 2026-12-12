@@ -87,7 +87,7 @@ enum WebWallpaperProtocol {
     /// A function of `hostObject`, named as `hostScriptSource` defines it.
     enum HostFunction: String, CaseIterable {
         case applyUserProperties, applyGeneralProperties, setFrameLimit, setRenderScale, setScreenScale
-        case setPaused, deliverAudio, deliverMedia, deliverRandomFile
+        case setPaused, deliverAudio, deliverMedia, deliverPointer, deliverPointerExit, deliverRandomFile
         case userDirectoryFilesAddedOrChanged, userDirectoryFilesRemoved
     }
 
@@ -100,6 +100,10 @@ enum WebWallpaperProtocol {
     /// Hands the page one audio frame, the `callAsyncJavaScript` argument `bins`, and returns
     /// whether a listener took it. Built once: it runs for every audio frame.
     static let deliverAudioScript = "return " + hostCall(.deliverAudio, "bins")
+    /// Hands a lock-screen page one display-normalized hover position (`x`, `y` in `0...1`, y down).
+    static let deliverPointerScript = hostCall(.deliverPointer, "x", "y")
+    /// Clears synthetic lock-screen hover when the cursor leaves the display or the surface pauses.
+    static let deliverPointerExitScript = hostCall(.deliverPointerExit)
 
     /// What a page's document-start script needs to know before any page script
     /// runs. The frame-rate limit has to be known by the page's very first
@@ -119,6 +123,12 @@ enum WebWallpaperProtocol {
         /// `screen` size is reported; see `pageZoom(forBackingScale:)`. At 1 the page
         /// keeps WebKit's own properties.
         var screenScale = 1.0
+        /// Initial effective WebAudio master gain (`0...1`), baked into the document-start
+        /// audio script so audio created before `didFinish` starts at the committed level.
+        var audioGain = 1.0
+        /// Whether `WKPageSetMediaVolume` scales HTML media elements for this view, so
+        /// `createMediaElementSource()` bypasses the master gain and avoids `v^2` scaling.
+        var mediaVolumeScaledByHost = true
     }
 
     /// Wallpaper Engine starts its Chromium with `force-device-scale-factor=1`, so a web
@@ -151,6 +161,76 @@ enum WebWallpaperProtocol {
     static func clampedRenderScale(_ scale: Double) -> Double {
         guard scale.isFinite else { return renderScaleRange.upperBound }
         return min(max(scale, renderScaleRange.lowerBound), renderScaleRange.upperBound)
+    }
+
+    /// Wallpaper Engine's standard lowercase BCP-47 `language` tag for
+    /// `applyGeneralProperties({ language })` and SceneScript `applyGeneralSettings`,
+    /// e.g. `"en-us"`, `"zh-cn"`, `"zh-tw"`, `"ja-jp"`, `"ko-kr"`, `"pt-br"`.
+    ///
+    /// Normalizes shipped app tags (`en`, `zh-Hans`, `zh-Hant`, `ja`, `ko`, `pt-BR`),
+    /// Wallpaper Engine label-table codes (`zh-chs`, `zh-cht`) and OS locale tags
+    /// (`zh_Hans_CN`, `zh-Hans-US`, `de_DE`, `en_US@calendar=gregorian`). Empty or
+    /// malformed inputs fall back to `"en-us"`.
+    static func generalLanguage(forTag raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = trimmed.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first
+            .map(String.init) ?? ""
+        let normalized = base.replacingOccurrences(of: "_", with: "-").lowercased()
+        let parts = normalized.split(separator: "-").map(String.init)
+        guard let language = parts.first, !language.isEmpty,
+              language.allSatisfy({ $0.isASCII && $0.isLetter })
+        else { return "en-us" }
+
+        var script: String?
+        var region: String?
+        var index = 1
+        if index < parts.count, parts[index].count == 4,
+           parts[index].allSatisfy({ $0.isASCII && $0.isLetter })
+        {
+            script = parts[index]
+            index += 1
+        }
+        if index < parts.count {
+            let candidate = parts[index]
+            let isAlphaRegion = candidate.count == 2 && candidate.allSatisfy({ $0.isASCII && $0.isLetter })
+            let isNumericRegion = candidate.count == 3 && candidate.allSatisfy({ $0.isASCII && $0.isNumber })
+            let isChineseAlias = language == "zh" && (candidate == "chs" || candidate == "cht")
+            if isAlphaRegion || isNumericRegion || isChineseAlias {
+                region = candidate
+            }
+        }
+
+        switch language {
+        case "zh":
+            if script == "hant" || region == "cht" || region == "tw" { return "zh-tw" }
+            if script != "hans", let region, region == "hk" || region == "mo" { return "zh-\(region)" }
+            return "zh-cn"
+        case "ja":
+            return "ja-jp"
+        case "ko":
+            return "ko-kr"
+        case "en":
+            if let region, region.count == 2 { return "en-\(region)" }
+            return "en-us"
+        case "pt":
+            if let region, region.count == 2 { return "pt-\(region)" }
+            return "pt-br"
+        default:
+            if let region { return "\(language)-\(region)" }
+            return defaultRegionByLanguage[language].map { "\(language)-\($0)" } ?? language
+        }
+    }
+
+    private static let defaultRegionByLanguage: [String: String] = [
+        "de": "de", "es": "es", "fr": "fr", "it": "it",
+        "nl": "nl", "pl": "pl", "ru": "ru", "tr": "tr",
+    ]
+
+    /// Fallback BCP-47 `language` from the current process's preferred languages, used
+    /// when no explicit app language tag is supplied (for example, inside the sandboxed
+    /// extension when reading a manifest written by an older app).
+    static var systemGeneralLanguage: String {
+        generalLanguage(forTag: Locale.preferredLanguages.first ?? Locale.current.identifier)
     }
 
     /// The file-request fixes, and nothing else. They are the one part of the page
@@ -320,6 +400,10 @@ enum WebWallpaperProtocol {
       const nativeRatio = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
       const nativeDispatch = EventTarget.prototype.dispatchEvent;
       const NativeEvent = Event;
+      const NativeMouseEvent = window.MouseEvent;
+      const NativePointerEvent = typeof window.PointerEvent === "function" ? window.PointerEvent : null;
+      const nativeElementFromPoint = Document.prototype.elementFromPoint;
+      const nativeContains = Node.prototype.contains;
       let renderScale = 1;
       let scaledRatio = null;
       let resizePending = false;
@@ -597,6 +681,100 @@ enum WebWallpaperProtocol {
         post({ type: "\(PageMessage.Kind.randomFileRequest.rawValue)", requestId, propertyId: property });
       };
 
+      let pointerTarget = null;
+      let lastPointerX = null;
+      let lastPointerY = null;
+      const pointerAncestors = node => {
+        const list = [];
+        for (let current = node; current; current = current.parentElement) list.push(current);
+        return list;
+      };
+      const firePointer = (target, type, init, isPointer) => {
+        if (!target) return;
+        try {
+          const Ctor = isPointer && NativePointerEvent ? NativePointerEvent : NativeMouseEvent;
+          if (!Ctor) return;
+          nativeDispatch.call(target, new Ctor(type, init));
+        } catch {}
+      };
+      const dispatchPointerHover = (nx, ny) => {
+        if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
+        const clampedX = Math.min(1, Math.max(0, nx));
+        const clampedY = Math.min(1, Math.max(0, ny));
+        const cx = clampedX * window.innerWidth;
+        const cy = clampedY * window.innerHeight;
+        const mx = lastPointerX === null ? 0 : cx - lastPointerX;
+        const my = lastPointerY === null ? 0 : cy - lastPointerY;
+        lastPointerX = cx;
+        lastPointerY = cy;
+        let hit = null;
+        try { hit = nativeElementFromPoint ? nativeElementFromPoint.call(document, cx, cy) : null; } catch {}
+        const target = hit || document.body || document.documentElement;
+        const base = {
+          clientX: cx, clientY: cy, screenX: cx, screenY: cy,
+          movementX: mx, movementY: my, button: 0, buttons: 0, view: window, composed: true,
+        };
+        const pointerBase = Object.assign({ pointerId: 1, pointerType: "mouse", isPrimary: true }, base);
+        if (target !== pointerTarget) {
+          const prev = pointerTarget;
+          if (prev) {
+            const outMouse = Object.assign({ bubbles: true, cancelable: true, relatedTarget: target }, base);
+            const outPointer = Object.assign({ bubbles: true, cancelable: true, relatedTarget: target }, pointerBase);
+            firePointer(prev, "pointerout", outPointer, true);
+            firePointer(prev, "mouseout", outMouse, false);
+            const leaveMouse = Object.assign({ bubbles: false, cancelable: false, relatedTarget: target }, base);
+            const leavePointer = Object.assign({ bubbles: false, cancelable: false, relatedTarget: target }, pointerBase);
+            for (const el of pointerAncestors(prev)) {
+              if (!target || !nativeContains.call(el, target)) {
+                firePointer(el, "pointerleave", leavePointer, true);
+                firePointer(el, "mouseleave", leaveMouse, false);
+              }
+            }
+          }
+          pointerTarget = target;
+          if (target) {
+            const overMouse = Object.assign({ bubbles: true, cancelable: true, relatedTarget: prev }, base);
+            const overPointer = Object.assign({ bubbles: true, cancelable: true, relatedTarget: prev }, pointerBase);
+            firePointer(target, "pointerover", overPointer, true);
+            firePointer(target, "mouseover", overMouse, false);
+            const enterMouse = Object.assign({ bubbles: false, cancelable: false, relatedTarget: prev }, base);
+            const enterPointer = Object.assign({ bubbles: false, cancelable: false, relatedTarget: prev }, pointerBase);
+            for (const el of pointerAncestors(target).reverse()) {
+              if (!prev || !nativeContains.call(el, prev)) {
+                firePointer(el, "pointerenter", enterPointer, true);
+                firePointer(el, "mouseenter", enterMouse, false);
+              }
+            }
+          }
+        }
+        if (target) {
+          firePointer(target, "pointermove", Object.assign({ bubbles: true, cancelable: true }, pointerBase), true);
+          firePointer(target, "mousemove", Object.assign({ bubbles: true, cancelable: true }, base), false);
+        }
+      };
+      const dispatchPointerExit = () => {
+        const prev = pointerTarget;
+        const cx = lastPointerX === null ? -1 : lastPointerX;
+        const cy = lastPointerY === null ? -1 : lastPointerY;
+        pointerTarget = null;
+        lastPointerX = null;
+        lastPointerY = null;
+        if (!prev) return;
+        const base = {
+          clientX: cx, clientY: cy, screenX: cx, screenY: cy,
+          button: 0, buttons: 0, relatedTarget: null, view: window, composed: true,
+        };
+        const pointerBase = Object.assign({ pointerId: 1, pointerType: "mouse", isPrimary: true }, base);
+        firePointer(prev, "pointerout", Object.assign({ bubbles: true, cancelable: true }, pointerBase), true);
+        firePointer(prev, "mouseout", Object.assign({ bubbles: true, cancelable: true }, base), false);
+        const leaveMouse = Object.assign({ bubbles: false, cancelable: false }, base);
+        const leavePointer = Object.assign({ bubbles: false, cancelable: false }, pointerBase);
+        for (const el of pointerAncestors(prev)) {
+          firePointer(el, "pointerleave", leavePointer, true);
+          firePointer(el, "mouseleave", leaveMouse, false);
+        }
+      };
+
       \(hostObject) = Object.freeze({
         applyUserProperties(properties, restaged) { deliverProperties("applyUserProperties", properties, restaged); },
         applyGeneralProperties(properties) { deliverProperties("applyGeneralProperties", properties); },
@@ -628,6 +806,8 @@ enum WebWallpaperProtocol {
           mediaValue[slot] = event;
           fireMedia(slot, event);
         },
+        deliverPointer(x, y) { dispatchPointerHover(x, y); },
+        deliverPointerExit() { dispatchPointerExit(); },
         deliverRandomFile(requestId, property, filePath) {
           const callback = randomFileCallbacks.get(requestId);
           if (!callback) return;

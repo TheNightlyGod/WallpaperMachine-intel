@@ -13,6 +13,21 @@ each wallpaper's existing options for its destination. The user's Play/Pause sta
 unchanged. Playlists and automatic rules keep running, just as after a manual Apply;
 a later scheduled event can change the restored wallpaper.
 
+## Automatic apply when displays connect
+
+Each saved layout offers an **Apply automatically when connected** toggle (`autoApplyOnConnect`,
+off by default and backward-compatible with older stored JSON and backups). At most one saved
+layout can have automatic apply enabled for a given normalized display topology (the sorted set
+of unique display selectors): turning it on for a layout clears it on any other layout sharing
+the same normalized topology.
+
+After `DisplayRefreshCoalescer` settles on a connected display topology change (such as docking
+or undocking an external monitor), `DisplayTopologyLayoutAutoApplier` checks for a matching
+auto-apply layout and applies it through `BridgeStore.applyDisplayTransferAsync`. Resolution or
+refresh-rate changes that keep the same connected topology, initial launch, unavailable layouts,
+and layouts whose wallpapers are already showing are skipped so auto-apply never re-triggers in
+a loop.
+
 ## Copy and swap
 
 Each enabled independent display that has a wallpaper offers **Copy or swap
@@ -148,7 +163,7 @@ main-display handover is covered device-free in the Rust crates: the bridge's
 `display::main_display_handover_tests` for the configuration, and the core's
 `display::state::main_display_tests` and `engine::actor::main_display_tests` for the
 records and for a reconciled scene that keeps its handle with no load or close. The
-[hot-plug and mirroring rows](../testing/manual-smoke.md#hot-plugs-mirroring-and-the-lid)
+hot-plug and mirroring rows
 of the manual smoke checklist are how it gets checked.
 
 ## Spaces boundary
@@ -160,14 +175,42 @@ display is on, as any manual choice does in that mode. A layout does not save th
 Space map or switch Spaces, and inactive desktops do not retain separate live
 renderer instances.
 
+## Multi-display span
+
+**Settings → Displays → Multi-display span → Span across displays** (shown when two
+or more displays are connected, off by default, persisted in `WallpaperMachine.displaySpanEnabled`
+via `DisplaySpanStore`) stretches one wallpaper seamlessly across connected screens
+that share the same wallpaper (via **Mirror another display** or **Apply to all displays**).
+
+- **Separate Spaces preserved**: span always keeps one desktop `NSWindow` per display
+  rather than creating a single giant window across screens, so macOS "Displays have
+  separate Spaces" continues working normally. `DisplaySpanGeometry` computes the
+  aspect-filled virtual union canvas and each display's sliced coordinates across
+  mixed-DPI Retina, negative-origin, vertical, and L-shaped arrangements.
+- **Native Video span (AVFoundation)**: one leader display owns the single `AVQueuePlayer`
+  and each follower display renders its clipped viewport through a secondary
+  `AVPlayerLayer` (`NativeVideoSpanFollowerWindow`, `masksToBounds = true`), adding
+  zero extra video decoders. The shared player stays active while at least one spanned
+  display is visible and unpaused.
+- **WebM / Matroska video span**: each spanned display keeps its `WebMVideoWallpaperWindow`
+  and applies its exact sliced viewport frame from `DisplaySpanGeometry`.
+- **Still image span**: `DisplaySpanStillImageHost` decodes a packaged still image once
+  into a single shared `CGImage` and presents per-display `StillImageSpanWindow`s slicing
+  that image via `CALayer.contentsRect`.
+- **Phase 1 scope**: Multi-display span applies to Native Video and packaged Still Image
+  wallpapers only. Metal Scene and interactive Web wallpapers stay in their normal
+  per-display / mirror mode without crashing or regressing, and Settings shows an
+  explanatory note when an active display is showing one.
+
 ## Code and verification
 
 | Responsibility | Source |
 | --- | --- |
 | Records, bounded persistence and backup validation | `App/Services/Library/WallpaperDisplayLayoutStore.swift` |
+| Multi-display span geometry, preference store and still-image span host | `App/Services/Desktop/DisplaySpanGeometry.swift`, `DisplaySpanStore.swift`, `DisplaySpanStillImageHost.swift`, `App/Services/NativeVideo/NativeVideoSpanWindow.swift` |
 | Capture, planning, preflight and verified recovery | `App/Services/Desktop/WallpaperDisplayTransfer.swift` |
-| Bridge queue, clean-option checks and final history | `App/ViewModels/BridgeStoreDisplayLayouts.swift` |
-| Panel actions and state | `saveDisplayLayout`, `renameDisplayLayout`, `deleteDisplayLayout`, `applyDisplayLayout`, `copyWallpaper`, `swapWallpapers` in `App/Views/ControlPanel/Model/PanelController+DisplayLayouts.swift` |
+| Bridge queue, clean-option checks, topology auto-apply and final history | `App/ViewModels/BridgeStoreDisplayLayouts.swift` |
+| Panel actions and state | `saveDisplayLayout`, `renameDisplayLayout`, `deleteDisplayLayout`, `setDisplayLayoutAutoApply`, `applyDisplayLayout`, `copyWallpaper`, `swapWallpapers` in `App/Views/ControlPanel/Model/PanelController+DisplayLayouts.swift` |
 | Settings UI | The Display layouts group in `App/Views/ControlPanel/Settings/Sections/DisplaysGroups.swift`, Copy or swap in `DisplaysSettingsCard.swift`, the page state in `Settings/DisplaysSettingsModel.swift` |
 | Apply to all displays | The inspector's **More actions** menu (`Inspector/InspectorHeader.swift`), `activateAll` in `Model/PanelController+Library.swift` |
 | Shortcuts and links | `App/Services/Automation/WallpaperConfigurationIntents.swift`, `WallpaperIntents.swift` (Apply Wallpaper's **On all displays**), `AutomationCommand.swift`, `AppDelegate.performAutomation` |

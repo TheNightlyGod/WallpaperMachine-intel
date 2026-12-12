@@ -26,15 +26,22 @@ final class PanelController {
   /// Puts a Workshop search typed in another language into English before Steam sees it.
   let searchTranslation: WorkshopSearchTranslator
   let pixiv: PixivStore
-  let updater: AppUpdateStore
+  let updater: SoftwareUpdateStatus
   /// Library imports, owned by the app so one outlives this panel.
   let imports: LibraryImportStore
+  /// The folders the library follows; the app's, so they are followed while the panel is closed.
+  let linkedFolders: LinkedFolderCoordinator
+  /// The app's background rendering of wallpaper stills, which Settings › Library & Steam switches
+  /// and pauses; nil where nothing renders (a test's panel), and its rows are then left out. Whoever
+  /// builds the controller sets it before the panel is shown.
+  @ObservationIgnored var stillRendering: WallpaperStillBaker?
   let importPicker = WallpaperImportPicker()
   let theme: AppThemeStore
   let appLanguage: AppLanguageStore
   let playback: PlaybackPreferences
   let playlists: PlaylistStore
   let automations: WallpaperAutomationStore
+  let userShortcuts: UserShortcutStore
   let solarLocationTracker: SolarLocationTracker
   let displayLayouts: WallpaperDisplayLayoutStore
   /// The clocks and dates on the desktop (Settings › Desktop Widgets).
@@ -44,6 +51,7 @@ final class PanelController {
   let systemConditions: SystemConditionState
   let hotKeys: HotKeyPreferences
   let collections: WallpaperCollectionStore
+  let metadata: WallpaperMetadataStore
   let presets: WallpaperPresetStore
   let backup: WallpaperBackupStore
   /// Where the library and the downloads are kept, and a move of them (Settings › Storage).
@@ -51,6 +59,8 @@ final class PanelController {
   let imagePlacement: StillImagePlacementStore
   let compatibility: WallpaperCompatibilityStore
   let letterbox: VideoLetterboxStore
+  let videoTrim: VideoTrimStore
+  let displaySpan: DisplaySpanStore
   let displayTitles: DisplayTitleResolver
   /// Folder sizes and dates for Installed's sort, measured off the main thread.
   let libraryMetrics: LibraryMetricsService
@@ -59,6 +69,8 @@ final class PanelController {
   let libraryCovers: LibraryCoverStamps
   /// Energy readout on Settings › Performance; samples only while Settings is on screen.
   let energyUsage: EnergyUsageMonitor
+  /// Live per-surface VRAM gauges & counters; polls only while Live Diagnostics is expanded and visible.
+  let surfaceDiagnostics: LiveSurfaceDiagnosticsMonitor
   let defaults: UserDefaults
 
   // MARK: Core services
@@ -108,6 +120,11 @@ final class PanelController {
   var remembersSession = true
   /// The scale factor the Black bars card last set, while it can still be waiting in the draft.
   var letterboxStaged: LetterboxStagedFactor?
+  /// Cached video clip durations (seconds) keyed by wallpaper ID and library refresh revision,
+  /// populated asynchronously off the main thread for `VideoTrimCard`.
+  var videoTrimDurations: [String: VideoTrimDurationEntry] = [:]
+  @ObservationIgnored var videoTrimDurationTasks: [String: Task<Void, Never>] = [:]
+  @ObservationIgnored var videoTrimDurationReader: (@MainActor (_ wallpaperID: String, _ displayID: String) async throws -> Double)?
   /// Measured `file` / `directory` property paths, by wallpaper then property id.
   var propertyAssets: [String: [String: PanelPropertyAsset]] = [:]
   /// Why choosing or clearing a path failed, by wallpaper then property id. It belongs beside the
@@ -123,6 +140,17 @@ final class PanelController {
   @ObservationIgnored var loginItemRefresh: Task<Void, Never>?
   /// Reads the favorites again when the menu bar panel saved them, while the panel is started.
   @ObservationIgnored private var favoritesObserver: NSObjectProtocol?
+  /// Observes explicit user-approved shortcut bindings so Inspector rows stay current.
+  @ObservationIgnored private var userShortcutsObserver: NSObjectProtocol?
+  var userShortcutsRevision: UInt64 = 0
+  /// Pending `usershortcut` approval changes staged in the inspector but not yet committed by
+  /// "Apply changes". Never persisted to `UserShortcutStore` until Apply succeeds; cleared on
+  /// Revert, preset apply, or panel close (`stop()`).
+  enum PendingUserShortcutEdit: Equatable {
+    case approve(ApprovedUserShortcutBinding)
+    case remove
+  }
+  var pendingUserShortcutEdits: [String: [String: PendingUserShortcutEdit]] = [:]
   /// `start()` has run and `stop()` has not.
   private(set) var isStarted = false
   /// `stop()` has run: the panel is closing or closed, so an action that needs a window it no
@@ -137,6 +165,9 @@ final class PanelController {
 
   /// The Installed rows, kept until one of their inputs moves.
   @ObservationIgnored let libraryRowsCache = LibraryRowsCache()
+  /// The energy ratings' revision the views were last told of. `refreshEnergyRatings()` moves it
+  /// when background ratings changed while the window was away.
+  var energyRatingsRevision: UInt64 = 0
   /// Why the last Apply of each wallpaper failed, until an apply of that wallpaper succeeds. The
   /// inspector and the tile offer a report beside it; the banner shows the same failure once.
   var activationFailures: [String: String] = [:]
@@ -196,6 +227,7 @@ final class PanelController {
   /// tile and download row asks whether its wallpaper is installed on each progress tick, and a
   /// library of 10,000 must not be walked for each of them.
   @ObservationIgnored var mediaLibraryIndex: (revision: UInt64, ids: Set<String>)?
+  @ObservationIgnored var installedUpdatesCache: (library: UInt64, updates: UInt64, items: [WorkshopItem])?
   /// The saved pages of pixiv works in the library, cached the same way.
   @ObservationIgnored var pixivInstalledIndex: (revision: UInt64, pages: [String: [Int]])?
   /// The Steam Community sign-in that is running. The sign-in action returns at once, so a second
@@ -242,6 +274,13 @@ final class PanelController {
   @ObservationIgnored var revealPerformanceData: @MainActor (URL) -> Void = {
     DesktopActions.current.reveal([$0])
   }
+  /// Asynchronously measured user-assets size and library volume free space for Settings › Storage.
+  var storageDiskMetrics = StorageDiskReading()
+  @ObservationIgnored var storageMetricsTask: Task<Void, Never>?
+  /// Test seam for reading volume free space without touching a real external drive.
+  @ObservationIgnored var storageVolumeInspector: any StorageVolumeInspecting = FileSystemVolumes()
+  /// On-demand Storage Health center model, created lazily only when opened in Settings › Storage.
+  var storageHealthModel: StorageHealthModel?
   // MARK: end M-settings state
 
   // MARK: Initialization
@@ -249,8 +288,9 @@ final class PanelController {
   init(
     store: BridgeStore, navigation: ControlPanelNavigation, workshop: WorkshopStore,
     pixiv: PixivStore? = nil,
-    updater: AppUpdateStore? = nil,
+    updater: SoftwareUpdateStatus? = nil,
     imports: LibraryImportStore? = nil,
+    linkedFolders: LinkedFolderCoordinator? = nil,
     presentation: PanelPresentation? = nil,
     theme: AppThemeStore? = nil,
     displayTitles: DisplayTitleResolver = .system,
@@ -265,6 +305,7 @@ final class PanelController {
     playlists: PlaylistStore? = nil,
     hotKeys: HotKeyPreferences? = nil,
     collections: WallpaperCollectionStore? = nil,
+    metadata: WallpaperMetadataStore? = nil,
     presets: WallpaperPresetStore? = nil,
     backup: WallpaperBackupStore? = nil,
     libraryLocation: StorageLocationStore? = nil,
@@ -273,12 +314,16 @@ final class PanelController {
     letterbox: VideoLetterboxStore? = nil,
     chooseApplication: (@MainActor () async -> URL?)? = nil,
     automations: WallpaperAutomationStore? = nil,
+    userShortcuts: UserShortcutStore? = nil,
     solarLocationTracker: SolarLocationTracker? = nil,
     displayLayouts: WallpaperDisplayLayoutStore? = nil,
     desktopWidgets: DesktopWidgetStore? = nil,
     spaces: WallpaperSpaceMonitor? = nil,
     systemConditions: SystemConditionState? = nil,
-    searchTranslation: WorkshopSearchTranslator? = nil
+    searchTranslation: WorkshopSearchTranslator? = nil,
+    surfaceDiagnostics: LiveSurfaceDiagnosticsMonitor? = nil,
+    videoTrim: VideoTrimStore? = nil,
+    displaySpan: DisplaySpanStore? = nil
   ) {
     let pixiv = pixiv ?? PixivStore()
     let imports = imports ?? LibraryImportStore()
@@ -289,9 +334,11 @@ final class PanelController {
     let playlists = playlists ?? .shared
     let hotKeys = hotKeys ?? .shared
     let collections = collections ?? .shared
+    let metadata = metadata ?? .shared
     let presets = presets ?? .shared
     let imagePlacement = imagePlacement ?? .shared
     let automations = automations ?? WallpaperAutomationStore(defaults: defaults)
+    let userShortcuts = userShortcuts ?? (defaults === ClientPreferences.defaults ? .shared : UserShortcutStore(defaults: defaults))
     let displayLayouts = displayLayouts ?? WallpaperDisplayLayoutStore(defaults: defaults)
     let spaces = spaces ?? WallpaperSpaceMonitor()
     let systemConditions = systemConditions ?? .shared
@@ -304,13 +351,15 @@ final class PanelController {
       searchTranslation
       ?? WorkshopSearchTranslator(defaults: defaults, appLanguage: { [appLanguage] in appLanguage.effective })
     self.pixiv = pixiv
-    self.updater = updater ?? AppUpdateStore(currentVersion: "0.0.0", client: DisabledAppUpdateClient())
+    self.updater = updater ?? SoftwareUpdateStatus()
     self.imports = imports
+    self.linkedFolders = linkedFolders ?? LinkedFolderCoordinator()
     self.theme = theme
     self.appLanguage = appLanguage
     self.playback = playback
     self.playlists = playlists
     self.automations = automations
+    self.userShortcuts = userShortcuts
     self.solarLocationTracker = solarLocationTracker ?? SolarLocationTracker(store: automations)
     self.displayLayouts = displayLayouts
     self.desktopWidgets = desktopWidgets ?? DesktopWidgetStore(defaults: defaults)
@@ -318,6 +367,7 @@ final class PanelController {
     self.systemConditions = systemConditions
     self.hotKeys = hotKeys
     self.collections = collections
+    self.metadata = metadata
     self.presets = presets
     self.backup = backup ?? WallpaperBackupStore(defaults: defaults)
     self.libraryLocation = libraryLocation ?? StorageLocationStore()
@@ -329,13 +379,16 @@ final class PanelController {
           verdicts: store.sceneDrawVerdicts,
           sceneProbe: { @MainActor [weak store] id in
             guard let store else { throw CancellationError() }
-            return try await store.bridge.sceneCapability(wallpaperId: id)
+            return try await store.bridge.sceneCapability(wallpaperId: store.canonicalWallpaperID(id))
           }))
     self.letterbox = letterbox ?? Self.letterboxStore(for: store)
+    self.videoTrim = videoTrim ?? (defaults === ClientPreferences.defaults ? .shared : VideoTrimStore(defaults: defaults))
+    self.displaySpan = displaySpan ?? (defaults === ClientPreferences.defaults ? .shared : DisplaySpanStore(defaults: defaults))
     self.displayTitles = displayTitles
-    self.libraryMetrics = libraryMetrics ?? LibraryMetricsService()
+    self.libraryMetrics = libraryMetrics ?? .forCurrentLibrary
     self.libraryCovers = libraryCovers ?? LibraryCoverStamps()
     self.energyUsage = energyUsage ?? EnergyUsageMonitor()
+    self.surfaceDiagnostics = surfaceDiagnostics ?? LiveSurfaceDiagnosticsMonitor(store: store)
     self.defaults = defaults
     self.images = images ?? PanelImagePipeline()
     self.dialogs =
@@ -346,9 +399,9 @@ final class PanelController {
       report: { errors.report($0) }, succeeded: { errors.reconcile() })
     self.revisions = PanelStoreRevisions(
       playback: playback, hotKeys: hotKeys, playlists: playlists, collections: collections,
-      presets: presets, imagePlacement: imagePlacement, automations: automations,
-      displayLayouts: displayLayouts, spaces: spaces, conditions: systemConditions, theme: theme,
-      appLanguage: appLanguage, navigation: navigation)
+      metadata: metadata, presets: presets, imagePlacement: imagePlacement,
+      automations: automations, displayLayouts: displayLayouts, spaces: spaces,
+      conditions: systemConditions, theme: theme, appLanguage: appLanguage, navigation: navigation)
     self.chooseApplication = chooseApplication
     welcomeSeen = PanelPreferences.welcomeSeen(in: defaults)
     dragSelectLearned = PanelPreferences.dragSelectLearned(in: defaults)
@@ -357,6 +410,7 @@ final class PanelController {
     PanelPreferences.removeLegacyKeys(from: defaults)
 
     self.libraryMetrics.onChange = { [weak self] in self?.revisions.bump(.libraryMetrics) }
+    self.libraryMetrics.onSettled = { [weak self] in self?.revisions.bump(.libraryMetrics) }
     self.libraryCovers.onChange = { [weak self] in self?.revisions.bump(.libraryCovers) }
     self.energyUsage.onChange = { [weak self] in self?.revisions.bump(.energy) }
     self.store.onRenderingSettingAppliedElsewhere = { [weak self] in self?.energyUsage.settingChanged() }
@@ -419,6 +473,19 @@ final class PanelController {
         if saved != self.favoriteIDs { self.favoriteIDs = saved }
       }
     }
+    userShortcutsObserver = NotificationCenter.default.addObserver(
+      forName: UserShortcutStore.didChangeNotification, object: userShortcuts, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.userShortcutsRevision &+= 1 }
+    }
+    // Removing a wallpaper whose file left a linked folder forgets it as Delete does, which
+    // needs the panel: removals found while it was closed run now.
+    linkedFolders.remover = { [weak self] ids, removal, stillDue in
+      await self?.removeLinkedFolderWallpapers(ids, removal: removal, stillDue: stillDue) ?? .init()
+    }
+    linkedFolders.retryRemovalCleanup = { [weak self] in
+      await self?.retryLinkedFolderCleanup()
+    }
     refreshVisibilityGatedWork()
   }
 
@@ -431,16 +498,33 @@ final class PanelController {
     if navigation.tileZoomTarget === self { navigation.tileZoomTarget = nil }
     importPicker.cancel()
     energyUsage.setActive(false)
+    surfaceDiagnostics.setActive(false)
     loginItemRefresh?.cancel()
     loginItemRefresh = nil
+    storageMetricsTask?.cancel()
+    storageMetricsTask = nil
+    storageHealthModel?.cancelScan()
+    linkedFolders.remover = nil
+    linkedFolders.retryRemovalCleanup = nil
     if let favoritesObserver { NotificationCenter.default.removeObserver(favoritesObserver) }
     favoritesObserver = nil
+    if let userShortcutsObserver { NotificationCenter.default.removeObserver(userShortcutsObserver) }
+    userShortcutsObserver = nil
+    pendingUserShortcutEdits.removeAll()
     displayOptions.cancel()
     letterbox.cancelAll()
+    for task in videoTrimDurationTasks.values { task.cancel() }
+    videoTrimDurationTasks.removeAll()
     revisions.stop()
     lifecycleLoop?.stop()
     errorLoop?.stop()
     stopInspectorContextObservation()
+    workshop.updates.selectDetails(nil)
+    // What the panel read lives only as long as the panel: the stores keep where it was, and a
+    // later visit reads the page on show again.
+    workshop.unload()
+    pixiv.unload()
+    images.releaseMemory()
     presentation.onBecameKey = nil
     presentation.onClose = nil
   }
@@ -453,7 +537,11 @@ final class PanelController {
     updateEnergyMonitoring()
     displayOptions.refresh()
     // A day the panel was on screen, for the star prompt; each calendar day counts once.
-    if isStarted, presentation.isVisible { store.supportPrompt?.recordPanelUse() }
+    if isStarted, presentation.isVisible {
+      store.supportPrompt?.recordPanelUse()
+      refreshEnergyRatings()
+      refreshUsage()
+    }
   }
 
   /// Sampling costs about 3 ms of kernel calls every two seconds, so it runs only while the panel
@@ -464,13 +552,16 @@ final class PanelController {
   }
 
   /// The panel's window became key. Assets Steam installed, or someone removed, while the panel was
-  /// away show up when the user comes back to it, and so do a Login Items approval and the system
-  /// readings that post no change of their own (battery level, the desktop-click preference).
+  /// away show up when the user comes back to it, and so do a Login Items approval, background
+  /// energy ratings recorded while the window was away, and the system readings that post no change
+  /// of their own (battery level, the desktop-click preference).
   func windowDidBecomeKey() {
     guard isStarted else { return }
     workshop.refreshSceneAssetsReadiness()
     refreshLoginItemApproval()
     refreshSystemReadings()
+    refreshEnergyRatings()
+    refreshUsage()
   }
 
   /// A login item waiting for approval is allowed in System Settings, which does not tell the app.
