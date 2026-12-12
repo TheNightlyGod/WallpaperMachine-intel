@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timezone
 import os
+import platform
 import plistlib
 import shutil
 import struct
@@ -205,7 +206,7 @@ class DiskImageRoundTripTests(unittest.TestCase):
                            "CFBundlePackageType": "APPL", "CFBundleShortVersionString": VERSION,
                            "LSMinimumSystemVersion": "15.0"}, handle)
         executable = app / "Contents/MacOS/WallpaperMachine"
-        subprocess.run(["xcrun", "clang", "-arch", "arm64", "-x", "c", "-", "-o", executable],
+        subprocess.run(["xcrun", "clang", "-arch", platform.machine(), "-x", "c", "-", "-o", executable],
                        input="int main(void) { return 0; }", text=True, check=True, capture_output=True)
         executable.chmod(0o755)
         subprocess.run(["codesign", "--force", "--sign", "-", app], check=True, capture_output=True)
@@ -246,7 +247,7 @@ class DiskImageRoundTripTests(unittest.TestCase):
         metadata = {}
         dmg.verify(self.image, VERSION, contract=self.accept, metadata=metadata)
         self.assertEqual(metadata, {"version": VERSION, "bundle_identifier": dmg.BUNDLE_IDENTIFIER,
-                                    "minimum_system_version": "15.0", "architectures": ["arm64"]})
+                                    "minimum_system_version": "15.0", "architectures": [platform.machine()]})
 
     def test_sparkle_archive_round_trips_the_verified_app_from_the_image(self):
         root = Path(self.scratch.name)

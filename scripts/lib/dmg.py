@@ -425,8 +425,9 @@ def verify(image, version, contract=bundle_contract.verify_bundle, metadata=None
                 architectures = _run(["/usr/bin/lipo", "-archs", app / "Contents/MacOS/WallpaperMachine"],
                                      "Cannot read update architectures").decode("ascii").strip().split()
                 minimum = values.get("LSMinimumSystemVersion")
-                if not isinstance(minimum, str) or not minimum or "arm64" not in architectures:
-                    raise DiskImageError("The update must declare its minimum macOS version and contain arm64 code")
+                expected_arch = "x86_64" if "-x86_64." in image.name else "arm64"
+                if not isinstance(minimum, str) or not minimum or expected_arch not in architectures:
+                    raise DiskImageError(f"The update must declare its minimum macOS version and contain {expected_arch} code")
                 metadata.update(version=version, bundle_identifier=values["CFBundleIdentifier"],
                                 minimum_system_version=minimum, architectures=architectures)
             link = mount / APPLICATIONS_LINK
