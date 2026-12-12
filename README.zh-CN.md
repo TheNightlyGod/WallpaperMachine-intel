@@ -14,14 +14,13 @@
 
 <p align="center">
   <a href="https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest"><img src="https://img.shields.io/github/v/release/TheNightlyGod/WallpaperMachine-intel?label=version&color=0a84ff" alt="最新版本"></a>
-  <a href="https://github.com/TheNightlyGod/WallpaperMachine-intel/actions/workflows/version.yml"><img src="https://img.shields.io/github/actions/workflow/status/TheNightlyGod/WallpaperMachine-intel/version.yml?branch=main&label=build" alt="构建与发布状态"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/TheNightlyGod/WallpaperMachine-intel?color=blue" alt="许可证：GPL-3.0"></a>
   <img src="https://img.shields.io/badge/macOS_15%2B-Intel_(x86__64)-111111?logo=apple&logoColor=white" alt="macOS 15 或更高版本，Intel (x86_64)">
   <a href="https://github.com/TheNightlyGod/WallpaperMachine-intel/stargazers"><img src="https://img.shields.io/github/stars/TheNightlyGod/WallpaperMachine-intel" alt="GitHub 星标"></a>
 </p>
 
 <p align="center">
-  <a href="https://www.wallpapermachine.app/download"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_Mac_%E7%89%88-%E5%85%8D%E8%B4%B9-0a84ff?style=for-the-badge&logo=apple&logoColor=white" height="36" alt="免费下载 Mac 版"></a>
+  <a href="https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD_Mac_%E7%89%88-%E5%85%8D%E8%B4%B9-0a84ff?style=for-the-badge&logo=apple&logoColor=white" height="36" alt="免费下载 Mac 版"></a>
   &ensp;
   <a href="https://www.wallpapermachine.app/zh/#app"><img src="https://img.shields.io/badge/%E5%9C%A8%E6%B5%8F%E8%A7%88%E5%99%A8%E4%B8%AD%E8%AF%95%E7%94%A8-%E5%9C%A8%E7%BA%BF%E6%BC%94%E7%A4%BA-34c759?style=for-the-badge&logo=safari&logoColor=white" height="36" alt="在浏览器中试用在线演示"></a>
 </p>
@@ -55,20 +54,16 @@
 
 ## 快速开始
 
-1. **下载**最新版本的[免费磁盘映像](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest)。
+1. **下载**最新版本的[免费 Intel（`x86_64`）磁盘映像](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest)。
 2. **安装**：打开它，把 WallpaperMachine 拖到“应用程序”文件夹。
-3. **打开它。** 1.8.2 之后的版本已通过 Apple 公证，可以直接打开；1.8.2 及更早的版本未经公证，macOS 会拦下首次启动：在“系统设置 → 隐私与安全性”中点按一次**仍要打开**即可。
+3. **打开它。** 本 Intel 分支使用临时签名（ad-hoc），**未经 Apple Developer ID 公证**，macOS 会拦下首次启动：在“系统设置 → 隐私与安全性”中点按一次**仍要打开**即可；如提示应用已损坏，请清除隔离属性：
+   ```sh
+   xattr -cr /Applications/WallpaperMachine.app
+   ```
 
-在用 [Homebrew](https://brew.sh)？一条命令就能完成前两步：
+> **说明**：上游的 Homebrew（`brew install --cask wallpapermachine`）与 Nix flake 仅面向 Apple 芯片（`arm64`），不包含本 Intel 分支。
 
-```bash
-brew install --cask wallpapermachine
-```
-
-使用 Nix？[Nix 指南](docs/nix.md)介绍了 flake 软件包，以及通过 Home Manager 或
-nix-darwin 声明式配置应用的方法。
-
-接下来由首次使用引导带你完成设置。应用会自动检查更新，下载前会先询问你。[安装指南](https://www.wallpapermachine.app/zh/guides/install/)配有图片，逐步介绍每一个步骤。
+接下来由首次使用引导带你完成设置。[安装指南](https://www.wallpapermachine.app/zh/guides/install/)配有图片，逐步介绍每一个步骤。新的 Intel 版本请前往 [GitHub Releases](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest) 手动下载。
 
 - **开箱即用：** 内置视频壁纸 Aurora Drift、pixiv 插画、你自己的视频和图片，以及无需登录即可浏览整个创意工坊。
 - **使用拥有 Wallpaper Engine 的 Steam 账户：** 从创意工坊下载，以及播放场景壁纸；场景壁纸需要用到你所拥有的 Wallpaper Engine 中的共享资源。
@@ -106,12 +101,13 @@ nix-darwin 声明式配置应用的方法。
 ## 为什么值得信任
 
 - **全部开源。** 应用、渲染器和场景引擎都在这个仓库中，以 GPL-3.0-only 许可证发布。没有闭源核心，也没有付费功能：每个人用到的应用都一样。
-- **公开构建。** 每个版本都由 [GitHub Actions](docs/release.md#build-buildyml) 从打了标签的提交构建并测试，然后附带 SHA-256 校验和与构建来源证明（build provenance attestation）发布。验证下载的文件确实来自本仓库的工作流：
+- **可校验的发布包。** Intel 版本从打了标签的提交构建，并附带 SHA-256 校验和供验证：
   ```sh
-  gh attestation verify WallpaperMachine-*-x86_64.dmg --repo TheNightlyGod/WallpaperMachine-intel
+  shasum -a 256 -c WallpaperMachine-*-x86_64.dmg.sha256
   ```
-- **没有追踪。** 应用只在你需要时联网：Steam 用于创意工坊，pixiv 在你打开它时使用，官网（或 GitHub）用于检查更新；只有在你打开[发送性能数据](docs/features/telemetry.md)后，才会每天发送一份小报告，内容是加载耗时、帧率和你的 Mac 型号。报告不包含名称、文件或账户信息，关闭后会删除已发送的数据。除此之外，应用每天会发送一次[使用计数](docs/features/telemetry.md#daily-active-count)，只说明它当天运行过，带有版本号，不带安装 ID，用来统计有多少台 Mac 在用。登录信息和密码保存在你的 Mac 上。
-- **签名更新。** Sparkle 会验证 WallpaperMachine 的更新列表，并在解压前验证安装包的签名。更新优先从官网下载，GitHub 是备用源；[何时下载、何时重启由你决定](docs/features/updates.md)。
+  你也可以随时[从源代码自行构建](#开源与自行构建)。
+- **没有追踪。** 应用只在你需要时联网：Steam 用于创意工坊，pixiv 在你打开它时使用；只有在你打开[发送性能数据](docs/features/telemetry.md)后，才会每天发送一份小报告，内容是加载耗时、帧率和你的 Mac 型号。报告不包含名称、文件或账户信息，关闭后会删除已发送的数据。除此之外，应用每天会发送一次[使用计数](docs/features/telemetry.md#daily-active-count)，只说明它当天运行过，带有版本号，不带安装 ID，用来统计有多少台 Mac 在用。登录信息和密码保存在你的 Mac 上。
+- **手动更新。** 本 Intel 分支没有 Apple Developer ID 签名与 Sparkle 更新签名密钥，因此不提供应用内自动更新；请直接从 [GitHub Releases](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest) 下载新版本。
 - **持续维护。** 新版本发布频繁，每一版都以英文和简体中文写进[更新日志](CHANGELOG.md)。
 - **问题有处可报。** 任意壁纸详情中的**无法正常使用？在 GitHub 上反馈**会打开一个预先填好的 [issue](https://github.com/TheNightlyGod/WallpaperMachine-intel/issues)；[诊断报告](docs/features/diagnostics.md)会在你分享之前移除你的个人文件夹路径、Mac 用户名和 Steam 账户名。
 
@@ -169,7 +165,7 @@ WallpaperMachine 支持场景、视频和网页渲染。兼容性因壁纸而异
 <details>
 <summary><b>如何获取？</b></summary>
 
-签名版可以从 [GitHub 最新发布](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest)免费下载，你也可以[用源代码自行构建](#开源与自行构建)。该版本包含 Intel (x86_64) 支持。[安装指南](https://www.wallpapermachine.app/zh/guides/install/)会带你从下载一直走到首次使用引导。此后应用会自动检查新版本，你可以从菜单栏查看更新说明，再决定是否安装。
+可以从 [GitHub 最新发布](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest)免费下载 Intel（`x86_64`）版本，也可以[用源代码自行构建](#开源与自行构建)。本分支使用临时签名（未经 Apple 公证），首次打开需要在“系统设置 → 隐私与安全性”中点按**仍要打开**（如提示损坏可运行 `xattr -cr /Applications/WallpaperMachine.app`）。上游的 Homebrew 和 Nix 仅支持 Apple 芯片，不包含本 Intel 分支。
 
 </details>
 
@@ -183,7 +179,7 @@ WallpaperMachine 支持场景、视频和网页渲染。兼容性因壁纸而异
 <details>
 <summary><b>WallpaperMachine 真的免费吗？</b></summary>
 
-是的。签名版免费下载，如果你更想自己构建，完整源代码就在这里。付费不会改变应用的任何部分。想支持它，可以在 [Open Collective](https://opencollective.com/mmfoundation) 上赞助开发 WallpaperMachine 的 MMFoundation。网站上的[优先支持](https://www.wallpapermachine.app/zh/pricing/)是一项付费服务，你的问题会优先得到回复。它不购买任何许可：有没有它，应用都一样。两者的说明见 [SPONSORS.md](SPONSORS.md)（英文）。
+是的。下载完全免费，如果你更想自己构建，完整源代码就在这里。付费不会改变应用的任何部分。想支持它，可以在 [Open Collective](https://opencollective.com/mmfoundation) 上赞助开发 WallpaperMachine 的 MMFoundation。网站上的[优先支持](https://www.wallpapermachine.app/zh/pricing/)是一项付费服务，你的问题会优先得到回复。它不购买任何许可：有没有它，应用都一样。两者的说明见 [SPONSORS.md](SPONSORS.md)（英文）。
 
 </details>
 

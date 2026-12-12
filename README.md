@@ -17,7 +17,6 @@
 
 <p align="center">
   <a href="https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest"><img src="https://img.shields.io/github/v/release/TheNightlyGod/WallpaperMachine-intel?label=version&color=0a84ff" alt="Latest version"></a>
-  <a href="https://github.com/TheNightlyGod/WallpaperMachine-intel/actions/workflows/version.yml"><img src="https://img.shields.io/github/actions/workflow/status/TheNightlyGod/WallpaperMachine-intel/version.yml?branch=main&label=build" alt="Build and release status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/TheNightlyGod/WallpaperMachine-intel?color=blue" alt="License: GPL-3.0"></a>
   <img src="https://img.shields.io/badge/macOS_15%2B-Intel_(x86__64)-111111?logo=apple&logoColor=white" alt="macOS 15 or later on Intel (x86_64)">
   <a href="https://github.com/TheNightlyGod/WallpaperMachine-intel/stargazers"><img src="https://img.shields.io/github/stars/TheNightlyGod/WallpaperMachine-intel" alt="GitHub stars"></a>
@@ -61,24 +60,16 @@
 
 ## Quick start
 
-1. **Download** the [free disk image](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest) for the latest version.
+1. **Download** the [free Intel (`x86_64`) disk image](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest) for the latest version.
 2. **Install**: open it and drag WallpaperMachine to Applications.
-3. **Open it.** Releases after 1.8.2 are notarized by Apple and open right away.
-   1.8.2 and older aren't, so macOS holds their first launch: click **Open Anyway**
-   in System Settings → Privacy & Security, once.
+3. **Open it.** Builds of this Intel fork are ad-hoc signed and **not notarized by Apple**, so macOS blocks the first launch: click **Open Anyway** in **System Settings → Privacy & Security**, once. If macOS reports that the app is damaged, clear its quarantine attribute:
+   ```sh
+   xattr -cr /Applications/WallpaperMachine.app
+   ```
 
-Using [Homebrew](https://brew.sh)? One command does the first two steps:
+> **Note:** Upstream Homebrew (`brew install --cask wallpapermachine`) and Nix flake packages are built for Apple Silicon (`arm64`) only and do not install this Intel fork.
 
-```bash
-brew install --cask wallpapermachine
-```
-
-Using Nix? The [Nix guide](docs/nix.md) covers the flake package and declarative
-configuration with Home Manager or nix-darwin.
-
-A first-run guide takes it from there. The app checks for updates and asks before downloading.
-The [install guide](https://www.wallpapermachine.app/guides/install/) walks through
-every step with pictures.
+A first-run guide takes it from there. The [install guide](https://www.wallpapermachine.app/guides/install/) walks through the setup steps with pictures. New Intel versions are published on [GitHub Releases](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest).
 
 - **Works right away:** the bundled video wallpaper Aurora Drift, pixiv illustrations,
   your own videos and pictures, and browsing the whole Workshop without signing in.
@@ -128,24 +119,23 @@ without opening the window.
 - **Open source, all of it.** The app, its renderer and its scene engine are all in
   this repository under GPL-3.0-only. There is no closed core and no paid features: the app
   is the same for everyone.
-- **Built in public.** Every release is built and tested by
-  [GitHub Actions](docs/release.md#build-buildyml) from a tagged commit, then
-  published with a SHA-256 checksum and a build provenance attestation. Check a
-  download came from this repository's workflow:
+- **Verifiable checksums.** Intel releases are built from tagged commits and published
+  with a SHA-256 checksum sidecar so you can verify your download:
   ```sh
-  gh attestation verify WallpaperMachine-*-x86_64.dmg --repo TheNightlyGod/WallpaperMachine-intel
+  shasum -a 256 -c WallpaperMachine-*-x86_64.dmg.sha256
   ```
+  You can also [build it from source](#open-source-free-to-build) yourself at any time.
 - **No tracking.** The app goes online for what you ask of it: Steam for the
-  Workshop, pixiv when you open it, our website (or GitHub) for update checks, and, only if you turn
+  Workshop, pixiv when you open it, and, only if you turn
   on [Send performance data](docs/features/telemetry.md), one small report a day
   with load times, frame rates and your Mac's model. That report has no names, files
   or account details, and turning it off deletes what was sent. Apart from that,
   the app sends a [daily count](docs/features/telemetry.md#daily-active-count) that
   it ran that day, with its version and no install ID, so we know how many Macs use
   it. Sign-ins and passwords stay on your Mac.
-- **Signed updates.** Sparkle checks WallpaperMachine’s signed feed and verifies the
-  archive before extraction. Updates come through our website with GitHub as a backup;
-  [you choose when to download and restart](docs/features/updates.md).
+- **Manual updates.** This Intel fork is not notarized with an Apple Developer ID and
+  does not ship a signed Sparkle update feed. Download new versions directly from
+  [GitHub Releases](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest).
 - **Actively maintained.** New versions ship often, and every one is written up
   in the [changelog](CHANGELOG.md), in English and 简体中文.
 - **Problems get a real path.** **Not working? Report on GitHub** in any
@@ -227,14 +217,14 @@ Steam account names are replaced first.
 <details>
 <summary><b>How do I get it?</b></summary>
 
-Download the signed build free from the
+Download the latest Intel (`x86_64`) build free from the
 [latest release](https://github.com/TheNightlyGod/WallpaperMachine-intel/releases/latest),
-or [build it from the source](#open-source-free-to-build). The build is signed,
-and releases after 1.8.2 support our Intel build packaging. The
-[install guide](https://www.wallpapermachine.app/guides/install/) walks through
-it, from the download to the first-run guide. From then on the app checks for
-new versions itself. Choose the version in the menu bar to read its notes and install it.
-A copy installed with Homebrew offers the same update.
+or [build it from the source](#open-source-free-to-build). Because this fork is
+ad-hoc signed and not notarized with an Apple Developer ID, macOS blocks the first
+launch until you click **Open Anyway** in System Settings → Privacy & Security (or
+run `xattr -cr /Applications/WallpaperMachine.app`). Upstream Homebrew and Nix
+packages target Apple Silicon (`arm64`) only and are not available for this Intel
+fork.
 
 </details>
 
@@ -253,7 +243,7 @@ outside global mode, route `steamserver.net`, `steamcontent.com`,
 <details>
 <summary><b>Is WallpaperMachine really free?</b></summary>
 
-Yes. The signed download is free, and the complete source is here if you
+Yes. The download is free, and the complete source is here if you
 would rather build it yourself. Nothing you can pay for changes the app. To give,
 sponsor MMFoundation, which makes WallpaperMachine, on
 [Open Collective](https://opencollective.com/mmfoundation).
